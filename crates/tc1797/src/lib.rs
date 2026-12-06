@@ -15,6 +15,7 @@ pub mod ihex;
 mod machine;
 pub mod map;
 pub mod periph;
+pub mod pmu;
 
 pub use machine::{Access, ERASED, Machine};
 pub use map::Region;

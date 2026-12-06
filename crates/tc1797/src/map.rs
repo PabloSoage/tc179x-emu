@@ -41,11 +41,12 @@ pub const PFLASH: Region = Region {
     writable: false,
 };
 
-/// Data flash (EEPROM emulation). `[SUP]` base and size; no image loads it yet.
+/// Data flash (EEPROM emulation): bank 0 at `AFE0_0000`, bank 1 at `AFE1_0000`, 32 KB
+/// each with a 32 KB gap. `[CIT]` UM V1.1 memory map (PDF p. 557). See [`crate::pmu`].
 pub const DFLASH: Region = Region {
     name: "DFLASH",
     start: 0xAFE0_0000,
-    len: 64 * 1024,
+    len: 0x1_8000,
     writable: false,
 };
 

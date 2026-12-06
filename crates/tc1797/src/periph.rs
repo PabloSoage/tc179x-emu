@@ -335,6 +335,8 @@ pub struct Regs {
     pub(crate) latch: AddrMap<u8>,
     /// MultiCAN state beyond plain registers.
     pub(crate) can: crate::can::MultiCan,
+    /// Data flash (EEPROM emulation) and its command state.
+    pub dflash: crate::pmu::DataFlash,
     /// SSC frames finished whose receive request is still to be raised, per module.
     ssc_rx_pending: [u32; 2],
     /// Time now, in CPU clock cycles since reset (the machine advances it).
@@ -565,6 +567,9 @@ impl Regs {
             if let Some(b) = self.can_read(a) {
                 return b;
             }
+        }
+        if a & !3 == crate::pmu::FSR {
+            return (self.dflash.fsr(self.now) >> (8 * (a & 3))) as u8;
         }
         if let Some(b) = self.timed_byte(a) {
             return b;

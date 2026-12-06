@@ -13,9 +13,9 @@ the same for a Denso ECU on a Renesas SH7059. This repository reuses that projec
 and its rules; what differs is the chip (TriCore instead of SH-2E, little-endian instead
 of big-endian, UDS instead of GMLAN/OBD) and the car.
 
-> **Early days.** The CPU core runs EDC17CP44 firmware into its application; only the
-> first peripherals have behaviour, and the board, engine and diagnostics are
-> placeholders. See **Status** below for exactly what works today; nothing is claimed
+> **Work in progress.** The EDC17CP44 firmware runs its operating system and answers
+> UDS diagnostics over the emulated CAN bus; the board, the engine model and several
+> peripherals are still to come. See **Status** below for exactly what works today; nothing is claimed
 > that is not tested or measured.
 
 ## Goals
@@ -46,46 +46,48 @@ is verifiable with nothing proprietary present.
 | Phase | What | State |
 |---|---|---|
 | 0 | Boot bring-up: find where the firmware waits on hardware | **done** on three EDC17CP44 images |
-| 1 | TriCore 1.3.1 core and the TC1797 memory map, in Rust | **largely done**: all 16-bit formats, the integer 32-bit groups, packed byte/halfword arithmetic, MADD/MSUB, the FPU, the context model (CALL/RET/RFE, SVLCX/RSLCX, BISR, context loads/stores) and synchronous traps. Not yet: Q-format multiplies (MUL.Q/MADD.Q…), bit-reverse/circular addressing, FTOQ31/Q31TOF, interrupts |
-| 2 | On-chip peripherals (SCU, STM, GPTA, MultiCAN, ADC, ASC/SSC, MSC, ports) | **started**: identification registers, PMI cache invalidate, STM, SSC frames, MSC frame timing, ADC power-up and service-request flags; the rest of peripheral space is a recording latch |
-| 3 | The EDC17 board: EEPROM, monitor chips, pin-to-sensor map | not started |
-| 4 | Diagnostics over the emulated CAN bus (UDS) | not started |
+| 1 | TriCore 1.3.1 core and the TC1797 memory map, in Rust | **largely done**: all 16-bit formats, the integer 32-bit groups, packed byte/halfword arithmetic, MADD/MSUB, the FPU, the context model and traps, interrupts. Not yet: Q-format multiplies (MUL.Q/MADD.Q…), bit-reverse/circular addressing, FTOQ31/Q31TOF |
+| 2 | On-chip peripherals | **in progress**: interrupt system, STM, PCP coprocessor, MultiCAN, SSC, MSC, ADC power-up, data flash with its command interface, PMI, MLI flags, identification registers. Not yet: GPTA/LTCA (crank/cam, injector timing), ADC conversions, SCU clocks/watchdog, DMA, ASC, ports |
+| 3 | The EDC17 board: EEPROM contents, monitor chips, pin-to-sensor map | not started (external chips answer zeros) |
+| 4 | Diagnostics over the emulated CAN bus (UDS) | **working**: ISO-TP and a UDS client; the firmware answers sessions, identification reads and DTC reads |
 | 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | not started |
 | 6 | Validation against a real ECU / bench | not started |
 | 7 | Calibration comparison and map-access tracing | not started |
 
 ### Where it stands
 
-- **The firmware boots into its application.** On three EDC17CP44 3.0 TDI images (Bosch
-  projects for two Audi V6 TDI generations), 100 million instructions run with no
-  instruction the core does not model. The start-up code builds its context save list,
-  passes its core self-tests (cache invalidate, memory-size configuration), talks to the
-  board's chips over SPI (SSC) and the micro second channel (MSC), powers up the three ADC
-  kernels, and runs on into application code touching 5 000–7 000 peripheral registers,
-  where it now waits on hardware the model does not have yet (interrupts first).
+- **The firmware runs its operating system.** On three EDC17CP44 3.0 TDI images (Bosch
+  projects for two Audi V6 TDI generations), hundreds of millions of instructions run with
+  no instruction the core does not model: start-up and self-tests, the 1 ms system tick
+  from the STM comparators, nested interrupts, the PCP coprocessor running its channel
+  programs (SPI transfers, its own timing loop), and periodic CAN traffic.
+- **It answers diagnostics.** `tc179x uds` boots an image and talks UDS to it over the
+  emulated MultiCAN on the engine identifiers (`0x7E0` → `0x7E8`). The firmware answers
+  `10 01` (P2 50 ms, P2* 5 s), `3E 00`, `22 F1 87` (its spare-part number), `22 F1 89`
+  (its software version, which matches the name of each image), and `19 02 FF` with a
+  long list of stored faults, as a bench ECU without sensors would. `22 F1 90` (VIN)
+  comes back as the firmware's own "EEPROM-READ-ERROR" text: the EEPROM lives in data
+  flash, which starts empty — its contents come from a real ECU's read.
 - **Registers come from the manuals.** Peripheral addresses, reset behaviour and bit
-  meanings are taken from the Infineon *TC1797 User's Manual* V1.1 and *Data Sheet* V1.1
-  and cited at each definition; timing the manuals leave open (how long an MSC frame
-  lasts, one instruction per clock) is tagged `[SUP]`.
+  meanings are taken from the Infineon *TC1797 User's Manual* V1.1 and *Data Sheet*
+  V1.1 and cited at each definition; timing the manuals leave open (frame lengths, flash
+  program/erase times, one instruction per clock, the instructions after `ENABLE` that
+  cannot be interrupted) is tagged `[SUP]`.
 - **Encrypted blocks.** The flash containers the reference images come from carry two
   start-up blocks encrypted; the application calls into them through function tables.
-  `boot --erase START..END` makes a range read as erased flash, so a run can treat such a
+  `--erase START..END` makes a range read as erased flash, so a run can treat such a
   table as empty (the firmware then skips those services). A full read of a real ECU has
   them in clear and needs no such option.
-- **Where the image starts.** The TC1797 boot ROM is not available, so the model stands in
-  for its hand-over: the entry is read from the Bosch block header of the start-up block,
-  and the core is given a stack and a short free context list (`Machine::ssw_handoff`,
-  `[SUP]`).
-- **Core checks.** Unit tests cover the length rule, ABS addressing, CALL/RET through a
-  real context save area, context traps (CDU/CSU order), LOOP, the call-depth counter,
-  flags (V/SV/AV/SAV, carry), SHA, signed/unsigned division through DVINIT/DVSTEP/DVADJ
-  against Rust's `/` and `%`, multiply-accumulate in all its saturating and 64-bit forms,
-  packed lanes, and FPU arithmetic, NaN codes, flush-to-zero, conversions and compares.
-- **Memory map.** Program flash, data flash, the DMU SRAMs, PSPR, DSPR and PCP RAMs, with
-  the cached (segment 0x8) and non-cached (0xA) views; erased flash reads as zeros, as
-  the TC1797 manual states.
-- **Speed.** About 25 M instructions per second on one core of a Ryzen 9 9950X3D. The
-  interpreter still decodes every instruction and logs every peripheral access; a
+- **Where the image starts.** The TC1797 boot ROM jumps to the start of program flash,
+  where an EDC17 keeps Bosch's own boot code; flash containers do not carry it, so the
+  model stands in for its hand-over (`Machine::ssw_handoff`, `[SUP]`).
+- **Checks.** Unit tests cover the core (length rule, addressing, CALL/RET and context
+  traps, flags, division, multiply-accumulate, packed lanes, FPU), the MCU (latch and
+  mirrors, interrupt delivery from an STM compare, SSC frames, MultiCAN reception and
+  transmission, data flash programming and erase), the PCP (copy and exit with an
+  interrupt, flags and jumps, contexts) and the ISO-TP/UDS client.
+- **Speed.** About 28 M instructions per second on one core of a Ryzen 9 9950X3D, with
+  the PCP and peripherals running. The interpreter still decodes every instruction; a
   pre-decoded flash path as in the sibling project comes later.
 
 ## Build and run
@@ -96,6 +98,7 @@ cargo run -p tc179x -- selftest                     # built-in TriCore program, 
 cargo run -p tc179x -- info                         # the TC1797 address map
 cargo run --release -p tc179x -- hexinfo --flash your.hex
 cargo run --release -p tc179x -- boot --flash your.hex --steps 20000000
+cargo run --release -p tc179x -- uds --flash your.hex --steps 200000000 --req "10 01" --req "22 F1 89"
 ```
 
 `boot` prints why it stopped (step budget, a trap, an unmodelled instruction, a jump to
@@ -112,7 +115,7 @@ peripheral address the firmware touched. Options: `--profile` (hottest code bloc
 | `crates/pcp/` | PCP2 peripheral control processor: channel programs, contexts in PRAM, instruction set |
 | `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, peripherals, Intel HEX loader, start-up entry |
 | `crates/board/` | The EDC17CP44 board (placeholder) |
-| `crates/bridge/` | CAN bus and UDS diagnostics (placeholder) |
+| `crates/bridge/` | CAN port, ISO-TP transport and a UDS client |
 | `crates/engine/` | Simulated V6 TDI engine (placeholder) |
 | `crates/session/` | Drives the ECU and records a boot trace |
 | `crates/tc179x/` | Command-line front end |

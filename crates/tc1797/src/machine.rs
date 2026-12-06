@@ -164,6 +164,12 @@ impl Machine {
         self.regs.can_receive(f)
     }
 
+    /// Data flash page programs and sector erases so far.
+    #[must_use]
+    pub fn dflash_ops(&self) -> (u64, u64) {
+        self.regs.dflash.ops
+    }
+
     /// Take the CAN frames the firmware has transmitted since the last call.
     pub fn can_outbox(&mut self) -> Vec<crate::can::Frame> {
         std::mem::take(&mut self.regs.can.outbox)
@@ -259,6 +265,9 @@ impl Machine {
 
 impl Bus for Machine {
     fn read8(&mut self, addr: u32) -> u8 {
+        if let Some((bank, off)) = crate::pmu::locate(addr) {
+            return self.regs.dflash.read(bank, off);
+        }
         if let Some(off) = Self::flash_offset(addr) {
             return self.flash[off];
         }
@@ -274,7 +283,26 @@ impl Bus for Machine {
         0
     }
 
+    fn write32(&mut self, addr: u32, value: u32) {
+        if let Some((bank, off)) = crate::pmu::locate(addr) {
+            let now = self.regs.now;
+            self.regs.dflash.command(bank, off, value, now);
+            return;
+        }
+        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+            self.write8(addr.wrapping_add(i as u32), b);
+        }
+    }
+
     fn write8(&mut self, addr: u32, value: u8) {
+        if let Some((bank, off)) = crate::pmu::locate(addr) {
+            // Byte/half-word command cycles: the data byte is what matters.
+            if off % 4 == 0 {
+                let now = self.regs.now;
+                self.regs.dflash.command(bank, off, u32::from(value), now);
+            }
+            return;
+        }
         if self.watch == Some(map::canonical(addr) & !3) {
             if self.watch_hits.len() == 64 {
                 self.watch_hits.remove(0);

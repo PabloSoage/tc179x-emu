@@ -427,6 +427,10 @@ fn boot(args: &[String]) -> Result<(), String> {
     for (pc, a, v) in &m.watch_hits {
         println!("  watch: pc {pc:#010x} wrote {v:#04x} to {a:#010x}");
     }
+    let (progs, erases) = m.dflash_ops();
+    if progs + erases > 0 {
+        println!("  dflash: {progs} page program(s), {erases} sector erase(s)");
+    }
     let out = m.can_outbox();
     if !out.is_empty() {
         let mut ids: std::collections::BTreeMap<(u8, u32), usize> =
@@ -487,9 +491,17 @@ fn boot(args: &[String]) -> Result<(), String> {
     }
     if !m.unmapped.is_empty() {
         println!("  unmapped addresses touched: {}", m.unmapped.len());
-        let sorted: std::collections::BTreeMap<_, _> = m.unmapped.iter().collect();
-        for (a, acc) in sorted.iter().take(20) {
-            println!("    {a:#010x}  r{:<6} w{}", acc.reads, acc.writes);
+        // Group by 64 KB so the regions the firmware expects stand out.
+        let mut pages: std::collections::BTreeMap<u32, (usize, u64, u64)> =
+            std::collections::BTreeMap::new();
+        for (a, acc) in &m.unmapped {
+            let e = pages.entry(a & !0xffff).or_default();
+            e.0 += 1;
+            e.1 += acc.reads;
+            e.2 += acc.writes;
+        }
+        for (p, (n, r, w)) in pages.iter().take(24) {
+            println!("    {p:#010x}+64K  {n:>6} addr  r{r:<8} w{w}");
         }
     }
     Ok(())
