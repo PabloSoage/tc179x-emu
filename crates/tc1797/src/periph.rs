@@ -130,7 +130,7 @@ pub mod ssc {
     pub const ESRC: u32 = 0xFC;
 }
 
-/// STM base address. `[CIT]` §14 STM register table (PDF p. 1131).
+/// STM base address. `[CIT]` §14 STM register table (PDF p. 1132).
 pub const STM_BASE: u32 = 0xF000_0200;
 
 /// STM register offsets.
@@ -262,7 +262,7 @@ impl Regs {
     }
 
     /// MSC writes: ISC clears/sets interrupt flags, DC starts a command frame.
-    /// `[CIT]` §18 MSC, ISR/ISC/DSC (PDF pp. 1300–1310). `[SUP]`: a frame takes
+    /// `[CIT]` §18 MSC, DSC/ISR/ISC (PDF pp. 1286, 1297, 1299). `[SUP]`: a frame takes
     /// [`MSC_FRAME_CYCLES`]; data frames repeat on their own.
     fn msc_write(&mut self, a: u32, value: u8) -> bool {
         for (i, &b) in MSC_BASES.iter().enumerate() {

@@ -80,12 +80,15 @@ impl Machine {
         Self::new(&img, entry)
     }
 
-    /// Stand in for the boot ROM's start-up software (SSW), whose contents are not
-    /// available: leave the core with a stack and a short free context list, as the
-    /// EDC17 start-up code expects (its first routine calls before building its own CSA
-    /// list). `[SUP]`: placement and size are chosen, not read from the TC1797 manual —
-    /// the stack top at `0xD001_FC00` and eight CSAs just above it, below the 64 bytes at
-    /// the top of DSPR that the firmware clears itself.
+    /// Stand in for the code that hands over to the EDC17 start-up block. The boot ROM's
+    /// start-up software jumps to the start of program flash (`STADD = 0xA000_0000`,
+    /// `[CIT]` TC1797 User's Manual V1.1 §7.2, PDF p. 540) and leaves no context list
+    /// (§7.7.2); in an EDC17 the first flash sector holds Bosch's own boot code, which
+    /// flash containers do not carry. That code is what leaves a stack and a short free
+    /// context list, as the start-up block expects (its first routine calls before
+    /// building its own CSA list). `[SUP]`: placement and size are chosen — the stack top
+    /// at `0xD001_FC00` and eight CSAs just above it, below the 64 bytes at the top of
+    /// DSPR that the firmware clears itself.
     pub fn ssw_handoff(&mut self) {
         const CSA_BASE: u32 = 0xD001_FC00;
         const N: u32 = 8;
