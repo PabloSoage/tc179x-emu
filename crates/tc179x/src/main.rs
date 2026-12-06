@@ -1,60 +1,57 @@
 //! Command-line front end of the TC1797 / EDC17 emulator.
 //!
 //! ```text
-//! tc179x info                      # print the TC1797 address map
-//! tc179x selftest                  # run a built-in TriCore program (no dump needed)
-//! tc179x boot --flash <path> [--steps N]
+//! tc179x info                                   # the TC1797 address map
+//! tc179x selftest                               # a built-in TriCore program, no dump needed
+//! tc179x hexinfo --flash <image>                # what an image covers
+//! tc179x scan    --flash <image>                # MTCR writes to the trap/context registers
+//! tc179x hex2bin --flash <image> --out <file>   # flat 4 MB program-flash image
+//! tc179x boot    --flash <image> [--entry ADDR] [--steps N] [--run-traps]
 //! ```
 //!
-//! `boot` needs a flash image you supply; none ships with the emulator. Until you have a
-//! dump, `selftest` exercises the core on a tiny program assembled in memory.
+//! `<image>` is your own dump, raw (`.bin`, `.ori`) or Intel HEX (`.hex`); none ships
+//! with the emulator.
 
 use std::process::ExitCode;
 
-use tc1797::map;
-use tricore::{Cpu, FlatMem};
+use tc1797::ihex::IntelHex;
+use tc1797::{Machine, map};
+use tricore::{Cpu, FlatMem, csfr};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let rest = args.get(1..).unwrap_or(&[]);
+    let r = match args.first().map(String::as_str) {
         Some("info") => {
             info();
-            ExitCode::SUCCESS
+            Ok(())
         }
-        Some("selftest") => {
-            if selftest() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Some("boot") => boot(&args[1..]),
-        _ => {
-            eprintln!(
-                "tc179x — TC1797 / EDC17CP44 emulator\n\n\
-                 usage:\n  \
-                 tc179x info\n  \
-                 tc179x selftest\n  \
-                 tc179x boot --flash <path> [--steps N]"
-            );
+        Some("selftest") => selftest(),
+        Some("hexinfo") => hexinfo(rest),
+        Some("scan") => scan(rest),
+        Some("hex2bin") => hex2bin(rest),
+        Some("boot") => boot(rest),
+        _ => Err(
+            "usage:\n  tc179x info\n  tc179x selftest\n  tc179x hexinfo --flash <image>\n  \
+             tc179x scan --flash <image>\n  \
+             tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps]"
+                .to_string(),
+        ),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn info() {
-    println!("TC1797 address map (sizes marked [SUP] — verify against the User Manual):\n");
-    for r in [
-        map::PFLASH,
-        map::PFLASH_CACHED,
-        map::DFLASH,
-        map::BROM,
-        map::DSPR,
-        map::PSPR,
-        map::LMU,
-    ] {
+    println!("TC1797 address map (non-cached view; segment 0x8 mirrors segment 0xA):\n");
+    for r in map::ALL_REGIONS {
         println!(
-            "  {:<20} {:#010x} .. {:#010x}  {:>7} KiB  {}",
+            "  {:<10} {:#010x} .. {:#010x}  {:>5} KiB  {}",
             r.name,
             r.start,
             r.start.wrapping_add(r.len),
@@ -65,7 +62,7 @@ fn info() {
 }
 
 /// Assemble and run a small program, checking the core end to end.
-fn selftest() -> bool {
+fn selftest() -> Result<(), String> {
     let base = 0x8000_0000u32;
     let mut mem = FlatMem::new(base, 256);
     let mut pc = base;
@@ -73,78 +70,229 @@ fn selftest() -> bool {
         mem.load(pc, &word.to_le_bytes()[..len]);
         pc += len as u32;
     };
-    // MOVH D1, 0x1000 ; D1 = 0x1000_0000
-    emit(0x7b | (0x1000 << 12) | (1 << 28), 4);
-    // ADDI D1, D1, 0x0234 ; D1 = 0x1000_0234
-    emit(0x1b | (1 << 8) | (0x0234 << 12) | (1 << 28), 4);
-    // MOV.U D2, 0x0100 ; D2 = 0x100
-    emit(0xbb | (0x0100 << 12) | (2 << 28), 4);
-    // ADD D3, D1, D2 ; D3 = 0x1000_0334  (RR ADD op2 = 0x00)
-    emit(0x0b | (1 << 8) | (2 << 12) | (3 << 28), 4);
-    // NOP (SYS)
-    emit(0x0d, 4);
-
+    emit(0x7b | (0x1000 << 12) | (1 << 28), 4); // MOVH D1, #0x1000
+    emit(0x1b | (1 << 8) | (0x0234 << 12) | (1 << 28), 4); // ADDI D1, D1, #0x234
+    emit(0xbb | (0x0100 << 12) | (2 << 28), 4); // MOV.U D2, #0x100
+    emit(0x0b | (1 << 8) | (2 << 12) | (3 << 28), 4); // ADD D3, D1, D2
+    emit(0x0d, 4); // NOP
     let mut cpu = Cpu::reset(base);
     for _ in 0..5 {
-        if let Err(e) = cpu.step(&mut mem) {
-            println!("selftest: core stopped early: {e:?}");
-            return false;
-        }
+        cpu.step(&mut mem)
+            .map_err(|e| format!("selftest: core stopped: {e:?}"))?;
     }
     let ok = cpu.d[1] == 0x1000_0234 && cpu.d[2] == 0x100 && cpu.d[3] == 0x1000_0334;
     println!(
-        "selftest: D1={:#010x} D2={:#010x} D3={:#010x} pc={:#010x} -> {}",
+        "selftest: D1={:#010x} D2={:#010x} D3={:#010x} -> {}",
         cpu.d[1],
         cpu.d[2],
         cpu.d[3],
-        cpu.pc,
-        if ok { "PASS" } else { "FAIL" },
+        if ok { "PASS" } else { "FAIL" }
     );
-    ok
+    if ok {
+        Ok(())
+    } else {
+        Err("selftest failed".into())
+    }
 }
 
-fn boot(args: &[String]) -> ExitCode {
-    let mut flash_path: Option<String> = None;
-    let mut max_steps: u64 = 1_000_000;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--flash" => {
-                flash_path = args.get(i + 1).cloned();
-                i += 2;
-            }
+struct Opts {
+    flash: Option<String>,
+    entry: Option<u32>,
+    steps: u64,
+    run_traps: bool,
+    no_ssw: bool,
+}
+
+fn parse_u32(s: &str) -> Result<u32, String> {
+    let t = s.trim_start_matches("0x").replace('_', "");
+    u32::from_str_radix(&t, if s.starts_with("0x") { 16 } else { 10 })
+        .map_err(|e| format!("bad number {s:?}: {e}"))
+}
+
+fn opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        flash: None,
+        entry: None,
+        steps: 1_000_000,
+        run_traps: false,
+        no_ssw: false,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--flash" => o.flash = it.next().cloned(),
+            "--entry" => o.entry = Some(parse_u32(it.next().ok_or("--entry needs a value")?)?),
             "--steps" => {
-                if let Some(n) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                    max_steps = n;
-                }
-                i += 2;
+                o.steps = it
+                    .next()
+                    .ok_or("--steps needs a value")?
+                    .parse()
+                    .map_err(|e| format!("--steps: {e}"))?;
             }
-            other => {
-                eprintln!("boot: unexpected argument {other:?}");
-                return ExitCode::FAILURE;
-            }
+            "--run-traps" => o.run_traps = true,
+            "--no-ssw" => o.no_ssw = true,
+            other => return Err(format!("unexpected argument {other:?}")),
         }
     }
-    let Some(path) = flash_path else {
-        eprintln!("boot: --flash <path> is required (you supply your own dump)");
-        return ExitCode::FAILURE;
-    };
-    let flash = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("boot: cannot read {path:?}: {e}");
-            return ExitCode::FAILURE;
+    Ok(o)
+}
+
+/// Load an image as a flat program-flash buffer (from the flash base).
+fn load_image(path: &str) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
+    if bytes.first() == Some(&b':') {
+        let hex = IntelHex::parse(&bytes).map_err(|e| e.to_string())?;
+        Ok(hex.image(
+            map::FLASH_LINK_BASE,
+            map::PFLASH.len as usize,
+            tc1797::ERASED,
+        ))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn hexinfo(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let path = o.flash.ok_or("--flash <image> is required")?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
+    let hex = IntelHex::parse(&bytes).map_err(|e| e.to_string())?;
+    let total: usize = hex.chunks.iter().map(|c| c.data.len()).sum();
+    println!("{path}: {} chunk(s), {total} data bytes", hex.chunks.len());
+    if let Some((lo, hi)) = hex.span() {
+        println!("  span {lo:#010x} .. {hi:#010x}");
+    }
+    for c in &hex.chunks {
+        println!(
+            "  {:#010x} .. {:#010x}  {:>8} B",
+            c.addr,
+            c.addr as usize + c.data.len(),
+            c.data.len()
+        );
+    }
+    if let Some(s) = hex.start {
+        println!("  start address record: {s:#010x}");
+    }
+    Ok(())
+}
+
+/// Write an image as a flat 4 MB program-flash binary (base `0x8000_0000`).
+fn hex2bin(args: &[String]) -> Result<(), String> {
+    let mut it = args.iter();
+    let (mut src, mut out) = (None, None);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--flash" => src = it.next().cloned(),
+            "--out" => out = it.next().cloned(),
+            other => return Err(format!("unexpected argument {other:?}")),
         }
-    };
-    println!("boot: loaded {} bytes of flash from {path:?}", flash.len());
-    let trace = session::boot(flash, max_steps);
+    }
+    let src = src.ok_or("--flash <image> is required")?;
+    let out = out.ok_or("--out <file> is required")?;
+    let img = load_image(&src)?;
+    std::fs::write(&out, &img).map_err(|e| format!("cannot write {out:?}: {e}"))?;
     println!(
-        "boot: ran {} instruction(s), stopped at pc={:#010x}\n      \
-         peripheral polls: {}, unmapped: {}",
-        trace.steps, trace.pc, trace.peripheral_hits, trace.unmapped_hits,
+        "{out}: {} bytes, base {:#010x}",
+        img.len(),
+        map::FLASH_LINK_BASE
     );
-    if let Some(e) = trace.stopped_on {
-        println!("      stopped on an unmodelled instruction: {e:?}");
+    Ok(())
+}
+
+fn csfr_name(a: u32) -> Option<&'static str> {
+    Some(match a as u16 {
+        csfr::PCXI => "PCXI",
+        csfr::PSW => "PSW",
+        csfr::SYSCON => "SYSCON",
+        csfr::BIV => "BIV",
+        csfr::BTV => "BTV",
+        csfr::ISP => "ISP",
+        csfr::ICR => "ICR",
+        csfr::FCX => "FCX",
+        csfr::LCX => "LCX",
+        _ => return None,
+    })
+}
+
+/// Find `MTCR const16, D[a]` to the trap/context registers: startup code sets these up.
+fn scan(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let img = load_image(&o.flash.ok_or("--flash <image> is required")?)?;
+    let mut hits = 0;
+    for off in (0..img.len().saturating_sub(3)).step_by(2) {
+        let w = u32::from_le_bytes([img[off], img[off + 1], img[off + 2], img[off + 3]]);
+        if w & 0xff == 0xcd {
+            let reg = (w >> 12) & 0xffff;
+            if let Some(name) = csfr_name(reg) {
+                let addr = map::FLASH_LINK_BASE + off as u32;
+                println!("  {addr:#010x}: MTCR {name}, D{}", (w >> 8) & 0xf);
+                hits += 1;
+            }
+        }
     }
-    ExitCode::SUCCESS
+    println!("{hits} MTCR write(s) to trap/context registers");
+    Ok(())
+}
+
+fn boot(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let path = o
+        .flash
+        .ok_or("--flash <image> is required (you supply your own dump)")?;
+    let img = load_image(&path)?;
+    let entry = match o.entry {
+        Some(e) => e,
+        None => tc1797::boot::bosch_entry(&img)
+            .ok_or("no --entry given and no Bosch block header found to derive one")?,
+    };
+    let mut m = Machine::new(&img, entry);
+    if !o.no_ssw {
+        m.ssw_handoff();
+    }
+    println!(
+        "boot: {path} ({} bytes of flash), entry {entry:#010x}",
+        img.len()
+    );
+    let t = session::run(
+        &mut m,
+        session::RunOptions {
+            max_steps: o.steps,
+            stop_on_trap: !o.run_traps,
+            history: 24,
+        },
+    );
+    println!("boot: {} instruction(s); stopped: {:?}", t.steps, t.stop);
+    println!(
+        "      pc={:#010x} psw={:#010x} fcx={:#010x} lcx={:#010x} pcxi={:#010x}",
+        m.cpu.pc, m.cpu.psw, m.cpu.fcx, m.cpu.lcx, m.cpu.pcxi
+    );
+    println!(
+        "      btv={:#010x} biv={:#010x} isp={:#010x} a10={:#010x}",
+        m.cpu.btv, m.cpu.biv, m.cpu.isp, m.cpu.a[10]
+    );
+    for (i, t) in t.traps.iter().enumerate() {
+        println!(
+            "  trap {i}: class {} tin {} at {:#010x}",
+            t.class, t.tin, t.pc
+        );
+    }
+    println!(
+        "  last pcs: {}",
+        t.recent_pcs
+            .iter()
+            .map(|p| format!("{p:08x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    println!("  peripheral addresses touched: {}", m.peripherals.len());
+    for (a, acc) in m.peripherals.iter().take(40) {
+        println!("    {a:#010x}  r{:<6} w{}", acc.reads, acc.writes);
+    }
+    if !m.unmapped.is_empty() {
+        println!("  unmapped addresses touched: {}", m.unmapped.len());
+        for (a, acc) in m.unmapped.iter().take(20) {
+            println!("    {a:#010x}  r{:<6} w{}", acc.reads, acc.writes);
+        }
+    }
+    Ok(())
 }

@@ -1,8 +1,11 @@
-//! The TC1797 as the core sees it: flash, the RAM regions and (stubbed) peripherals,
+//! The TC1797 as the core sees it: program flash, the on-chip RAMs and peripheral space,
 //! behind the [`tricore::Bus`] trait.
 
+use std::collections::{BTreeMap, HashMap};
+
+use crate::ihex::IntelHex;
 use crate::map::{self, Region};
-use tricore::{Bus, Cpu};
+use tricore::{Bus, Cpu, Event, StepError};
 
 /// One RAM-backed region with its storage.
 struct Ram {
@@ -10,31 +13,46 @@ struct Ram {
     bytes: Vec<u8>,
 }
 
-/// A TC1797 with a flash image, the on-chip RAMs and a place for peripherals.
+/// Reads and writes seen at one peripheral address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    /// Byte reads.
+    pub reads: u64,
+    /// Byte writes.
+    pub writes: u64,
+}
+
+/// Value an erased PFLASH byte reads as where the image has no data. `[SUP]`: TC1797
+/// flash erases to 0; the EDC17 images seen so far fill their own gaps with 0xAF.
+pub const ERASED: u8 = 0x00;
+
+/// A TC1797 with a flash image, the on-chip RAMs and peripheral space.
 ///
-/// Peripheral reads currently return `0` and are counted, so boot can be traced to the
-/// first access the firmware waits on — the same "find where it waits on hardware"
-/// phase-0 step the sibling SH7059 model started from.
+/// Peripheral registers are not modelled yet: each byte written is kept and read back
+/// (a latch), and every address touched is recorded in [`Machine::peripherals`], so a
+/// boot run shows which peripherals the firmware sets up and where it waits on one.
 pub struct Machine {
-    /// Program-flash bytes (the firmware image), addressed from both mirrors.
     flash: Vec<u8>,
     rams: Vec<Ram>,
-    /// Count of accesses to peripheral space, for boot tracing.
-    pub peripheral_hits: u64,
-    /// Count of accesses to unmapped space, for boot tracing.
-    pub unmapped_hits: u64,
+    latch: HashMap<u32, u8>,
+    /// Peripheral accesses by (canonical) address.
+    pub peripherals: BTreeMap<u32, Access>,
+    /// Accesses to addresses no region covers.
+    pub unmapped: BTreeMap<u32, Access>,
+    /// Writes the model refused (to flash or ROM).
+    pub refused_writes: u64,
     /// The CPU core.
     pub cpu: Cpu,
 }
 
 impl Machine {
-    /// Build a machine from a program-flash image.
-    ///
-    /// `flash` is the user's own dump (never shipped with the emulator). The core is
-    /// reset to the non-cached flash base; the true reset/entry sequence (boot ROM, BMI
-    /// header) will be modelled in a later phase.
+    /// A machine whose program flash holds `image`, a raw dump starting at the flash
+    /// base (`0x8000_0000`). The core is reset to `entry`.
     #[must_use]
-    pub fn new(flash: Vec<u8>) -> Self {
+    pub fn new(image: &[u8], entry: u32) -> Self {
+        let mut flash = vec![ERASED; map::PFLASH.len as usize];
+        let n = image.len().min(flash.len());
+        flash[..n].copy_from_slice(&image[..n]);
         let rams = map::RAM_REGIONS
             .iter()
             .map(|&region| Ram {
@@ -45,37 +63,69 @@ impl Machine {
         Self {
             flash,
             rams,
-            peripheral_hits: 0,
-            unmapped_hits: 0,
-            cpu: Cpu::reset(map::PFLASH.start),
+            latch: HashMap::new(),
+            peripherals: BTreeMap::new(),
+            unmapped: BTreeMap::new(),
+            refused_writes: 0,
+            cpu: Cpu::reset(entry),
         }
     }
 
-    /// Flash offset for an address in either flash mirror, if it lands in one.
-    fn flash_offset(&self, addr: u32) -> Option<usize> {
-        for base in [map::PFLASH, map::PFLASH_CACHED] {
-            if base.contains(addr) {
-                let off = (addr - base.start) as usize;
-                if off < self.flash.len() {
-                    return Some(off);
-                }
-            }
-        }
-        None
+    /// A machine from an Intel HEX image (only its program-flash window is used).
+    #[must_use]
+    pub fn from_ihex(hex: &IntelHex, entry: u32) -> Self {
+        let img = hex.image(map::FLASH_LINK_BASE, map::PFLASH.len as usize, ERASED);
+        Self::new(&img, entry)
     }
 
-    fn ram_mut(&mut self, addr: u32) -> Option<(usize, usize)> {
-        for (i, ram) in self.rams.iter().enumerate() {
-            if ram.region.contains(addr) {
-                return Some((i, (addr - ram.region.start) as usize));
-            }
+    /// Stand in for the boot ROM's start-up software (SSW), whose contents are not
+    /// available: leave the core with a stack and a short free context list, as the
+    /// EDC17 start-up code expects (its first routine calls before building its own CSA
+    /// list). `[SUP]`: placement and size are chosen, not read from the TC1797 manual —
+    /// the stack top at `0xD001_FC00` and eight CSAs just above it, below the 64 bytes at
+    /// the top of DSPR that the firmware clears itself.
+    pub fn ssw_handoff(&mut self) {
+        const CSA_BASE: u32 = 0xD001_FC00;
+        const N: u32 = 8;
+        for i in 0..N {
+            let ea = CSA_BASE + i * 64;
+            let next = if i + 1 < N { Self::link(ea + 64) } else { 0 };
+            self.write32(ea, next);
         }
-        None
+        self.cpu.fcx = Self::link(CSA_BASE);
+        self.cpu.lcx = Self::link(CSA_BASE + (N - 2) * 64);
+        self.cpu.a[10] = CSA_BASE;
+        self.cpu.isp = CSA_BASE;
     }
 
-    /// Step the core once, returning whatever the core returns.
-    pub fn step(&mut self) -> Result<tricore::Insn, tricore::StepError> {
-        // Borrow the CPU out so it can take `&mut self`-free access to the bus.
+    /// Context link word for a 64-byte-aligned CSA address.
+    fn link(ea: u32) -> u32 {
+        ((ea >> 12) & 0x000f_0000) | ((ea >> 6) & 0xffff)
+    }
+
+    /// The program-flash contents.
+    #[must_use]
+    pub fn flash(&self) -> &[u8] {
+        &self.flash
+    }
+
+    fn flash_offset(addr: u32) -> Option<usize> {
+        let a = map::canonical(addr);
+        map::PFLASH
+            .contains(a)
+            .then(|| (a - map::PFLASH.start) as usize)
+    }
+
+    fn ram_slot(&self, addr: u32) -> Option<(usize, usize)> {
+        let a = map::canonical(addr);
+        self.rams
+            .iter()
+            .position(|r| r.region.contains(a))
+            .map(|i| (i, (a - self.rams[i].region.start) as usize))
+    }
+
+    /// Step the core once.
+    pub fn step(&mut self) -> Result<Event, StepError> {
         let mut cpu = std::mem::take(&mut self.cpu);
         let r = cpu.step(self);
         self.cpu = cpu;
@@ -85,30 +135,58 @@ impl Machine {
 
 impl Bus for Machine {
     fn read8(&mut self, addr: u32) -> u8 {
-        if let Some(off) = self.flash_offset(addr) {
+        if let Some(off) = Self::flash_offset(addr) {
             return self.flash[off];
         }
-        if let Some((i, off)) = self.ram_mut(addr) {
+        if let Some((i, off)) = self.ram_slot(addr) {
             return self.rams[i].bytes[off];
         }
-        if map::is_peripheral(addr) {
-            self.peripheral_hits += 1;
-        } else {
-            self.unmapped_hits += 1;
+        let a = map::canonical(addr);
+        if map::is_peripheral(a) {
+            self.peripherals.entry(a).or_default().reads += 1;
+            return self.latch.get(&a).copied().unwrap_or(0);
         }
+        self.unmapped.entry(a).or_default().reads += 1;
         0
     }
 
     fn write8(&mut self, addr: u32, value: u8) {
-        if let Some((i, off)) = self.ram_mut(addr) {
+        if let Some((i, off)) = self.ram_slot(addr) {
             self.rams[i].bytes[off] = value;
             return;
         }
-        if map::is_peripheral(addr) {
-            self.peripheral_hits += 1;
+        let a = map::canonical(addr);
+        if map::is_peripheral(a) {
+            self.peripherals.entry(a).or_default().writes += 1;
+            self.latch.insert(a, value);
             return;
         }
-        // Writes to flash/ROM/unmapped are dropped (flash programming not modelled).
-        self.unmapped_hits += 1;
+        if Self::flash_offset(addr).is_some() {
+            self.refused_writes += 1;
+            return;
+        }
+        self.unmapped.entry(a).or_default().writes += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrors_and_latch() {
+        let mut m = Machine::new(&[0x11, 0x22, 0x33, 0x44], 0xA000_0000);
+        assert_eq!(m.read32(0x8000_0000), 0x4433_2211, "cached view");
+        assert_eq!(m.read32(0xA000_0000), 0x4433_2211, "non-cached view");
+        m.write32(0xD000_0100, 0xCAFE_F00D);
+        assert_eq!(m.read32(0xD000_0100), 0xCAFE_F00D);
+        m.write32(0xF000_0010, 0x1234_5678);
+        assert_eq!(m.read32(0xF000_0010), 0x1234_5678, "peripheral latch");
+        assert_eq!(m.peripherals[&0xF000_0010].writes, 1);
+        m.write32(0x8000_0000, 0);
+        assert_eq!(m.refused_writes, 4, "flash is read-only");
+        // DMU SRAM is mirrored too.
+        m.write32(0xAFE8_0000, 7);
+        assert_eq!(m.read32(0x8FE8_0000), 7);
     }
 }

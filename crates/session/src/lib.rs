@@ -1,49 +1,100 @@
 //! Drive the emulated EDC17 and record how far it boots.
 //!
-//! This is the thin layer the front ends (CLI, later a GUI) use: build a [`Machine`] from
-//! a flash image and step it, stopping at the first instruction the core does not yet
-//! model. The result — how many instructions ran, where it stopped and how many
-//! peripheral polls happened on the way — is the phase-0 picture of the firmware.
+//! This is the thin layer the front ends use: step a [`Machine`] until the firmware
+//! reaches an instruction the core does not model, a trap, or a step budget, and keep
+//! what happened on the way — the phase-0 picture of the firmware.
+
+use std::collections::VecDeque;
 
 use tc1797::Machine;
-use tricore::StepError;
+use tricore::{Event, StepError, Trap};
 
-/// What a boot run found.
-#[derive(Clone, Copy, Debug)]
-pub struct BootTrace {
-    /// Instructions executed before stopping.
-    pub steps: u64,
-    /// Where the core stopped.
-    pub pc: u32,
-    /// Peripheral-space accesses seen.
-    pub peripheral_hits: u64,
-    /// Unmapped-space accesses seen.
-    pub unmapped_hits: u64,
-    /// The instruction that stopped the run, if it was an unmodelled one.
-    pub stopped_on: Option<StepError>,
+/// Why a run stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The step budget ran out.
+    Budget,
+    /// An instruction the core does not model.
+    Unimplemented(StepError),
+    /// A trap was taken and the run was asked to stop on traps.
+    Trap(Trap),
+    /// The core jumped to an instruction that jumps to itself (a firmware halt loop).
+    SelfLoop(u32),
 }
 
-/// Run the firmware in `flash` for up to `max_steps`, stopping early at the first
-/// instruction the core does not model.
-#[must_use]
-pub fn boot(flash: Vec<u8>, max_steps: u64) -> BootTrace {
-    let mut m = Machine::new(flash);
-    let mut steps = 0;
-    let mut stopped_on = None;
-    while steps < max_steps {
-        match m.step() {
-            Ok(_) => steps += 1,
-            Err(e) => {
-                stopped_on = Some(e);
-                break;
-            }
+/// What a boot run found.
+#[derive(Clone, Debug)]
+pub struct BootTrace {
+    /// Instructions executed.
+    pub steps: u64,
+    /// Why it stopped.
+    pub stop: Stop,
+    /// Traps taken on the way (oldest first, at most 64 kept).
+    pub traps: Vec<Trap>,
+    /// The last program counters executed, oldest first.
+    pub recent_pcs: Vec<u32>,
+}
+
+/// Options for [`run`].
+#[derive(Clone, Copy, Debug)]
+pub struct RunOptions {
+    /// Stop after this many instructions.
+    pub max_steps: u64,
+    /// Stop at the first trap instead of running the handler.
+    pub stop_on_trap: bool,
+    /// How many recent program counters to keep.
+    pub history: usize,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            max_steps: 1_000_000,
+            stop_on_trap: true,
+            history: 32,
         }
     }
+}
+
+/// Run `m` under `opt`.
+pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
+    let mut steps = 0;
+    let mut traps = Vec::new();
+    let mut recent = VecDeque::with_capacity(opt.history + 1);
+    let stop = loop {
+        if steps >= opt.max_steps {
+            break Stop::Budget;
+        }
+        let pc = m.cpu.pc;
+        if opt.history > 0 {
+            if recent.len() == opt.history {
+                recent.pop_front();
+            }
+            recent.push_back(pc);
+        }
+        match m.step() {
+            Ok(Event::Ran) => {
+                steps += 1;
+                if m.cpu.pc == pc {
+                    break Stop::SelfLoop(pc);
+                }
+            }
+            Ok(Event::Trap(t)) => {
+                steps += 1;
+                if traps.len() < 64 {
+                    traps.push(t);
+                }
+                if opt.stop_on_trap {
+                    break Stop::Trap(t);
+                }
+            }
+            Err(e) => break Stop::Unimplemented(e),
+        }
+    };
     BootTrace {
         steps,
-        pc: m.cpu.pc,
-        peripheral_hits: m.peripheral_hits,
-        unmapped_hits: m.unmapped_hits,
-        stopped_on,
+        stop,
+        traps,
+        recent_pcs: recent.into_iter().collect(),
     }
 }

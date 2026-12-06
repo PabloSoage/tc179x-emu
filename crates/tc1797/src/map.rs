@@ -1,95 +1,122 @@
 //! The TC1797 address space.
 //!
-//! TriCore addresses are segmented: the top nibble (`addr[31:28]`) selects one of 16
-//! segments. On the TC1797 the big blocks are reached through two mirrors of the same
-//! memory — a cached view and a non-cached view — that differ only in that nibble.
+//! TriCore addresses are segmented: the top nibble selects one of 16 segments. Program
+//! flash, data flash, the boot ROM and the DMU SRAMs are seen twice: cached in segment
+//! 0x8 and non-cached in segment 0xA. The model keeps one copy of each, described in its
+//! non-cached (segment 0xA) view, and folds segment 0x8 onto it ([`canonical`]).
 //!
-//! **Provenance.** The segment nibbles are architectural `[CIT]`. The region *sizes and
-//! exact sub-ranges* below are `[SUP]`: taken from general AUDO-MAX knowledge and to be
-//! checked line by line against the *TC1797 User Manual, Vol. 1 (System Units), Memory
-//! Maps* before any of them is relied on. They are deliberately generous and may be
-//! trimmed. Nothing in the emulator should treat these as measured until that pass.
+//! **Provenance.** Ranges marked `[CIT a2l]` are what the memory segments of three
+//! EDC17CP44 a2l files declare (projects P1104, P1249 and P1365; see the private notebook).
+//! Those give the part of each memory the firmware uses, which is a lower bound on its
+//! size; where the model reserves more, the size is `[SUP]` until checked against the
+//! *TC1797 User Manual, Vol. 1*.
 
 /// A named region of the address space.
 #[derive(Clone, Copy, Debug)]
 pub struct Region {
-    /// Short name, as the manual calls it.
+    /// Short name.
     pub name: &'static str,
-    /// First address (in whichever mirror this entry describes).
+    /// First address (non-cached view for the mirrored memories).
     pub start: u32,
-    /// Length in bytes. `[SUP]`.
+    /// Length in bytes.
     pub len: u32,
-    /// Whether the firmware may write it at run time (RAM) or not (flash/ROM).
+    /// Whether the firmware can write it with ordinary stores.
     pub writable: bool,
 }
 
 impl Region {
-    /// Does `addr` fall in this region?
+    /// Does `addr` (already [`canonical`]) fall in this region?
     #[must_use]
     pub fn contains(&self, addr: u32) -> bool {
-        addr >= self.start && (addr - self.start) < self.len
+        addr.wrapping_sub(self.start) < self.len
     }
 }
 
-/// Program flash, non-cached mirror (segment 0xA). EDC17 firmware is linked here.
-/// `[SUP]` 4 MB on the TC1797; verify split across PFLASH0/PFLASH1.
+/// Program flash. 4 MB, code from `0x8000_0000`, calibration data from `0x8028_3000`
+/// `[CIT a2l]`. Images are linked at the cached address `0x8000_0000`.
 pub const PFLASH: Region = Region {
-    name: "PFLASH (non-cached)",
+    name: "PFLASH",
     start: 0xA000_0000,
     len: 4 * 1024 * 1024,
     writable: false,
 };
 
-/// Program flash, cached mirror (segment 0x8).
-pub const PFLASH_CACHED: Region = Region {
-    name: "PFLASH (cached)",
-    start: 0x8000_0000,
-    len: 4 * 1024 * 1024,
-    writable: false,
-};
-
-/// Data flash used for EEPROM emulation. `[SUP]` base and size.
+/// Data flash (EEPROM emulation). `[SUP]` base and size; no image loads it yet.
 pub const DFLASH: Region = Region {
-    name: "DFLASH (EEPROM)",
-    start: 0xAF00_0000,
-    len: 128 * 1024,
+    name: "DFLASH",
+    start: 0xAFE0_0000,
+    len: 64 * 1024,
     writable: false,
 };
 
-/// Boot ROM. `[SUP]` base and size.
+/// SRAM at `0xAFE7_0000`: the firmware uses 32 KB `[CIT a2l]`; 64 KB reserved `[SUP]`.
+pub const SRAM_E7: Region = Region {
+    name: "SRAM AFE7",
+    start: 0xAFE7_0000,
+    len: 64 * 1024,
+    writable: true,
+};
+
+/// SRAM at `0xAFE8_0000`: the firmware uses 8 KB `[CIT a2l]`; 64 KB reserved `[SUP]`.
+pub const SRAM_E8: Region = Region {
+    name: "SRAM AFE8",
+    start: 0xAFE8_0000,
+    len: 64 * 1024,
+    writable: true,
+};
+
+/// Boot ROM. `[SUP]` base and size; its contents are not available, so the model starts
+/// the core where the boot ROM would hand over.
 pub const BROM: Region = Region {
     name: "BROM",
-    start: 0xAFFF_8000,
-    len: 32 * 1024,
+    start: 0xAFFF_C000,
+    len: 16 * 1024,
     writable: false,
 };
 
-/// Data memory (DMI) local data RAM / scratchpad (segment 0xD). `[SUP]` 124 KB.
-pub const DSPR: Region = Region {
-    name: "DSPR (data RAM)",
-    start: 0xD000_0000,
-    len: 124 * 1024,
-    writable: true,
-};
-
-/// Program memory (PMI) scratchpad RAM (segment 0xC). `[SUP]` 24 KB.
+/// Program scratchpad RAM (PMI). The firmware uses up to 36 KB `[CIT a2l]`; 40 KB
+/// reserved `[SUP]`.
 pub const PSPR: Region = Region {
-    name: "PSPR (program RAM)",
+    name: "PSPR",
     start: 0xC000_0000,
-    len: 24 * 1024,
+    len: 40 * 1024,
     writable: true,
 };
 
-/// Local memory unit SRAM (segment 0xB). `[SUP]` base and size.
-pub const LMU: Region = Region {
-    name: "LMU SRAM",
-    start: 0xB001_0000,
+/// Data scratchpad RAM (DMI). The firmware uses up to 128 KB `[CIT a2l]`.
+pub const DSPR: Region = Region {
+    name: "DSPR",
+    start: 0xD000_0000,
+    len: 128 * 1024,
+    writable: true,
+};
+
+/// PCP parameter RAM. The firmware uses 8 KB `[CIT a2l]`; 32 KB reserved `[SUP]`.
+pub const PCP_PRAM: Region = Region {
+    name: "PCP PRAM",
+    start: 0xF005_0000,
     len: 32 * 1024,
     writable: true,
 };
 
-/// All RAM-backed regions, in the order the machine allocates them.
-pub const RAM_REGIONS: &[Region] = &[DSPR, PSPR, LMU];
+/// PCP code memory. The firmware uses 16 KB `[CIT a2l]`; 32 KB reserved `[SUP]`.
+pub const PCP_CMEM: Region = Region {
+    name: "PCP CMEM",
+    start: 0xF006_0000,
+    len: 32 * 1024,
+    writable: true,
+};
+
+/// RAM-backed regions, in the order the machine allocates them.
+pub const RAM_REGIONS: &[Region] = &[DSPR, PSPR, SRAM_E7, SRAM_E8, PCP_PRAM, PCP_CMEM];
+
+/// Every region, for display.
+pub const ALL_REGIONS: &[Region] = &[
+    PFLASH, DFLASH, SRAM_E7, SRAM_E8, BROM, PSPR, DSPR, PCP_PRAM, PCP_CMEM,
+];
+
+/// Address the firmware links program flash at (cached view).
+pub const FLASH_LINK_BASE: u32 = 0x8000_0000;
 
 /// The segment nibble of an address.
 #[must_use]
@@ -97,7 +124,17 @@ pub fn segment(addr: u32) -> u8 {
     (addr >> 28) as u8
 }
 
-/// Peripheral space (segment 0xF): SCU, STM, GPTA, CAN, ADC, ASC/SSC, ports, … .
+/// Fold the cached view (segment 0x8) onto the non-cached one (segment 0xA).
+#[must_use]
+pub fn canonical(addr: u32) -> u32 {
+    if segment(addr) == 0x8 {
+        addr | 0x2000_0000
+    } else {
+        addr
+    }
+}
+
+/// Peripheral space (segment 0xF): SCU, STM, GPTA, MultiCAN, ADC, ASC/SSC, ports, … .
 #[must_use]
 pub fn is_peripheral(addr: u32) -> bool {
     segment(addr) == 0xF

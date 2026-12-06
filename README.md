@@ -13,10 +13,9 @@ the same for a Denso ECU on a Renesas SH7059. This repository reuses that projec
 and its rules; what differs is the chip (TriCore instead of SH-2E, little-endian instead
 of big-endian, UDS instead of GMLAN/OBD) and the car.
 
-> **Early days.** This is a fresh scaffold. The CPU core decodes and runs a first set of
-> instructions with tests; the chip's memory map is in place with peripherals stubbed; the
-> board, engine and diagnostics are placeholders. See **Status** below for exactly what
-> works today, and nothing is claimed that is not tested.
+> **Early days.** The CPU core runs EDC17CP44 start-up code; no peripheral has behaviour
+> yet, and the board, engine and diagnostics are placeholders. See **Status** below for
+> exactly what works today; nothing is claimed that is not tested or measured.
 
 ## Goals
 
@@ -33,51 +32,69 @@ of big-endian, UDS instead of GMLAN/OBD) and the car.
 ## You bring the firmware
 
 No ECU dump ships with this repository, and none ever will. The emulator reads a flash
-image **by path**; each user supplies their own, from their own ECU. `.bin`, `.hex`,
-`.ori`, `.frf` and the like are git-ignored here, and tests that need a real image read
-its path from an environment variable and skip when it is absent. This mirrors the
-sibling project's rule N9 and keeps proprietary firmware out of the repository.
+image **by path** — raw (`.bin`, `.ori`) or Intel HEX (`.hex`); each user supplies their
+own. Images are git-ignored here, and tests that need a real one read its path from an
+environment variable and skip when it is absent. This mirrors the sibling project's rule
+N9 and keeps proprietary firmware out of the repository.
 
-Until a dump is at hand, `tc179x selftest` exercises the core on a tiny program assembled
-in memory, so the build is verifiable with nothing proprietary present.
+`tc179x selftest` exercises the core on a tiny program assembled in memory, so the build
+is verifiable with nothing proprietary present.
 
 ## Status
 
 | Phase | What | State |
 |---|---|---|
-| 0 | Boot bring-up: find where the firmware waits on hardware | not started (needs a dump) |
-| 1 | TriCore 1.3.1 core (integer) and the TC1797 memory map, in Rust | **in progress**: little-endian fetch, the 16/32-bit length rule, and a first instruction set (MOV/MOV.U/MOVH, ADD/ADDI/ADDIH, SUB, reg MOV, J, JI, NOP/ISYNC/DSYNC) decode and execute with tests. Loads/stores, the context model (CALL/RET/traps/interrupts) and the FPU are stubbed |
-| 2 | On-chip peripherals (SCU, STM, GPTA, MultiCAN, ADC, ASC/SSC, ports) | not started |
+| 0 | Boot bring-up: find where the firmware waits on hardware | **reached** on three EDC17CP44 images: each runs its start-up code, rebuilds its context save list, enters the application and stops in the first loop that polls a peripheral |
+| 1 | TriCore 1.3.1 core (integer) and the TC1797 memory map, in Rust | **largely done**: all 16-bit formats and the integer 32-bit groups, the context model (CALL/RET/RFE, SVLCX/RSLCX, BISR, context loads/stores) and synchronous traps. Not yet: packed byte/halfword arithmetic, MADD/MSUB and Q-format multiplies, bit-reverse/circular addressing, the FPU, interrupts |
+| 2 | On-chip peripherals (SCU, STM, GPTA, MultiCAN, ADC, ASC/SSC, ports) | **next**: peripheral space is a recording latch today |
 | 3 | The EDC17 board: EEPROM, monitor chips, pin-to-sensor map | not started |
 | 4 | Diagnostics over the emulated CAN bus (UDS) | not started |
 | 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | not started |
 | 6 | Validation against a real ECU / bench | not started |
 | 7 | Calibration comparison and map-access tracing | not started |
 
-### What is actually tested today
+### Where it stands
 
-- **Instruction length** by the least-significant bit of the first halfword, little-endian
-  fetch, and the first instruction set above, each with a unit test; a self-test program
-  runs end to end (`tc179x selftest`).
-- **The TC1797 address map** prints (`tc179x info`) and routes byte accesses to flash, the
-  on-chip RAMs, or a counted peripheral/unmapped stub. **Region sizes are provisional**
-  (`[SUP]`) until checked against the TC1797 User Manual.
+- **The start-up code runs.** On three EDC17CP44 3.0 TDI images (Bosch projects for two
+  Audi V6 TDI generations), 20 million instructions execute with no instruction the core
+  does not model: the code builds its own context save list in data scratchpad RAM, sets
+  its interrupt vector base, enters the application and settles in a two-instruction loop
+  waiting on a peripheral status bit — the first piece of hardware to model.
+- **Where the image starts.** The TC1797 boot ROM is not available, so the model stands in
+  for its hand-over: the entry is read from the Bosch block header of the start-up block,
+  and the core is given a stack and a short free context list (`Machine::ssw_handoff`,
+  marked `[SUP]` until checked against the TC1797 User Manual).
+- **Core checks.** Unit tests cover the length rule, ABS addressing, CALL/RET through a
+  real context save area, context traps (CDU/CSU order), LOOP, the call-depth counter,
+  flags (V/SV/AV/SAV, carry), SHA and signed/unsigned division through
+  DVINIT/DVSTEP/DVADJ against Rust's own `/` and `%`.
+- **Memory map.** Program flash, data flash, the DMU SRAMs, PSPR, DSPR and PCP RAMs, with
+  the cached (segment 0x8) and non-cached (0xA) views; the ranges the firmware uses come
+  from its a2l memory segments, the rest of each size is `[SUP]`.
+- **Speed.** About 25 M instructions per second on one core of a Ryzen 9 9950X3D (three
+  runs of 50 M instructions, image load included). The interpreter still decodes every
+  instruction and logs every peripheral access; a pre-decoded flash path as in the
+  sibling project comes later.
 
 ## Build and run
 
 ```sh
-cargo test --workspace          # 6 core tests
-cargo run -p tc179x -- selftest # run the built-in TriCore program (no dump needed)
-cargo run -p tc179x -- info     # print the TC1797 address map
-cargo run -p tc179x -- boot --flash path/to/your.bin --steps 1000000
+cargo test --workspace                              # core, MCU and loader tests
+cargo run -p tc179x -- selftest                     # built-in TriCore program, no dump needed
+cargo run -p tc179x -- info                         # the TC1797 address map
+cargo run --release -p tc179x -- hexinfo --flash your.hex
+cargo run --release -p tc179x -- boot --flash your.hex --steps 20000000
 ```
+
+`boot` prints why it stopped (step budget, a trap, an unmodelled instruction, or a jump to
+itself), the last program counters, and every peripheral address the firmware touched.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/tricore/` | TriCore 1.3.1 CPU core: registers, little-endian fetch, decoder, executor |
-| `crates/tc1797/` | TC1797 microcontroller: address map and (stubbed) peripherals |
+| `crates/tricore/` | TriCore 1.3.1 CPU core: registers, context model, traps, executor |
+| `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, Intel HEX loader, start-up entry |
 | `crates/board/` | The EDC17CP44 board (placeholder) |
 | `crates/bridge/` | CAN bus and UDS diagnostics (placeholder) |
 | `crates/engine/` | Simulated V6 TDI engine (placeholder) |
@@ -86,11 +103,12 @@ cargo run -p tc179x -- boot --flash path/to/your.bin --steps 1000000
 
 ## Provenance of the ISA
 
-TriCore opcode byte values are taken from QEMU's `target/tricore/tricore-opcodes.h`
-(LGPL-2.1) as factual constants, and the instruction semantics follow the Infineon
-*TriCore 1.3.1 Architecture Manual, Vol. 2*. Ghidra's TriCore SLEIGH specification and
-QEMU's `target/tricore` are the cross-checks. Anything not yet verified against the
-manual is tagged `[SUP]` in the source.
+Encodings, status-flag rules and the context model follow QEMU's `target/tricore`
+(`tricore-opcodes.h`, `translate.c`, `op_helper.c`; LGPL-2.1), using the TriCore 1.3 field
+layouts QEMU selects for its `tc1797` model; the code here is written afresh in Rust from
+that reference. The Infineon *TriCore 1.3.1 Architecture Manual* is the authority, and
+Capstone's TriCore 1.3.1 disassembler is the independent cross-check used to read
+firmware. Anything not yet verified against the manual is tagged `[SUP]` in the source.
 
 ## Scope
 

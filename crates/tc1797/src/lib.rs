@@ -5,12 +5,14 @@
 //! ASC/SSC, I/O ports). This crate maps those into the address space and gives the core
 //! a [`tricore::Bus`]. It is the TC1797 analogue of the sibling project's SH7059 crate.
 //!
-//! **Status:** the address map and flash/RAM backing exist and route byte accesses;
-//! peripherals are stubbed (reads return `0`, accesses counted) so boot can be traced to
-//! the first hardware poll. On-chip peripherals come in a later phase.
+//! **Status:** program flash (raw or Intel HEX), the on-chip RAMs with their cached and
+//! non-cached views, and peripheral space as a recording latch. No peripheral has
+//! behaviour yet.
 
+pub mod boot;
+pub mod ihex;
 mod machine;
 pub mod map;
 
-pub use machine::Machine;
+pub use machine::{Access, ERASED, Machine};
 pub use map::Region;
