@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Pablo Soage <p.soage@udc.es>"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+tricore = { path = "crates/tricore" }
+tc1797 = { path = "crates/tc1797" }
+board = { path = "crates/board" }
+engine = { path = "crates/engine" }
+bridge = { path = "crates/bridge" }
+session = { path = "crates/session" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

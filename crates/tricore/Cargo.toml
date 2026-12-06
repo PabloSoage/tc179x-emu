@@ -1,0 +1,12 @@
+[package]
+name = "tricore"
+description = "Infineon TriCore 1.3.1 CPU core: integer unit, context model and (planned) single-precision FPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

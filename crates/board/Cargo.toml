@@ -1,0 +1,12 @@
+[package]
+name = "board"
+description = "The EDC17CP44 board around the TC1797: EEPROM, external chips and the pin-to-signal map"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

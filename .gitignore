@@ -1,0 +1,25 @@
+# Firmware never enters this repository: users bring their own dumps.
+*.bin
+*.hex
+*.s19
+*.srec
+*.mot
+*.ori
+*.eep
+*.frf
+*.sgo
+dumps/
+flash/*.bin
+
+# Build output
+/target/
+
+# Tool output
+*.log
+*.report.txt
+*.stackdump
+
+# Nested private repos (present on disk, never published from here)
+docs-repo/
+plugins-lab/
+
