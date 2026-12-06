@@ -10,6 +10,35 @@
 //!   bit reads back as 0.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// A small, fast hasher for address keys (the FxHash mix used by rustc). Peripheral
+/// state is looked up on every peripheral access, where SipHash costs too much.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x));
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7cc1_b727_220a_95);
+    }
+}
+
+/// A hash map keyed by address.
+pub type AddrMap<V> = HashMap<u32, V, BuildHasherDefault<AddrHasher>>;
 
 /// A module identification register: its address and fixed value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +325,7 @@ pub struct Request {
 /// behaviour needs.
 #[derive(Debug, Default)]
 pub struct Regs {
-    latch: HashMap<u32, u8>,
+    latch: AddrMap<u8>,
     /// SSC frames finished whose receive request is still to be raised, per module.
     ssc_rx_pending: [u32; 2],
     /// Time now, in CPU clock cycles since reset (the machine advances it).
@@ -311,11 +340,16 @@ pub struct Regs {
     next_event: u64,
     /// Service request nodes whose SRR is set.
     pending: std::collections::BTreeSet<u32>,
+    /// Cached arbitration results (CPU, PCP); recomputed when a node changes.
+    arb: Option<(Option<Request>, Option<Request>)>,
+    /// Cached `PCP_CS`.
+    pcp_cs: u32,
 }
 
 impl Regs {
     /// Set or clear SRR (bit 13) of the node at `src`.
     pub fn set_srr(&mut self, src: u32, on: bool) {
+        self.arb = None;
         let b = self.latch.entry(src + 1).or_insert(0);
         if on {
             *b |= 0x20;
@@ -329,7 +363,7 @@ impl Regs {
     /// The highest-priority request to the PCP: SRR and SRE set, TOS = 1, SRPN above 0.
     /// `[SUP]`: instant arbitration, no nesting threshold.
     #[must_use]
-    pub fn arbitrate_pcp(&self) -> Option<Request> {
+    fn arbitrate_pcp_now(&self) -> Option<Request> {
         let mut best: Option<Request> = None;
         for &src in &self.pending {
             let lo = self.byte(src);
@@ -344,7 +378,29 @@ impl Regs {
     /// Value of `PCP_CS`.
     #[must_use]
     pub fn pcp_cs(&self) -> u32 {
-        self.word_u32(PCP_REGS + pcp_reg::CS)
+        self.pcp_cs
+    }
+
+    fn arbitration(&mut self) -> (Option<Request>, Option<Request>) {
+        if self.pending.is_empty() {
+            return (None, None);
+        }
+        if let Some(a) = self.arb {
+            return a;
+        }
+        let a = (self.arbitrate_now(), self.arbitrate_pcp_now());
+        self.arb = Some(a);
+        a
+    }
+
+    /// The highest-priority request to the CPU (cached; see `arbitrate_now`).
+    pub fn arbitrate(&mut self) -> Option<Request> {
+        self.arbitration().0
+    }
+
+    /// The highest-priority request to the PCP (cached; see `arbitrate_pcp_now`).
+    pub fn arbitrate_pcp(&mut self) -> Option<Request> {
+        self.arbitration().1
     }
 
     /// Post a service request from the PCP (EXIT with INT, or an error) on one of its own
@@ -374,7 +430,7 @@ impl Regs {
     /// above 0. `[CIT]` §13.3.1.2 and §13.4 (PDF pp. 1095–1097). `[SUP]`: arbitration is
     /// instant (no arbitration cycles) and ICR.CARBCYC is not applied.
     #[must_use]
-    pub fn arbitrate(&self) -> Option<Request> {
+    fn arbitrate_now(&self) -> Option<Request> {
         let mut best: Option<Request> = None;
         for &src in &self.pending {
             let lo = self.byte(src);
@@ -587,6 +643,9 @@ impl Regs {
     pub fn write(&mut self, a: u32, value: u8) {
         let old = self.byte(a);
         let reg = a & !3;
+        if is_src(reg) {
+            self.arb = None;
+        }
         if is_src(reg) && a & 3 == 1 {
             // Byte 1 holds SRE (bit 4), SRR (5), CLRR (6), SETR (7).
             let mut srr = old & 0x20;
@@ -611,6 +670,9 @@ impl Regs {
             return;
         }
         self.latch.insert(a, value & !self_clearing_byte_mask(a));
+        if reg == PCP_REGS + pcp_reg::CS {
+            self.pcp_cs = self.word_u32(reg);
+        }
         self.after_write(a);
     }
 

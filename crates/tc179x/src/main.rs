@@ -372,12 +372,14 @@ fn boot(args: &[String]) -> Result<(), String> {
             .join(" ")
     );
     println!("  peripheral addresses touched: {}", m.peripherals.len());
-    for (a, acc) in m.peripherals.iter().take(40) {
+    let sorted: std::collections::BTreeMap<_, _> = m.peripherals.iter().collect();
+    for (a, acc) in sorted.iter().take(40) {
         println!("    {a:#010x}  r{:<6} w{}", acc.reads, acc.writes);
     }
     if !m.unmapped.is_empty() {
         println!("  unmapped addresses touched: {}", m.unmapped.len());
-        for (a, acc) in m.unmapped.iter().take(20) {
+        let sorted: std::collections::BTreeMap<_, _> = m.unmapped.iter().collect();
+        for (a, acc) in sorted.iter().take(20) {
             println!("    {a:#010x}  r{:<6} w{}", acc.reads, acc.writes);
         }
     }

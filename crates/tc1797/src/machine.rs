@@ -38,9 +38,9 @@ pub struct Machine {
     rams: Vec<Ram>,
     regs: periph::Regs,
     /// Peripheral accesses by (canonical) address.
-    pub peripherals: BTreeMap<u32, Access>,
+    pub peripherals: crate::periph::AddrMap<Access>,
     /// Accesses to addresses no region covers.
-    pub unmapped: BTreeMap<u32, Access>,
+    pub unmapped: crate::periph::AddrMap<Access>,
     /// Writes the model refused (to flash or ROM).
     pub refused_writes: u64,
     /// Interrupts taken, by priority.
@@ -74,8 +74,8 @@ impl Machine {
             flash,
             rams,
             regs: periph::Regs::default(),
-            peripherals: BTreeMap::new(),
-            unmapped: BTreeMap::new(),
+            peripherals: crate::periph::AddrMap::default(),
+            unmapped: crate::periph::AddrMap::default(),
             refused_writes: 0,
             interrupts: BTreeMap::new(),
             pcp: pcp::Pcp::default(),
