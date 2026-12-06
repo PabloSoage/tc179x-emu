@@ -15,8 +15,8 @@ of big-endian, UDS instead of GMLAN/OBD) and the car.
 
 > **Work in progress.** The EDC17CP44 firmware runs its operating system and answers
 > UDS diagnostics over the emulated CAN bus; the board, the engine model and several
-> peripherals are still to come. See **Status** below for exactly what works today; nothing is claimed
-> that is not tested or measured.
+> peripherals are still to come. See **Status** below for exactly what works today;
+> nothing is claimed that is not tested or measured.
 
 ## Goals
 
