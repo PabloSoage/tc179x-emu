@@ -534,6 +534,39 @@ impl Cpu {
         }
     }
 
+    /// Would the core take an interrupt of priority `pipn` now? Interrupts must be
+    /// enabled and `pipn` above the current priority. `[CIT]` TC1797 User's Manual V1.1
+    /// §13.3.1.2 (PDF p. 1095).
+    #[must_use]
+    pub fn accepts_interrupt(&self, pipn: u8) -> bool {
+        self.icr & ICR_IE != 0 && u32::from(pipn) > self.icr & 0xff
+    }
+
+    /// Enter the interrupt service routine for priority `pipn`. `[CIT]` TC1797 User's
+    /// Manual V1.1 §13.5 (PDF p. 1098): save the upper context (with CCPN and IE in
+    /// PCXI.PCPN/PIE), disable interrupts, CCPN = PIPN, PSW.IO = supervisor, PRS = 0,
+    /// IS = 1 (A10 from ISP if the interrupted code was on the user stack), CDC = 0, and
+    /// jump to `BIV | PIPN << 5`. The return address goes in A11. `[SUP]`: GW cleared and
+    /// CDE set as on trap entry (the manual lists only the fields above). A context-list
+    /// trap while saving leaves the request pending and enters the trap instead.
+    pub fn take_interrupt(&mut self, bus: &mut impl Bus, pipn: u8) -> Result<(), Trap> {
+        let ret = self.pc;
+        if let Err(tin) = self.svucx(bus) {
+            return Err(self.take_trap(bus, trapc::CTX_MNG, tin, ret, ret));
+        }
+        self.a[11] = ret;
+        self.icr = (self.icr & !(ICR_IE | 0xff)) | u32::from(pipn);
+        if self.psw & PSW_IS == 0 {
+            self.a[10] = self.isp;
+        }
+        self.psw |= PSW_IS;
+        self.psw = (self.psw & !PSW_IO) | (2 << 10);
+        self.psw &= !(PSW_PRS | PSW_CDC | PSW_GW);
+        self.psw |= PSW_CDE;
+        self.pc = self.biv | (u32::from(pipn) << 5);
+        Ok(())
+    }
+
     /// MFCR: read a core SFR.
     #[must_use]
     pub fn read_csfr(&self, addr: u16) -> u32 {

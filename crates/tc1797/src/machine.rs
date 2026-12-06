@@ -43,6 +43,8 @@ pub struct Machine {
     pub unmapped: BTreeMap<u32, Access>,
     /// Writes the model refused (to flash or ROM).
     pub refused_writes: u64,
+    /// Interrupts taken, by priority.
+    pub interrupts: BTreeMap<u8, u64>,
     /// The CPU core.
     pub cpu: Cpu,
 }
@@ -69,6 +71,7 @@ impl Machine {
             peripherals: BTreeMap::new(),
             unmapped: BTreeMap::new(),
             refused_writes: 0,
+            interrupts: BTreeMap::new(),
             cpu: Cpu::reset(entry),
         }
     }
@@ -141,10 +144,24 @@ impl Machine {
         Self::flash_offset(addr).is_some() || self.ram_slot(addr).is_some()
     }
 
-    /// Step the core once.
+    /// Step once: advance time, deliver a pending interrupt if the core accepts it
+    /// (`[CIT]` TC1797 User's Manual V1.1 §13.3.1.2, §13.5), then run one instruction.
     pub fn step(&mut self) -> Result<Event, StepError> {
         self.regs.now += 1;
+        self.regs.tick();
         let mut cpu = std::mem::take(&mut self.cpu);
+        if let Some(req) = self.regs.arbitrate() {
+            if cpu.accepts_interrupt(req.srpn) {
+                // The acknowledge clears SRR in the node being serviced.
+                self.regs.set_srr(req.src, false);
+                if let Err(t) = cpu.take_interrupt(self, req.srpn) {
+                    self.regs.set_srr(req.src, true);
+                    self.cpu = cpu;
+                    return Ok(Event::Trap(t));
+                }
+                *self.interrupts.entry(req.srpn).or_default() += 1;
+            }
+        }
         let r = cpu.step(self);
         self.cpu = cpu;
         r
@@ -206,5 +223,57 @@ mod tests {
         // DMU SRAM is mirrored too.
         m.write32(0xAFE8_0000, 7);
         assert_eq!(m.read32(0x8FE8_0000), 7);
+    }
+
+    #[test]
+    fn stm_compare_interrupt_reaches_the_core() {
+        use crate::periph::{STM_BASE, stm};
+        // Flash of NOPs (0x0000 is a 16-bit NOP).
+        let mut m = Machine::new(&[0; 0x2000], 0xA000_0000);
+        m.ssw_handoff();
+        m.cpu.biv = 0xA000_1000;
+        m.cpu.icr = tricore::ICR_IE;
+        m.write32(STM_BASE + stm::CMCON, 0x1f); // compare all 32 bits from bit 0
+        m.write32(STM_BASE + stm::CMP0, 20);
+        m.write32(STM_BASE + stm::ICR, 1); // CMP0EN, output STMIR0
+        m.write32(STM_BASE + stm::SRC0, (1 << 12) | 5); // SRE, priority 5
+        for _ in 0..60 {
+            m.step().unwrap();
+            if !m.interrupts.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            m.interrupts.get(&5),
+            Some(&1),
+            "one compare match, one interrupt"
+        );
+        assert_eq!(m.cpu.icr & 0xff, 5, "CCPN = PIPN");
+        assert_eq!(
+            m.cpu.icr & tricore::ICR_IE,
+            0,
+            "interrupts disabled in the ISR"
+        );
+        assert_eq!(
+            m.cpu.pc, 0xA000_10A2,
+            "entered at BIV | 5 << 5, one NOP run"
+        );
+        assert!(m.regs.now >= 40, "STM = 20 at cycle 40");
+        assert_ne!(m.read32(STM_BASE + stm::ICR) & 2, 0, "CMP0IR set");
+        assert_eq!(
+            m.read32(STM_BASE + stm::SRC0) & (1 << 13),
+            0,
+            "SRR acknowledged"
+        );
+    }
+
+    #[test]
+    fn stm_next_match_wraps_on_the_compared_field() {
+        use crate::periph::stm_next_match;
+        assert_eq!(stm_next_match(5, 20, 0, 31), 20);
+        assert_eq!(stm_next_match(20, 20, 0, 31), 20 + (1 << 32));
+        // 4-bit field at bit 8: value 3 recurs every 4096 ticks.
+        assert_eq!(stm_next_match(0, 3, 8, 3), 0x300);
+        assert_eq!(stm_next_match(0x300, 3, 8, 3), 0x1300);
     }
 }

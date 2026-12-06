@@ -139,7 +139,45 @@ pub mod stm {
     pub const TIM0: u32 = 0x10;
     /// Bits 55:32, captured when TIM0..TIM5 is read.
     pub const CAP: u32 = 0x2C;
+    /// Compare value 0 (CMP1 follows at +4).
+    pub const CMP0: u32 = 0x30;
+    /// Compare match control: MSIZE0 4:0, MSTART0 12:8, MSIZE1 20:16, MSTART1 28:24.
+    pub const CMCON: u32 = 0x38;
+    /// Interrupt control: CMP0EN 0, CMP0IR 1 (`rh`), CMP0OS 2, CMP1EN 4, CMP1IR 5, CMP1OS 6.
+    pub const ICR: u32 = 0x3C;
+    /// Interrupt set/reset: CMP0IRR 0, CMP0IRS 1, CMP1IRR 2, CMP1IRS 3 (write-only).
+    pub const ISRR: u32 = 0x40;
+    /// Service request node for STMIR1.
+    pub const SRC1: u32 = 0xF8;
+    /// Service request node for STMIR0.
+    pub const SRC0: u32 = 0xFC;
 }
+
+/// The next STM value after `s` at which bits `[start + size : start]` of the STM equal
+/// the low `size + 1` bits of `cmp` — when a compare match fires. `[CIT]` §14.3.3 STM
+/// compare registers and `STM_CMCON` (PDF pp. 1124–1127).
+#[must_use]
+pub fn stm_next_match(s: u64, cmp: u32, start: u32, size: u32) -> u64 {
+    let width = size + 1;
+    let mask = (1u64 << width) - 1;
+    let t = u64::from(cmp) & mask;
+    let k = (s >> start) + 1;
+    let mut c = (k & !mask) | t;
+    if c < k {
+        c += 1 << width;
+    }
+    c << start
+}
+
+/// CPU service request nodes `CPU_SRC0..3` and `CPU_SBSRC` (software interrupts).
+/// `[CIT]` User's Manual V1.1, CPU SFR table (PDF p. 113).
+pub const CPU_SRCS: [u32; 5] = [
+    0xF7E0_FFFC,
+    0xF7E0_FFF8,
+    0xF7E0_FFF4,
+    0xF7E0_FFF0,
+    0xF7E0_FFBC,
+];
 
 /// MSC (micro second channel) base addresses. `[CIT]` §18 MSC register table (PDF
 /// p. 1320).
@@ -176,11 +214,41 @@ pub const MSC_FRAME_CYCLES: u64 = 64;
 /// Every SRC has the same layout: SRPN 7:0, TOS 10, SRE 12, SRR 13 (`rh`), CLRR 14 (`w`,
 /// clears SRR), SETR 15 (`w`, sets SRR). `[CIT]` User's Manual V1.1, SRC register
 /// description (e.g. PDF p. 1244 for the SSC, same fields in every module).
+///
+/// Known so far: SSC, STM, ASC, MSC and CPU nodes, whose addresses the manual gives in
+/// full (`[CIT]` module register tables, PDF pp. 1132, 1243–1244, 1320; ASC `0xF000_0AF0`
+/// ff.). Other modules' nodes are added as those modules are modelled.
 #[must_use]
 pub fn is_src(reg: u32) -> bool {
+    const ASC: [u32; 8] = [
+        0xF000_0AF0,
+        0xF000_0AF4,
+        0xF000_0AF8,
+        0xF000_0AFC,
+        0xF000_0BF0,
+        0xF000_0BF4,
+        0xF000_0BF8,
+        0xF000_0BFC,
+    ];
     SSC_BASES
         .iter()
         .any(|&b| [ssc::TSRC, ssc::RSRC, ssc::ESRC].contains(&(reg.wrapping_sub(b))))
+        || reg == STM_BASE + stm::SRC0
+        || reg == STM_BASE + stm::SRC1
+        || MSC_BASES
+            .iter()
+            .any(|&b| reg == b + 0xF8 || reg == b + 0xFC)
+        || ASC.contains(&reg)
+        || CPU_SRCS.contains(&reg)
+}
+
+/// A service request the CPU could take: its node and priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Address of the service request control register.
+    pub src: u32,
+    /// Its service request priority number.
+    pub srpn: u8,
 }
 
 /// The peripheral register file: a byte latch plus the little state the modelled
@@ -196,9 +264,138 @@ pub struct Regs {
     msc_data_due: [u64; 2],
     /// Per MSC module: when the pending command frame ends (CP falls), in cycles.
     msc_cmd_due: [u64; 2],
+    /// Per STM comparator: the STM value of its next match.
+    stm_match: [u64; 2],
+    /// Earliest cycle at which a timed event (STM match) is due.
+    next_event: u64,
+    /// Service request nodes whose SRR is set.
+    pending: std::collections::BTreeSet<u32>,
 }
 
 impl Regs {
+    /// Set or clear SRR (bit 13) of the node at `src`.
+    pub fn set_srr(&mut self, src: u32, on: bool) {
+        let b = self.latch.entry(src + 1).or_insert(0);
+        if on {
+            *b |= 0x20;
+            self.pending.insert(src);
+        } else {
+            *b &= !0x20;
+            self.pending.remove(&src);
+        }
+    }
+
+    /// The highest-priority request to the CPU: SRR and SRE set, TOS = 0 (CPU), SRPN
+    /// above 0. `[CIT]` §13.3.1.2 and §13.4 (PDF pp. 1095–1097). `[SUP]`: arbitration is
+    /// instant (no arbitration cycles) and ICR.CARBCYC is not applied.
+    #[must_use]
+    pub fn arbitrate(&self) -> Option<Request> {
+        let mut best: Option<Request> = None;
+        for &src in &self.pending {
+            let lo = self.byte(src);
+            let hi = self.byte(src + 1);
+            let sre = hi & 0x10 != 0;
+            let tos_pcp = hi & 0x04 != 0;
+            if sre && !tos_pcp && lo != 0 && best.is_none_or(|b| lo > b.srpn) {
+                best = Some(Request { src, srpn: lo });
+            }
+        }
+        best
+    }
+
+    /// Advance timed peripherals to [`Regs::now`]: fire STM compare matches that are due.
+    pub fn tick(&mut self) {
+        if self.now < self.next_event {
+            return;
+        }
+        let s = self.stm();
+        for i in 0..2 {
+            if s >= self.stm_match[i] {
+                self.stm_fire(i);
+                self.stm_schedule(i, s);
+            }
+        }
+        self.update_next_event();
+    }
+
+    fn word_u32(&self, reg: u32) -> u32 {
+        u32::from_le_bytes(self.word(reg))
+    }
+
+    fn stm_schedule(&mut self, i: usize, from: u64) {
+        let cmcon = self.word_u32(STM_BASE + stm::CMCON) >> (16 * i);
+        let cmp = self.word_u32(STM_BASE + stm::CMP0 + 4 * i as u32);
+        self.stm_match[i] = stm_next_match(from, cmp, (cmcon >> 8) & 0x1f, cmcon & 0x1f);
+    }
+
+    fn update_next_event(&mut self) {
+        // STM = now / 2, so the match at STM value v is due at cycle 2 * v.
+        self.next_event = self
+            .stm_match
+            .iter()
+            .map(|&v| v * 2)
+            .min()
+            .unwrap_or(u64::MAX);
+    }
+
+    /// A compare match on comparator `i`: set CMPxIR and, if CMPxEN, raise the node chosen
+    /// by CMPxOS.
+    fn stm_fire(&mut self, i: usize) {
+        let icr = self.byte(STM_BASE + stm::ICR);
+        let sh = 4 * i as u32;
+        self.latch.insert(STM_BASE + stm::ICR, icr | (2 << sh));
+        if icr & (1 << sh) != 0 {
+            let src = if icr & (4 << sh) != 0 {
+                stm::SRC1
+            } else {
+                stm::SRC0
+            };
+            self.set_srr(STM_BASE + src, true);
+        }
+    }
+
+    /// STM register writes. Returns whether the write was consumed.
+    fn stm_write(&mut self, a: u32, value: u8) -> bool {
+        if a == STM_BASE + stm::ISRR {
+            let mut icr = self.byte(STM_BASE + stm::ICR);
+            for i in 0..2u32 {
+                if value & (1 << (2 * i)) != 0 {
+                    icr &= !(2 << (4 * i));
+                }
+                if value & (2 << (2 * i)) != 0 {
+                    icr |= 2 << (4 * i);
+                    if icr & (1 << (4 * i)) != 0 {
+                        let src = if icr & (4 << (4 * i)) != 0 {
+                            stm::SRC1
+                        } else {
+                            stm::SRC0
+                        };
+                        self.set_srr(STM_BASE + src, true);
+                    }
+                }
+            }
+            self.latch.insert(STM_BASE + stm::ICR, icr);
+            return true;
+        }
+        if (STM_BASE + stm::ISRR + 1..STM_BASE + stm::ISRR + 4).contains(&a) {
+            return true;
+        }
+        if a == STM_BASE + stm::ICR {
+            // CMPxIR are hardware flags: writes leave them alone.
+            let old = self.byte(a);
+            self.latch.insert(a, (value & !0x22) | (old & 0x22));
+            return true;
+        }
+        if (STM_BASE + stm::CMP0..STM_BASE + stm::ICR).contains(&a) {
+            self.latch.insert(a, value);
+            let s = self.stm();
+            self.stm_schedule(0, s);
+            self.stm_schedule(1, s);
+            self.update_next_event();
+            return true;
+        }
+        false
+    }
     /// Read byte `a`.
     #[must_use]
     pub fn read(&self, a: u32) -> u8 {
@@ -253,6 +450,9 @@ impl Regs {
             if reg == b + msc::ISC {
                 return Some(0);
             }
+        }
+        if reg == STM_BASE + stm::ISRR {
+            return Some(0);
         }
         None
     }
@@ -313,10 +513,11 @@ impl Regs {
                     }
                 }
             }
-            self.latch.insert(a, (value & 0x1f) | srr);
+            self.latch.insert(a, value & 0x1f);
+            self.set_srr(reg, srr != 0);
             return;
         }
-        if self.msc_write(a, value) {
+        if self.msc_write(a, value) || self.stm_write(a, value) {
             return;
         }
         self.latch.insert(a, value & !self_clearing_byte_mask(a));
@@ -337,10 +538,9 @@ impl Regs {
                 for k in 0..4 {
                     self.latch.insert(b + ssc::RB + k, 0);
                 }
-                *self.latch.entry(b + ssc::TSRC + 1).or_insert(0) |= 0x20;
-                let rx = self.latch.entry(b + ssc::RSRC + 1).or_insert(0);
-                if *rx & 0x20 == 0 {
-                    *rx |= 0x20;
+                self.set_srr(b + ssc::TSRC, true);
+                if self.byte(b + ssc::RSRC + 1) & 0x20 == 0 {
+                    self.set_srr(b + ssc::RSRC, true);
                 } else {
                     self.ssc_rx_pending[i] += 1;
                 }

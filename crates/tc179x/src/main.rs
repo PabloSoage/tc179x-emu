@@ -334,6 +334,14 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("      {}", line.join(" "));
         }
     }
+    if !m.interrupts.is_empty() {
+        let v: Vec<String> = m
+            .interrupts
+            .iter()
+            .map(|(p, n)| format!("prio {p}: {n}"))
+            .collect();
+        println!("  interrupts taken: {}", v.join(", "));
+    }
     for (i, t) in t.traps.iter().enumerate() {
         println!(
             "  trap {i}: class {} tin {} at {:#010x}",
