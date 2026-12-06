@@ -45,6 +45,12 @@ pub struct Machine {
     pub refused_writes: u64,
     /// Interrupts taken, by priority.
     pub interrupts: BTreeMap<u8, u64>,
+    /// The PCP coprocessor.
+    pub pcp: pcp::Pcp,
+    /// PCP channel starts, by channel number.
+    pub pcp_channels: BTreeMap<u8, u64>,
+    /// PCP channels that stopped on an error (first 32 kept).
+    pub pcp_faults: Vec<pcp::Step>,
     /// The CPU core.
     pub cpu: Cpu,
 }
@@ -72,6 +78,9 @@ impl Machine {
             unmapped: BTreeMap::new(),
             refused_writes: 0,
             interrupts: BTreeMap::new(),
+            pcp: pcp::Pcp::default(),
+            pcp_channels: BTreeMap::new(),
+            pcp_faults: Vec::new(),
             cpu: Cpu::reset(entry),
         }
     }
@@ -164,7 +173,48 @@ impl Machine {
         }
         let r = cpu.step(self);
         self.cpu = cpu;
+        self.pcp_step();
         r
+    }
+
+    /// Give the PCP one step: start the highest-priority channel when idle, or run one
+    /// instruction of the current one. `[SUP]`: the PCP runs one instruction per CPU
+    /// instruction.
+    fn pcp_step(&mut self) {
+        let cs = self.regs.pcp_cs();
+        if cs & 1 == 0 {
+            return;
+        }
+        let cfg = pcp::Config::from_cs(cs);
+        let mut p = std::mem::take(&mut self.pcp);
+        let outcome = if p.channel.is_none() {
+            self.regs.arbitrate_pcp().and_then(|req| {
+                self.regs.set_srr(req.src, false);
+                *self.pcp_channels.entry(req.srpn).or_default() += 1;
+                p.start(self, req.srpn, cfg)
+            })
+        } else {
+            Some(p.step(self, cfg))
+        };
+        self.pcp = p;
+        match outcome {
+            Some(pcp::Step::Exit {
+                post: Some((srpn, tos)),
+            }) => {
+                self.regs.post_pcp_request(srpn, tos);
+            }
+            Some(e @ pcp::Step::Error { .. }) => {
+                if self.pcp_faults.len() < 32 {
+                    self.pcp_faults.push(e);
+                }
+                // An error interrupts the CPU with PCP_CS.ESR, if set (UM §10.5.3.2).
+                let esr = (cs >> 24) as u8;
+                if esr != 0 {
+                    self.regs.post_pcp_request(esr, 0);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

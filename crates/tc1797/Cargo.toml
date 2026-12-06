@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 tricore.workspace = true
+pcp.workspace = true
 
 [lints]
 workspace = true

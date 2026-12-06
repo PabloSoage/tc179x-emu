@@ -109,6 +109,7 @@ peripheral address the firmware touched. Options: `--profile` (hottest code bloc
 | Path | What |
 |---|---|
 | `crates/tricore/` | TriCore 1.3.1 CPU core: registers, context model, traps, executor, FPU |
+| `crates/pcp/` | PCP2 peripheral control processor: channel programs, contexts in PRAM, instruction set |
 | `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, peripherals, Intel HEX loader, start-up entry |
 | `crates/board/` | The EDC17CP44 board (placeholder) |
 | `crates/bridge/` | CAN bus and UDS diagnostics (placeholder) |

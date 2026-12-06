@@ -334,6 +334,21 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("      {}", line.join(" "));
         }
     }
+    if !m.pcp_channels.is_empty() {
+        let v: Vec<String> = m
+            .pcp_channels
+            .iter()
+            .map(|(c, n)| format!("ch {c}: {n}"))
+            .collect();
+        println!(
+            "  pcp: {} instruction(s); channels started: {}",
+            m.pcp.executed,
+            v.join(", ")
+        );
+        for f in &m.pcp_faults {
+            println!("  pcp fault: {f:?}");
+        }
+    }
     if !m.interrupts.is_empty() {
         let v: Vec<String> = m
             .interrupts

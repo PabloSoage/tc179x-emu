@@ -169,6 +169,22 @@ pub fn stm_next_match(s: u64, cmp: u32, start: u32, size: u32) -> u64 {
     c << start
 }
 
+/// PCP control registers base (`PCP_CLC`). `[CIT]` UM V1.1 §10.16, Table 10-12 (PDF p.
+/// 761).
+pub const PCP_REGS: u32 = 0xF004_3F00;
+
+/// PCP register offsets. `[CIT]` UM V1.1 Table 10-11 (PDF pp. 760–761).
+pub mod pcp_reg {
+    /// Control/status: EN 0, RS 2, RCB 4, EIE 5, CS 7:6, ESR 31:24.
+    pub const CS: u32 = 0x10;
+    /// Error/debug status.
+    pub const ES: u32 = 0x14;
+    /// Interrupt control: CPPN 7:0, PIPN 23:16.
+    pub const ICR: u32 = 0x20;
+    /// `PCP_SRC0` (the nodes run down from here to `PCP_SRC11` at `0xD0`).
+    pub const SRC0: u32 = 0xFC;
+}
+
 /// CPU service request nodes `CPU_SRC0..3` and `CPU_SBSRC` (software interrupts).
 /// `[CIT]` User's Manual V1.1, CPU SFR table (PDF p. 113).
 pub const CPU_SRCS: [u32; 5] = [
@@ -240,6 +256,7 @@ pub fn is_src(reg: u32) -> bool {
             .any(|&b| reg == b + 0xF8 || reg == b + 0xFC)
         || ASC.contains(&reg)
         || CPU_SRCS.contains(&reg)
+        || (PCP_REGS + 0xD0..PCP_REGS + 0x100).contains(&reg) && reg & 3 == 0
 }
 
 /// A service request the CPU could take: its node and priority.
@@ -283,6 +300,50 @@ impl Regs {
             *b &= !0x20;
             self.pending.remove(&src);
         }
+    }
+
+    /// The highest-priority request to the PCP: SRR and SRE set, TOS = 1, SRPN above 0.
+    /// `[SUP]`: instant arbitration, no nesting threshold.
+    #[must_use]
+    pub fn arbitrate_pcp(&self) -> Option<Request> {
+        let mut best: Option<Request> = None;
+        for &src in &self.pending {
+            let lo = self.byte(src);
+            let hi = self.byte(src + 1);
+            if hi & 0x10 != 0 && hi & 0x04 != 0 && lo != 0 && best.is_none_or(|b| lo > b.srpn) {
+                best = Some(Request { src, srpn: lo });
+            }
+        }
+        best
+    }
+
+    /// Value of `PCP_CS`.
+    #[must_use]
+    pub fn pcp_cs(&self) -> u32 {
+        self.word_u32(PCP_REGS + pcp_reg::CS)
+    }
+
+    /// Post a service request from the PCP (EXIT with INT, or an error) on one of its own
+    /// nodes. `[CIT]` §10.6 and §10.17.10 (PDF pp. 736, 777): `PCP_SRC0/1` sit on the CPU
+    /// arbitration bus. `[SUP]`: requests for the PCP itself go to `PCP_SRC2/3`, and when
+    /// those are busy any free node of `PCP_SRC4..8` is used. Returns false when no node
+    /// is free (the PCP would stall).
+    pub fn post_pcp_request(&mut self, srpn: u8, tos: u8) -> bool {
+        let order: &[u32] = if tos == 0 {
+            &[0, 1, 4, 5, 6, 7, 8]
+        } else {
+            &[2, 3, 4, 5, 6, 7, 8]
+        };
+        for &n in order {
+            let src = PCP_REGS + pcp_reg::SRC0 - 4 * n;
+            if self.byte(src + 1) & 0x20 == 0 {
+                self.latch.insert(src, srpn);
+                self.latch.insert(src + 1, 0x10 | (tos & 1) << 2);
+                self.set_srr(src, true);
+                return true;
+            }
+        }
+        false
     }
 
     /// The highest-priority request to the CPU: SRR and SRE set, TOS = 0 (CPU), SRPN
@@ -453,6 +514,11 @@ impl Regs {
         }
         if reg == STM_BASE + stm::ISRR {
             return Some(0);
+        }
+        if a == PCP_REGS + pcp_reg::CS {
+            // RS (run status) follows EN. `[SUP]`.
+            let b = self.byte(a);
+            return Some((b & !4) | ((b & 1) << 2));
         }
         None
     }

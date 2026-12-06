@@ -1,0 +1,15 @@
+[package]
+name = "pcp"
+description = "Infineon PCP2 peripheral control processor (the TC1797's second core): channel programs, contexts in PRAM, its instruction set"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tricore.workspace = true
+
+[lints]
+workspace = true
