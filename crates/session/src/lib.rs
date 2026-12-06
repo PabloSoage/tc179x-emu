@@ -133,3 +133,49 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
         },
     }
 }
+
+/// The emulated ECU as a CAN port for [`bridge`]: frames go to and come from its
+/// MultiCAN, and `run` steps the machine (taking traps, stopping at an instruction the
+/// core does not model).
+pub struct Port<'a> {
+    /// The machine.
+    pub m: &'a mut Machine,
+    /// Set when stepping stopped on an unmodelled instruction.
+    pub stopped: Option<StepError>,
+    /// Instructions run through this port.
+    pub steps: u64,
+}
+
+impl<'a> Port<'a> {
+    /// A port onto `m`.
+    pub fn new(m: &'a mut Machine) -> Self {
+        Self {
+            m,
+            stopped: None,
+            steps: 0,
+        }
+    }
+}
+
+impl bridge::CanPort for Port<'_> {
+    fn send(&mut self, f: tc1797::can::Frame) {
+        self.m.can_receive(&f);
+    }
+
+    fn run(&mut self, steps: u64) {
+        if self.stopped.is_some() {
+            return;
+        }
+        for _ in 0..steps {
+            if let Err(e) = self.m.step() {
+                self.stopped = Some(e);
+                return;
+            }
+            self.steps += 1;
+        }
+    }
+
+    fn take_sent(&mut self) -> Vec<tc1797::can::Frame> {
+        self.m.can_outbox()
+    }
+}

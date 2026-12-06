@@ -3,7 +3,7 @@
 //! ```text
 //! tc179x info                                   # the TC1797 address map
 //! tc179x selftest                               # a built-in TriCore program, no dump needed
-//! tc179x hexinfo --flash <image>                # what an image covers
+//! tc179x hexinfo --flash <image>                #     println!("boot: {path} ({img_len} bytes of flash), entry {entry:#010x}");hat an image covers
 //! tc179x scan    --flash <image>                # MTCR writes to the trap/context registers
 //! tc179x hex2bin --flash <image> --out <file>   # flat 4 MB program-flash image
 //! tc179x boot    --flash <image> [--entry ADDR] [--steps N] [--run-traps]
@@ -31,13 +31,18 @@ fn main() -> ExitCode {
         Some("scan") => scan(rest),
         Some("hex2bin") => hex2bin(rest),
         Some("boot") => boot(rest),
-        _ => Err(
-            "usage:\n  tc179x info\n  tc179x selftest\n  tc179x hexinfo --flash <image>\n  \
-             tc179x scan --flash <image>\n  \
-             tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps]
-                          [--erase START..END]  (read a flash range as erased)"
-                .to_string(),
-        ),
+        Some("uds") => uds(rest),
+        _ => Err("usage:
+  tc179x info
+  tc179x selftest
+  tc179x hexinfo --flash <image>
+  tc179x scan --flash <image>
+  tc179x hex2bin --flash <image> --out <file>
+  tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
+              [--erase START..END] [--dump START..END FILE] [--watch ADDR]
+              [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
+  tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
+            .to_string()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -109,6 +114,7 @@ struct Opts {
     profile: bool,
     watch: Option<u32>,
     history: usize,
+    reqs: Vec<Vec<u8>>,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -131,6 +137,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         profile: false,
         watch: None,
         history: 24,
+        reqs: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -149,6 +156,16 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
+            "--req" => {
+                let v = it
+                    .next()
+                    .ok_or("--req needs hex bytes, e.g. \"22 F1 90\"")?;
+                let bytes: Result<Vec<u8>, _> = v
+                    .split_whitespace()
+                    .map(|b| u8::from_str_radix(b, 16))
+                    .collect();
+                o.reqs.push(bytes.map_err(|e| format!("--req {v:?}: {e}"))?);
+            }
             "--history" => {
                 o.history = it
                     .next()
@@ -271,10 +288,11 @@ fn scan(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn boot(args: &[String]) -> Result<(), String> {
-    let o = opts(args)?;
+/// Build the machine the options describe; returns it with the image path and length.
+fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     let path = o
         .flash
+        .clone()
         .ok_or("--flash <image> is required (you supply your own dump)")?;
     let mut img = load_image(&path)?;
     for &(a, b) in &o.erase {
@@ -290,10 +308,69 @@ fn boot(args: &[String]) -> Result<(), String> {
     if !o.no_ssw {
         m.ssw_handoff();
     }
+    Ok((m, path, img.len(), entry))
+}
+
+/// Boot the firmware for `--steps`, then send each `--req` as a UDS request on the
+/// engine diagnostic identifiers and print the answers.
+fn uds(args: &[String]) -> Result<(), String> {
+    use bridge::{IsoTp, Uds};
+    let o = opts(args)?;
+    let (mut m, path, _, entry) = machine(&o)?;
     println!(
-        "boot: {path} ({} bytes of flash), entry {entry:#010x}",
-        img.len()
+        "uds: {path}, entry {entry:#010x}; booting {} instruction(s)",
+        o.steps
     );
+    let t = session::run(
+        &mut m,
+        session::RunOptions {
+            max_steps: o.steps,
+            stop_on_trap: false,
+            history: 0,
+            ..session::RunOptions::default()
+        },
+    );
+    if t.stop != session::Stop::Budget {
+        return Err(format!("boot stopped early: {:?}", t.stop));
+    }
+    let uds = Uds {
+        tp: IsoTp::engine(),
+    };
+    let mut port = session::Port::new(&mut m);
+    for req in &o.reqs {
+        let before = port.steps;
+        let hex = |b: &[u8]| {
+            b.iter()
+                .map(|x| format!("{x:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match uds.request(&mut port, req) {
+            Ok(r) => println!(
+                "  -> {}
+  <- {}  ({} instr)",
+                hex(req),
+                hex(&r),
+                port.steps - before
+            ),
+            Err(e) => println!(
+                "  -> {}
+  !! {e:?}  ({} instr)",
+                hex(req),
+                port.steps - before
+            ),
+        }
+        if let Some(e) = port.stopped {
+            return Err(format!("core stopped: {e:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn boot(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let (mut m, path, img_len, entry) = machine(&o)?;
+    println!("boot: {path} ({img_len} bytes of flash), entry {entry:#010x}");
     let t = session::run(
         &mut m,
         session::RunOptions {

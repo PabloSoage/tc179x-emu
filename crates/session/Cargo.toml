@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 tricore.workspace = true
 tc1797.workspace = true
+bridge.workspace = true
 
 [lints]
 workspace = true

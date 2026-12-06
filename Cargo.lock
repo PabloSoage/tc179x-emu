@@ -9,6 +9,9 @@ version = "0.0.1"
 [[package]]
 name = "bridge"
 version = "0.0.1"
+dependencies = [
+ "tc1797",
+]
 
 [[package]]
 name = "engine"
@@ -25,6 +28,7 @@ dependencies = [
 name = "session"
 version = "0.0.1"
 dependencies = [
+ "bridge",
  "tc1797",
  "tricore",
 ]
@@ -41,6 +45,7 @@ dependencies = [
 name = "tc179x"
 version = "0.0.1"
 dependencies = [
+ "bridge",
  "session",
  "tc1797",
  "tricore",
