@@ -90,16 +90,40 @@ pub struct SelfClearing {
     pub mask: u32,
 }
 
-/// Self-clearing command bits.
+/// Self-clearing command bits and write-only bits (both read back as 0).
 ///
 /// * `PMI_CON1.PCINV` (bit 0): writing 1 invalidates the instruction cache; the bit reads
 ///   1 until the invalidation is done. `[CIT]` *TC1797 User's Manual* V1.1, §2 CPU
 ///   Subsystem, PMI registers (p. 2-73/2-74 of the PDF's pages 163–165).
-pub const SELF_CLEARING: &[SelfClearing] = &[SelfClearing {
-    name: "PMI_CON1.PCINV",
-    addr: 0xF87F_FD14,
-    mask: 0x0000_0001,
-}];
+/// * MLI0/MLI1 `TIER` and `RIER` bits 25:16: write-only "interrupt flag clear" bits,
+///   which read as 0. `[CIT]` UM V1.1 §21 MLI, TIER (PDF p. 1827) and RIER (p. 1840).
+pub const SELF_CLEARING: &[SelfClearing] = &[
+    SelfClearing {
+        name: "PMI_CON1.PCINV",
+        addr: 0xF87F_FD14,
+        mask: 0x0000_0001,
+    },
+    SelfClearing {
+        name: "MLI0_TIER flag clears",
+        addr: 0xF010_C098,
+        mask: 0x03FF_0000,
+    },
+    SelfClearing {
+        name: "MLI0_RIER flag clears",
+        addr: 0xF010_C0A4,
+        mask: 0x03FF_0000,
+    },
+    SelfClearing {
+        name: "MLI1_TIER flag clears",
+        addr: 0xF010_C198,
+        mask: 0x03FF_0000,
+    },
+    SelfClearing {
+        name: "MLI1_RIER flag clears",
+        addr: 0xF010_C1A4,
+        mask: 0x03FF_0000,
+    },
+];
 
 /// Bits of byte `a` the hardware clears at once after a write.
 #[must_use]
