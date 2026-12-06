@@ -13,9 +13,10 @@ the same for a Denso ECU on a Renesas SH7059. This repository reuses that projec
 and its rules; what differs is the chip (TriCore instead of SH-2E, little-endian instead
 of big-endian, UDS instead of GMLAN/OBD) and the car.
 
-> **Early days.** The CPU core runs EDC17CP44 start-up code; no peripheral has behaviour
-> yet, and the board, engine and diagnostics are placeholders. See **Status** below for
-> exactly what works today; nothing is claimed that is not tested or measured.
+> **Early days.** The CPU core runs EDC17CP44 firmware into its application; only the
+> first peripherals have behaviour, and the board, engine and diagnostics are
+> placeholders. See **Status** below for exactly what works today; nothing is claimed
+> that is not tested or measured.
 
 ## Goals
 
@@ -44,9 +45,9 @@ is verifiable with nothing proprietary present.
 
 | Phase | What | State |
 |---|---|---|
-| 0 | Boot bring-up: find where the firmware waits on hardware | **reached** on three EDC17CP44 images: each runs its start-up code, rebuilds its context save list, enters the application and stops in the first loop that polls a peripheral |
-| 1 | TriCore 1.3.1 core (integer) and the TC1797 memory map, in Rust | **largely done**: all 16-bit formats and the integer 32-bit groups, the context model (CALL/RET/RFE, SVLCX/RSLCX, BISR, context loads/stores) and synchronous traps. Not yet: packed byte/halfword arithmetic, MADD/MSUB and Q-format multiplies, bit-reverse/circular addressing, the FPU, interrupts |
-| 2 | On-chip peripherals (SCU, STM, GPTA, MultiCAN, ADC, ASC/SSC, ports) | **next**: peripheral space is a recording latch today |
+| 0 | Boot bring-up: find where the firmware waits on hardware | **done** on three EDC17CP44 images |
+| 1 | TriCore 1.3.1 core and the TC1797 memory map, in Rust | **largely done**: all 16-bit formats, the integer 32-bit groups, packed byte/halfword arithmetic, MADD/MSUB, the FPU, the context model (CALL/RET/RFE, SVLCX/RSLCX, BISR, context loads/stores) and synchronous traps. Not yet: Q-format multiplies (MUL.Q/MADD.Q…), bit-reverse/circular addressing, FTOQ31/Q31TOF, interrupts |
+| 2 | On-chip peripherals (SCU, STM, GPTA, MultiCAN, ADC, ASC/SSC, MSC, ports) | **started**: identification registers, PMI cache invalidate, STM, SSC frames, MSC frame timing, ADC power-up and service-request flags; the rest of peripheral space is a recording latch |
 | 3 | The EDC17 board: EEPROM, monitor chips, pin-to-sensor map | not started |
 | 4 | Diagnostics over the emulated CAN bus (UDS) | not started |
 | 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | not started |
@@ -55,26 +56,37 @@ is verifiable with nothing proprietary present.
 
 ### Where it stands
 
-- **The start-up code runs.** On three EDC17CP44 3.0 TDI images (Bosch projects for two
-  Audi V6 TDI generations), 20 million instructions execute with no instruction the core
-  does not model: the code builds its own context save list in data scratchpad RAM, sets
-  its interrupt vector base, enters the application and settles in a two-instruction loop
-  waiting on a peripheral status bit — the first piece of hardware to model.
+- **The firmware boots into its application.** On three EDC17CP44 3.0 TDI images (Bosch
+  projects for two Audi V6 TDI generations), 100 million instructions run with no
+  instruction the core does not model. The start-up code builds its context save list,
+  passes its core self-tests (cache invalidate, memory-size configuration), talks to the
+  board's chips over SPI (SSC) and the micro second channel (MSC), powers up the three ADC
+  kernels, and runs on into application code touching 5 000–7 000 peripheral registers,
+  where it now waits on hardware the model does not have yet (interrupts first).
+- **Registers come from the manuals.** Peripheral addresses, reset behaviour and bit
+  meanings are taken from the Infineon *TC1797 User's Manual* V1.1 and *Data Sheet* V1.1
+  and cited at each definition; timing the manuals leave open (how long an MSC frame
+  lasts, one instruction per clock) is tagged `[SUP]`.
+- **Encrypted blocks.** The flash containers the reference images come from carry two
+  start-up blocks encrypted; the application calls into them through function tables.
+  `boot --erase START..END` makes a range read as erased flash, so a run can treat such a
+  table as empty (the firmware then skips those services). A full read of a real ECU has
+  them in clear and needs no such option.
 - **Where the image starts.** The TC1797 boot ROM is not available, so the model stands in
   for its hand-over: the entry is read from the Bosch block header of the start-up block,
   and the core is given a stack and a short free context list (`Machine::ssw_handoff`,
-  marked `[SUP]` until checked against the TC1797 User Manual).
+  `[SUP]`).
 - **Core checks.** Unit tests cover the length rule, ABS addressing, CALL/RET through a
   real context save area, context traps (CDU/CSU order), LOOP, the call-depth counter,
-  flags (V/SV/AV/SAV, carry), SHA and signed/unsigned division through
-  DVINIT/DVSTEP/DVADJ against Rust's own `/` and `%`.
+  flags (V/SV/AV/SAV, carry), SHA, signed/unsigned division through DVINIT/DVSTEP/DVADJ
+  against Rust's `/` and `%`, multiply-accumulate in all its saturating and 64-bit forms,
+  packed lanes, and FPU arithmetic, NaN codes, flush-to-zero, conversions and compares.
 - **Memory map.** Program flash, data flash, the DMU SRAMs, PSPR, DSPR and PCP RAMs, with
-  the cached (segment 0x8) and non-cached (0xA) views; the ranges the firmware uses come
-  from its a2l memory segments, the rest of each size is `[SUP]`.
-- **Speed.** About 25 M instructions per second on one core of a Ryzen 9 9950X3D (three
-  runs of 50 M instructions, image load included). The interpreter still decodes every
-  instruction and logs every peripheral access; a pre-decoded flash path as in the
-  sibling project comes later.
+  the cached (segment 0x8) and non-cached (0xA) views; erased flash reads as zeros, as
+  the TC1797 manual states.
+- **Speed.** About 25 M instructions per second on one core of a Ryzen 9 9950X3D. The
+  interpreter still decodes every instruction and logs every peripheral access; a
+  pre-decoded flash path as in the sibling project comes later.
 
 ## Build and run
 
@@ -86,15 +98,18 @@ cargo run --release -p tc179x -- hexinfo --flash your.hex
 cargo run --release -p tc179x -- boot --flash your.hex --steps 20000000
 ```
 
-`boot` prints why it stopped (step budget, a trap, an unmodelled instruction, or a jump to
-itself), the last program counters, and every peripheral address the firmware touched.
+`boot` prints why it stopped (step budget, a trap, an unmodelled instruction, a jump to
+itself or to unmapped memory), the registers, the last program counters, and every
+peripheral address the firmware touched. Options: `--profile` (hottest code blocks),
+`--break ADDR`, `--stop-leaving-flash`, `--erase START..END`, `--dump START..END FILE`,
+`--run-traps`, `--entry ADDR`, `--no-ssw`.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/tricore/` | TriCore 1.3.1 CPU core: registers, context model, traps, executor |
-| `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, Intel HEX loader, start-up entry |
+| `crates/tricore/` | TriCore 1.3.1 CPU core: registers, context model, traps, executor, FPU |
+| `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, peripherals, Intel HEX loader, start-up entry |
 | `crates/board/` | The EDC17CP44 board (placeholder) |
 | `crates/bridge/` | CAN bus and UDS diagnostics (placeholder) |
 | `crates/engine/` | Simulated V6 TDI engine (placeholder) |
@@ -104,7 +119,7 @@ itself), the last program counters, and every peripheral address the firmware to
 ## Provenance of the ISA
 
 Encodings, status-flag rules and the context model follow QEMU's `target/tricore`
-(`tricore-opcodes.h`, `translate.c`, `op_helper.c`; LGPL-2.1), using the TriCore 1.3 field
+(`tricore-opcodes.h`, `translate.c`, `op_helper.c`, `fpu_helper.c`; LGPL-2.1), using the TriCore 1.3 field
 layouts QEMU selects for its `tc1797` model; the code here is written afresh in Rust from
 that reference. The Infineon *TriCore 1.3.1 Architecture Manual* is the authority, and
 Capstone's TriCore 1.3.1 disassembler is the independent cross-check used to read

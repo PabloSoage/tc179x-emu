@@ -1,10 +1,11 @@
 //! The TC1797 as the core sees it: program flash, the on-chip RAMs and peripheral space,
 //! behind the [`tricore::Bus`] trait.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::ihex::IntelHex;
 use crate::map::{self, Region};
+use crate::periph;
 use tricore::{Bus, Cpu, Event, StepError};
 
 /// One RAM-backed region with its storage.
@@ -22,8 +23,9 @@ pub struct Access {
     pub writes: u64,
 }
 
-/// Value an erased PFLASH byte reads as where the image has no data. `[SUP]`: TC1797
-/// flash erases to 0; the EDC17 images seen so far fill their own gaps with 0xAF.
+/// Value an erased PFLASH byte reads as where the image has no data: the TC1797 flash is
+/// "delivered in erased state (read all zeros)" `[CIT]` *TC1797 User's Manual* V1.1, PMU
+/// features (PDF p. 61). The EDC17 images seen so far fill their own gaps with 0xAF.
 pub const ERASED: u8 = 0x00;
 
 /// A TC1797 with a flash image, the on-chip RAMs and peripheral space.
@@ -34,7 +36,7 @@ pub const ERASED: u8 = 0x00;
 pub struct Machine {
     flash: Vec<u8>,
     rams: Vec<Ram>,
-    latch: HashMap<u32, u8>,
+    regs: periph::Regs,
     /// Peripheral accesses by (canonical) address.
     pub peripherals: BTreeMap<u32, Access>,
     /// Accesses to addresses no region covers.
@@ -63,7 +65,7 @@ impl Machine {
         Self {
             flash,
             rams,
-            latch: HashMap::new(),
+            regs: periph::Regs::default(),
             peripherals: BTreeMap::new(),
             unmapped: BTreeMap::new(),
             refused_writes: 0,
@@ -124,8 +126,21 @@ impl Machine {
             .map(|i| (i, (a - self.rams[i].region.start) as usize))
     }
 
+    /// Is `addr` in program flash (either view)?
+    #[must_use]
+    pub fn is_flash(addr: u32) -> bool {
+        Self::flash_offset(addr).is_some()
+    }
+
+    /// Is there memory at `addr` the core can fetch from (flash or an on-chip RAM)?
+    #[must_use]
+    pub fn is_fetchable(&self, addr: u32) -> bool {
+        Self::flash_offset(addr).is_some() || self.ram_slot(addr).is_some()
+    }
+
     /// Step the core once.
     pub fn step(&mut self) -> Result<Event, StepError> {
+        self.regs.now += 1;
         let mut cpu = std::mem::take(&mut self.cpu);
         let r = cpu.step(self);
         self.cpu = cpu;
@@ -144,7 +159,7 @@ impl Bus for Machine {
         let a = map::canonical(addr);
         if map::is_peripheral(a) {
             self.peripherals.entry(a).or_default().reads += 1;
-            return self.latch.get(&a).copied().unwrap_or(0);
+            return self.regs.read(a);
         }
         self.unmapped.entry(a).or_default().reads += 1;
         0
@@ -158,7 +173,7 @@ impl Bus for Machine {
         let a = map::canonical(addr);
         if map::is_peripheral(a) {
             self.peripherals.entry(a).or_default().writes += 1;
-            self.latch.insert(a, value);
+            self.regs.write(a, value);
             return;
         }
         if Self::flash_offset(addr).is_some() {

@@ -20,6 +20,12 @@ pub enum Stop {
     Trap(Trap),
     /// The core jumped to an instruction that jumps to itself (a firmware halt loop).
     SelfLoop(u32),
+    /// Control went to an address with no memory behind it: `(from, to)`.
+    Wild(u32, u32),
+    /// Control left program flash and [`RunOptions::stop_leaving_flash`] was set: `(from, to)`.
+    LeftFlash(u32, u32),
+    /// The program counter reached [`RunOptions::break_at`].
+    Break(u32),
 }
 
 /// What a boot run found.
@@ -33,6 +39,8 @@ pub struct BootTrace {
     pub traps: Vec<Trap>,
     /// The last program counters executed, oldest first.
     pub recent_pcs: Vec<u32>,
+    /// With [`RunOptions::profile`]: executions per program counter, most first.
+    pub profile: Vec<(u32, u64)>,
 }
 
 /// Options for [`run`].
@@ -44,6 +52,12 @@ pub struct RunOptions {
     pub stop_on_trap: bool,
     /// How many recent program counters to keep.
     pub history: usize,
+    /// Stop the first time control goes from flash to RAM.
+    pub stop_leaving_flash: bool,
+    /// Stop before executing this address.
+    pub break_at: Option<u32>,
+    /// Count executions per program counter (slower).
+    pub profile: bool,
 }
 
 impl Default for RunOptions {
@@ -52,6 +66,9 @@ impl Default for RunOptions {
             max_steps: 1_000_000,
             stop_on_trap: true,
             history: 32,
+            stop_leaving_flash: false,
+            break_at: None,
+            profile: false,
         }
     }
 }
@@ -61,11 +78,18 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
     let mut steps = 0;
     let mut traps = Vec::new();
     let mut recent = VecDeque::with_capacity(opt.history + 1);
+    let mut prof: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     let stop = loop {
         if steps >= opt.max_steps {
             break Stop::Budget;
         }
         let pc = m.cpu.pc;
+        if opt.profile {
+            *prof.entry(pc).or_default() += 1;
+        }
+        if opt.break_at == Some(pc) && steps > 0 {
+            break Stop::Break(pc);
+        }
         if opt.history > 0 {
             if recent.len() == opt.history {
                 recent.pop_front();
@@ -77,6 +101,12 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
                 steps += 1;
                 if m.cpu.pc == pc {
                     break Stop::SelfLoop(pc);
+                }
+                if !m.is_fetchable(m.cpu.pc) {
+                    break Stop::Wild(pc, m.cpu.pc);
+                }
+                if opt.stop_leaving_flash && Machine::is_flash(pc) && !Machine::is_flash(m.cpu.pc) {
+                    break Stop::LeftFlash(pc, m.cpu.pc);
                 }
             }
             Ok(Event::Trap(t)) => {
@@ -96,5 +126,10 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
         stop,
         traps,
         recent_pcs: recent.into_iter().collect(),
+        profile: {
+            let mut v: Vec<(u32, u64)> = prof.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            v
+        },
     }
 }

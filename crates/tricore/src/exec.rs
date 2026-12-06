@@ -10,6 +10,7 @@ use crate::alu::{self, clo_h, cls, cls_h, clz_h, dvadj, dvstep, dvstep_u, extr, 
 use crate::bus::Bus;
 use crate::cpu::{Cpu, ICR_IE, PSW_SV, PSW_V, Trap, trapc};
 use crate::decode::insn_len;
+use crate::packed::{self, Lane};
 
 /// Why a step could not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -903,7 +904,7 @@ impl Cpu {
                 }
                 Flow::Next
             }
-            // ---- RCR cond select (MADD/MSUB not modelled yet) -----------------------
+            // ---- RCR cond select ---------------------------------------------------
             0xab => {
                 let c = sbits(w, 12, 20) as u32;
                 let cond = self.d[s3] != 0;
@@ -912,6 +913,54 @@ impl Cpu {
                     1 => self.cond_add(d, self.d[s1], c, !cond),
                     4 => self.d[d] = if cond { self.d[s1] } else { c },
                     5 => self.d[d] = if cond { c } else { self.d[s1] },
+                    _ => return Err(()),
+                }
+                Flow::Next
+            }
+            // ---- MADD/MSUB: RCR (constant) and RRR2 (register) -----------------------
+            0x13 | 0x33 | 0x03 | 0x23 => {
+                let sub = op1 & 0x20 != 0;
+                let rcr = op1 & 0x10 != 0;
+                // RCR op2 (bits 21-23) and RRR2 op2 (bits 16-23) number the variants
+                // differently; map both to the RCR numbering.
+                let v = if rcr {
+                    bits(w, 21, 23)
+                } else {
+                    match bits(w, 16, 23) {
+                        0x0a => 1,
+                        0x6a => 3,
+                        0x8a => 5,
+                        0xea => 7,
+                        0x68 => 2,
+                        0x88 => 4,
+                        0xe8 => 6,
+                        _ => return Err(()),
+                    }
+                };
+                let unsigned = matches!(v, 2 | 4 | 6);
+                let b = if !rcr {
+                    self.d[s2]
+                } else if unsigned {
+                    bits(w, 12, 20)
+                } else {
+                    sbits(w, 12, 20) as u32
+                };
+                let a = self.d[s1];
+                match v {
+                    1 => self.d[d] = self.mac32(self.d[s3], a, b, sub),
+                    5 => self.d[d] = self.macs32(self.d[s3], a, b, sub),
+                    4 => self.d[d] = self.macsu32(self.d[s3], a, b, sub),
+                    3 | 7 | 2 | 6 => {
+                        Self::pair_ok(s3)?;
+                        let acc = (self.d[s3], self.d[s3 + 1]);
+                        let (lo, hi) = match v {
+                            3 => self.mac64(acc, a, b, sub),
+                            7 => self.macs64(acc, a, b, sub),
+                            2 => self.macu64(acc, a, b, sub),
+                            _ => self.macsu64(acc, a, b, sub),
+                        };
+                        self.set_pair(d, lo, hi)?;
+                    }
                     _ => return Err(()),
                 }
                 Flow::Next
@@ -1058,6 +1107,16 @@ impl Cpu {
                     5 => self.d[d] = if cond { b } else { a },
                     _ => return Err(()),
                 }
+                Flow::Next
+            }
+            0x6b if matches!(bits(w, 20, 23), 0x02 | 0x03 | 0x06 | 0x07) => {
+                let (a, b, acc) = (self.d[s1], self.d[s2], self.d[s3]);
+                self.d[d] = match bits(w, 20, 23) {
+                    0x02 => self.f_add(acc, a, false)?,
+                    0x03 => self.f_add(acc, a, true)?,
+                    0x06 => self.f_madd(acc, a, b, false)?,
+                    _ => self.f_madd(acc, a, b, true)?,
+                };
                 Flow::Next
             }
             0x6b => {
@@ -1696,7 +1755,38 @@ impl Cpu {
                 self.suov32_neg(x)
             }
             0x0c => self.sub_cc(a, b),
-            _ => return Err(()), // packed byte/halfword forms
+            // ---- packed byte / halfword ----------------------------------------------
+            0x5c => self.packed(Lane::B, 0, b, |_, y| y.abs()),
+            0x7c => self.packed(Lane::H, 0, b, |_, y| y.abs()),
+            0x7d => self.packed_h_sat(0, b, true, |_, y| y.abs()),
+            0x4e => self.packed(Lane::B, a, b, |x, y| (x - y).abs()),
+            0x6e => self.packed(Lane::H, a, b, |x, y| (x - y).abs()),
+            0x6f => self.packed_h_sat(a, b, true, |x, y| (x - y).abs()),
+            0x40 => self.packed(Lane::B, a, b, |x, y| x + y),
+            0x60 => self.packed(Lane::H, a, b, |x, y| x + y),
+            0x62 => self.packed_h_sat(a, b, true, |x, y| x + y),
+            0x63 => self.packed_h_sat(a, b, false, |x, y| x + y),
+            0x48 => self.packed(Lane::B, a, b, |x, y| x - y),
+            0x68 => self.packed(Lane::H, a, b, |x, y| x - y),
+            0x6a => self.packed_h_sat(a, b, true, |x, y| x - y),
+            0x6b => self.packed_h_sat(a, b, false, |x, y| x - y),
+            0x50 => packed::mask_where(Lane::B, a, b, false, |x, y| x == y),
+            0x70 => packed::mask_where(Lane::H, a, b, false, |x, y| x == y),
+            0x56 => packed::any(Lane::B, a, b, |x, y| x == y),
+            0x76 => packed::any(Lane::H, a, b, |x, y| x == y),
+            0x52 => packed::mask_where(Lane::B, a, b, true, |x, y| x < y),
+            0x53 => packed::mask_where(Lane::B, a, b, false, |x, y| x < y),
+            0x72 => packed::mask_where(Lane::H, a, b, true, |x, y| x < y),
+            0x73 => packed::mask_where(Lane::H, a, b, false, |x, y| x < y),
+            0x5a => packed::map(Lane::B, a, b, true, i32::max),
+            0x5b => packed::map(Lane::B, a, b, false, i32::max),
+            0x7a => packed::map(Lane::H, a, b, true, i32::max),
+            0x7b => packed::map(Lane::H, a, b, false, i32::max),
+            0x58 => packed::map(Lane::B, a, b, true, i32::min),
+            0x59 => packed::map(Lane::B, a, b, false, i32::min),
+            0x78 => packed::map(Lane::H, a, b, true, i32::min),
+            0x79 => packed::map(Lane::H, a, b, false, i32::min),
+            _ => return Err(()),
         };
         Ok(Flow::Next)
     }
@@ -1742,7 +1832,19 @@ impl Cpu {
                 }
                 self.d[d] = r;
             }
-            _ => return Err(()), // BMERGE/BSPLIT/UNPACK and the FPU
+            // ---- FPU (RR) --------------------------------------------------------
+            0x00 => self.d[d] = self.f_cmp(a, b),
+            0x04 => self.d[d] = self.f_mul(a, b)?,
+            0x05 => self.d[d] = self.f_div(a, b)?,
+            0x0c => self.f_updfl(a),
+            0x10 => self.d[d] = self.f_to_i(a, false)?,
+            0x13 => self.d[d] = self.f_to_i(a, true)?,
+            0x12 => self.d[d] = self.f_to_u(a, false)?,
+            0x17 => self.d[d] = self.f_to_u(a, true)?,
+            0x14 => self.d[d] = self.f_from_int(a, true)?,
+            0x16 => self.d[d] = self.f_from_int(a, false)?,
+            0x19 => self.d[d] = self.f_qseed(a),
+            _ => return Err(()), // BMERGE/BSPLIT/UNPACK, FTOQ31/Q31TOF
         }
         Ok(Flow::Next)
     }

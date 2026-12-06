@@ -34,7 +34,8 @@ fn main() -> ExitCode {
         _ => Err(
             "usage:\n  tc179x info\n  tc179x selftest\n  tc179x hexinfo --flash <image>\n  \
              tc179x scan --flash <image>\n  \
-             tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps]"
+             tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps]
+                          [--erase START..END]  (read a flash range as erased)"
                 .to_string(),
         ),
     };
@@ -101,6 +102,11 @@ struct Opts {
     steps: u64,
     run_traps: bool,
     no_ssw: bool,
+    erase: Vec<(u32, u32)>,
+    dump: Option<(u32, u32, String)>,
+    break_at: Option<u32>,
+    stop_leaving_flash: bool,
+    profile: bool,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -116,6 +122,11 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         steps: 1_000_000,
         run_traps: false,
         no_ssw: false,
+        erase: Vec::new(),
+        dump: None,
+        break_at: None,
+        stop_leaving_flash: false,
+        profile: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -131,6 +142,20 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--run-traps" => o.run_traps = true,
             "--no-ssw" => o.no_ssw = true,
+            "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
+            "--stop-leaving-flash" => o.stop_leaving_flash = true,
+            "--profile" => o.profile = true,
+            "--dump" => {
+                let v = it.next().ok_or("--dump needs START..END FILE")?;
+                let (a, b) = v.split_once("..").ok_or("--dump takes START..END FILE")?;
+                let file = it.next().ok_or("--dump needs START..END FILE")?.clone();
+                o.dump = Some((parse_u32(a)?, parse_u32(b)?, file));
+            }
+            "--erase" => {
+                let v = it.next().ok_or("--erase needs START..END")?;
+                let (a, b) = v.split_once("..").ok_or("--erase takes START..END")?;
+                o.erase.push((parse_u32(a)?, parse_u32(b)?));
+            }
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
@@ -239,7 +264,10 @@ fn boot(args: &[String]) -> Result<(), String> {
     let path = o
         .flash
         .ok_or("--flash <image> is required (you supply your own dump)")?;
-    let img = load_image(&path)?;
+    let mut img = load_image(&path)?;
+    for &(a, b) in &o.erase {
+        erase(&mut img, a, b)?;
+    }
     let entry = match o.entry {
         Some(e) => e,
         None => tc1797::boot::bosch_entry(&img)
@@ -259,9 +287,34 @@ fn boot(args: &[String]) -> Result<(), String> {
             max_steps: o.steps,
             stop_on_trap: !o.run_traps,
             history: 24,
+            stop_leaving_flash: o.stop_leaving_flash,
+            break_at: o.break_at,
+            profile: o.profile,
         },
     );
     println!("boot: {} instruction(s); stopped: {:?}", t.steps, t.stop);
+    if o.profile {
+        // Group by 64-byte block so loops show up as one line.
+        let mut blocks: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+        for &(pc, n) in &t.profile {
+            *blocks.entry(pc & !0x3f).or_default() += n;
+        }
+        let mut v: Vec<_> = blocks.into_iter().collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
+        println!("  hottest 64-byte blocks:");
+        for (pc, n) in v.iter().take(20) {
+            println!(
+                "    {pc:#010x}  {n:>12}  {:5.1}%",
+                *n as f64 * 100.0 / t.steps.max(1) as f64
+            );
+        }
+    }
+    if let Some((a, b, file)) = &o.dump {
+        use tricore::Bus;
+        let bytes: Vec<u8> = (*a..*b).map(|x| m.read8(x)).collect();
+        std::fs::write(file, &bytes).map_err(|e| format!("{file}: {e}"))?;
+        println!("dump: {a:#010x}..{b:#010x} -> {file}");
+    }
     println!(
         "      pc={:#010x} psw={:#010x} fcx={:#010x} lcx={:#010x} pcxi={:#010x}",
         m.cpu.pc, m.cpu.psw, m.cpu.fcx, m.cpu.lcx, m.cpu.pcxi
@@ -270,6 +323,17 @@ fn boot(args: &[String]) -> Result<(), String> {
         "      btv={:#010x} biv={:#010x} isp={:#010x} a10={:#010x}",
         m.cpu.btv, m.cpu.biv, m.cpu.isp, m.cpu.a[10]
     );
+    for (name, regs) in [("d", &m.cpu.d), ("a", &m.cpu.a)] {
+        for row in regs.chunks(8).enumerate() {
+            let line: Vec<String> = row
+                .1
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("{name}{:<2}={v:08x}", row.0 * 8 + i))
+                .collect();
+            println!("      {}", line.join(" "));
+        }
+    }
     for (i, t) in t.traps.iter().enumerate() {
         println!(
             "  trap {i}: class {} tin {} at {:#010x}",
@@ -294,5 +358,20 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("    {a:#010x}  r{:<6} w{}", acc.reads, acc.writes);
         }
     }
+    Ok(())
+}
+
+/// Make `start..end` of the flash image read as erased flash — for a block the image
+/// carries in a form the core cannot run (for example encrypted in a flash container).
+fn erase(img: &mut [u8], start: u32, end: u32) -> Result<(), String> {
+    let base = tc1797::map::FLASH_LINK_BASE;
+    let (s, e) = (start & 0x1fff_ffff | base, end & 0x1fff_ffff | base);
+    if s < base || e <= s || (e - base) as usize > img.len() {
+        return Err(format!(
+            "--erase {start:#x}..{end:#x} is not inside the flash image"
+        ));
+    }
+    img[(s - base) as usize..(e - base) as usize].fill(tc1797::ERASED);
+    println!("erase: {s:#010x}..{e:#010x} reads as erased flash");
     Ok(())
 }

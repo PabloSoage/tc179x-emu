@@ -30,6 +30,8 @@ mod bus;
 mod cpu;
 pub mod decode;
 mod exec;
+mod fpu;
+mod packed;
 
 pub use bus::{Bus, FlatMem};
 pub use cpu::{

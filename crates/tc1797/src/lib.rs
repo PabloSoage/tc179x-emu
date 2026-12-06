@@ -13,6 +13,7 @@ pub mod boot;
 pub mod ihex;
 mod machine;
 pub mod map;
+pub mod periph;
 
 pub use machine::{Access, ERASED, Machine};
 pub use map::Region;

@@ -1,0 +1,397 @@
+//! What little of the TC1797 peripheral space has behaviour so far.
+//!
+//! Everything else in segment `0xF` is still a latch (see [`crate::Machine`]). Two kinds
+//! of register are modelled here:
+//!
+//! * **Module identification registers**, read-only, with the values the data sheet
+//!   lists. `[CIT]` *TC1797 Data Sheet* V1.1 (2009-04), Table 4-1.
+//! * **Self-clearing command bits**: bits software sets to start an operation and the
+//!   hardware clears when it is done. The model finishes the operation at once, so the
+//!   bit reads back as 0.
+
+use std::collections::HashMap;
+
+/// A module identification register: its address and fixed value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdReg {
+    /// Short name as in the data sheet.
+    pub name: &'static str,
+    /// Address.
+    pub addr: u32,
+    /// Value read.
+    pub value: u32,
+}
+
+const fn id(name: &'static str, addr: u32, value: u32) -> IdReg {
+    IdReg { name, addr, value }
+}
+
+/// Identification registers. `[CIT]` *TC1797 Data Sheet* V1.1, Table 4-1 (values valid
+/// for all design steps; `SCU_RTID` is listed for step AC only and is left out).
+pub const ID_REGS: &[IdReg] = &[
+    id("ADC0_ID", 0xF010_1008, 0x0059_C000),
+    id("ADC1_ID", 0xF010_1408, 0x0059_C000),
+    id("ADC2_ID", 0xF010_1808, 0x0059_C000),
+    id("ASC0_ID", 0xF000_0A08, 0x0000_4402),
+    id("ASC1_ID", 0xF000_0B08, 0x0000_4402),
+    id("CAN_ID", 0xF000_4008, 0x002B_C051),
+    id("CBS_JDPID", 0xF000_0408, 0x0000_6350),
+    id("CBS_JTAGID", 0xF000_0464, 0x1015_A083),
+    id("CPS_ID", 0xF7E0_FF08, 0x0015_C007),
+    id("CPU_ID", 0xF7E1_FE18, 0x000A_C006),
+    id("DMA_ID", 0xF000_3C08, 0x001A_C004),
+    id("DMI_ID", 0xF87F_FC08, 0x0008_C005),
+    id("EBU_ID", 0xF800_0008, 0x0014_C009),
+    id("ERAY_ID", 0xF001_0008, 0x0044_C003),
+    id("FADC_ID", 0xF010_0408, 0x0027_C003),
+    id("FLASH0_ID", 0xF800_2008, 0x0053_C001),
+    id("FLASH1_ID", 0xF800_4008, 0x0055_C001),
+    id("FPU_ID", 0xF7E1_A020, 0x0054_C003),
+    id("GPTA0_ID", 0xF000_1808, 0x0029_C005),
+    id("GPTA1_ID", 0xF000_2008, 0x0029_C005),
+    id("LBCU_ID", 0xF87F_FE08, 0x000F_C005),
+    id("LFI_ID", 0xF87F_FF08, 0x000C_C006),
+    id("LTCA2_ID", 0xF000_2808, 0x002A_C005),
+    id("MCHK_ID", 0xF010_C208, 0x001B_C001),
+    id("MLI0_ID", 0xF010_C008, 0x0025_C007),
+    id("MLI1_ID", 0xF010_C108, 0x0025_C007),
+    id("MSC0_ID", 0xF000_0808, 0x0028_C003),
+    id("MSC1_ID", 0xF000_0908, 0x0028_C003),
+    id("PCP_ID", 0xF004_3F08, 0x0020_C006),
+    id("PMI_ID", 0xF87F_FD08, 0x000B_C005),
+    id("PMU0_ID", 0xF800_0508, 0x0050_C001),
+    id("PMU1_ID", 0xF800_6008, 0x0051_C001),
+    id("SBCU_ID", 0xF000_0108, 0x0000_6A0C),
+    id("SCU_CHIPID", 0xF000_0640, 0x0000_9001),
+    id("SCU_ID", 0xF000_0508, 0x0052_C001),
+    id("SCU_MANID", 0xF000_0644, 0x0000_1820),
+    id("SSC0_ID", 0xF010_0108, 0x0000_4511),
+    id("SSC1_ID", 0xF010_0208, 0x0000_4511),
+    id("STM_ID", 0xF000_0208, 0x0000_C006),
+];
+
+/// The identification register containing byte address `a`, if any, and the byte.
+#[must_use]
+pub fn id_byte(a: u32) -> Option<u8> {
+    ID_REGS
+        .iter()
+        .find(|r| a & !3 == r.addr)
+        .map(|r| (r.value >> (8 * (a & 3))) as u8)
+}
+
+/// A command bit field the hardware clears when its operation completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfClearing {
+    /// Register and field name.
+    pub name: &'static str,
+    /// Register address.
+    pub addr: u32,
+    /// Bits that self-clear.
+    pub mask: u32,
+}
+
+/// Self-clearing command bits.
+///
+/// * `PMI_CON1.PCINV` (bit 0): writing 1 invalidates the instruction cache; the bit reads
+///   1 until the invalidation is done. `[CIT]` *TC1797 User's Manual* V1.1, §2 CPU
+///   Subsystem, PMI registers (p. 2-73/2-74 of the PDF's pages 163–165).
+pub const SELF_CLEARING: &[SelfClearing] = &[SelfClearing {
+    name: "PMI_CON1.PCINV",
+    addr: 0xF87F_FD14,
+    mask: 0x0000_0001,
+}];
+
+/// Bits of byte `a` the hardware clears at once after a write.
+#[must_use]
+pub fn self_clearing_byte_mask(a: u32) -> u8 {
+    SELF_CLEARING
+        .iter()
+        .find(|r| a & !3 == r.addr)
+        .map_or(0, |r| (r.mask >> (8 * (a & 3))) as u8)
+}
+
+/// Base addresses of the two SSC (SPI) modules. `[CIT]` User's Manual V1.1, §17 SSC
+/// register table (PDF p. 1243).
+pub const SSC_BASES: [u32; 2] = [0xF010_0100, 0xF010_0200];
+
+/// SSC kernel register offsets. `[CIT]` same table.
+pub mod ssc {
+    /// Transmit buffer.
+    pub const TB: u32 = 0x20;
+    /// Receive buffer.
+    pub const RB: u32 = 0x24;
+    /// Status; bit 12 is BSY.
+    pub const STAT: u32 = 0x28;
+    /// Transmit service request control.
+    pub const TSRC: u32 = 0xF4;
+    /// Receive service request control.
+    pub const RSRC: u32 = 0xF8;
+    /// Error service request control.
+    pub const ESRC: u32 = 0xFC;
+}
+
+/// STM base address. `[CIT]` §14 STM register table (PDF p. 1131).
+pub const STM_BASE: u32 = 0xF000_0200;
+
+/// STM register offsets.
+pub mod stm {
+    /// Bits 31:0 of the count.
+    pub const TIM0: u32 = 0x10;
+    /// Bits 55:32, captured when TIM0..TIM5 is read.
+    pub const CAP: u32 = 0x2C;
+}
+
+/// MSC (micro second channel) base addresses. `[CIT]` §18 MSC register table (PDF
+/// p. 1320).
+pub const MSC_BASES: [u32; 2] = [0xF000_0800, 0xF000_0900];
+
+/// MSC register offsets.
+pub mod msc {
+    /// Downstream control (CP is bit 1).
+    pub const DSC: u32 = 0x14;
+    /// Downstream command.
+    pub const DC: u32 = 0x20;
+    /// Interrupt status (DEDI bit 0, DECI bit 1, DTFI bit 2, URDI bit 3).
+    pub const ISR: u32 = 0x44;
+    /// Interrupt set/clear (clears in bits 3:0, sets in bits 19:16; reads 0).
+    pub const ISC: u32 = 0x48;
+}
+
+/// ADC kernel base addresses. `[CIT]` Data Sheet Table 4-1 (`ADCn_ID` at base + 8).
+pub const ADC_BASES: [u32; 3] = [0xF010_1000, 0xF010_1400, 0xF010_1800];
+
+/// ADC register offsets. `[CIT]` §23 ADC register table (PDF p. 2201).
+pub mod adc {
+    /// Global control (ANON in bits 9:8).
+    pub const GLOBCTR: u32 = 0x30;
+    /// Global status (ANON mirrors GLOBCTR.ANON once the analog part is up).
+    pub const GLOBSTR: u32 = 0x38;
+}
+
+/// How long one MSC frame takes, in CPU cycles. `[SUP]`.
+pub const MSC_FRAME_CYCLES: u64 = 64;
+
+/// Is `reg` (word address) a service request control register the model knows?
+///
+/// Every SRC has the same layout: SRPN 7:0, TOS 10, SRE 12, SRR 13 (`rh`), CLRR 14 (`w`,
+/// clears SRR), SETR 15 (`w`, sets SRR). `[CIT]` User's Manual V1.1, SRC register
+/// description (e.g. PDF p. 1244 for the SSC, same fields in every module).
+#[must_use]
+pub fn is_src(reg: u32) -> bool {
+    SSC_BASES
+        .iter()
+        .any(|&b| [ssc::TSRC, ssc::RSRC, ssc::ESRC].contains(&(reg.wrapping_sub(b))))
+}
+
+/// The peripheral register file: a byte latch plus the little state the modelled
+/// behaviour needs.
+#[derive(Debug, Default)]
+pub struct Regs {
+    latch: HashMap<u32, u8>,
+    /// SSC frames finished whose receive request is still to be raised, per module.
+    ssc_rx_pending: [u32; 2],
+    /// Time now, in CPU clock cycles since reset (the machine advances it).
+    pub now: u64,
+    /// Per MSC module: when the next data frame ends (DEDI rises), in cycles.
+    msc_data_due: [u64; 2],
+    /// Per MSC module: when the pending command frame ends (CP falls), in cycles.
+    msc_cmd_due: [u64; 2],
+}
+
+impl Regs {
+    /// Read byte `a`.
+    #[must_use]
+    pub fn read(&self, a: u32) -> u8 {
+        if let Some(b) = id_byte(a) {
+            return b;
+        }
+        if let Some(b) = self.timed_byte(a) {
+            return b;
+        }
+        self.byte(a)
+    }
+
+    /// The 56-bit STM count now. `[CIT]` §14 STM: fSTM = fSYS / RMC, RMC = 2 after reset
+    /// (PDF p. 1111). `[SUP]`: the core is taken to run one instruction per fSYS cycle and
+    /// RMC is not read back from `STM_CLC` yet.
+    #[must_use]
+    pub fn stm(&self) -> u64 {
+        (self.now / 2) & ((1 << 56) - 1)
+    }
+
+    /// Bytes whose value depends on time.
+    fn timed_byte(&self, a: u32) -> Option<u8> {
+        let reg = a & !3;
+        let sh = 8 * (a & 3);
+        if (STM_BASE + stm::TIM0..=STM_BASE + stm::CAP).contains(&reg) {
+            let n = (reg - STM_BASE - stm::TIM0) / 4;
+            let shift = [0, 4, 8, 12, 16, 20, 32, 32][n as usize];
+            return Some((self.stm() >> shift >> sh) as u8);
+        }
+        for &b in &ADC_BASES {
+            if a == b + adc::GLOBSTR + 1 {
+                // `[SUP]`: the analog part powers up at once.
+                let ctr = self.byte(b + adc::GLOBCTR + 1) & 0x03;
+                return Some((self.byte(a) & !0x03) | ctr);
+            }
+        }
+        for (i, &b) in MSC_BASES.iter().enumerate() {
+            if reg == b + msc::ISR {
+                let mut v = u32::from_le_bytes(self.word(reg));
+                if self.now >= self.msc_data_due[i] {
+                    v |= 1; // DEDI
+                }
+                return Some((v >> sh) as u8);
+            }
+            if reg == b + msc::DSC {
+                let mut v = u32::from_le_bytes(self.word(reg)) & !2;
+                if self.now < self.msc_cmd_due[i] {
+                    v |= 2; // CP
+                }
+                return Some((v >> sh) as u8);
+            }
+            if reg == b + msc::ISC {
+                return Some(0);
+            }
+        }
+        None
+    }
+
+    fn word(&self, reg: u32) -> [u8; 4] {
+        [0, 1, 2, 3].map(|k| self.byte(reg + k))
+    }
+
+    /// MSC writes: ISC clears/sets interrupt flags, DC starts a command frame.
+    /// `[CIT]` §18 MSC, ISR/ISC/DSC (PDF pp. 1300–1310). `[SUP]`: a frame takes
+    /// [`MSC_FRAME_CYCLES`]; data frames repeat on their own.
+    fn msc_write(&mut self, a: u32, value: u8) -> bool {
+        for (i, &b) in MSC_BASES.iter().enumerate() {
+            if a == b + msc::ISC {
+                let isr = self.latch.entry(b + msc::ISR).or_insert(0);
+                *isr &= !(value & 0x0f);
+                if value & 1 != 0 {
+                    self.msc_data_due[i] = self.now + MSC_FRAME_CYCLES;
+                }
+                return true;
+            }
+            if a == b + msc::ISC + 2 {
+                *self.latch.entry(b + msc::ISR).or_insert(0) |= value & 0x0f;
+                return true;
+            }
+            if (b + msc::ISC..b + msc::ISC + 4).contains(&a) {
+                return true;
+            }
+            if a == b + msc::DC {
+                self.msc_cmd_due[i] = self.now + MSC_FRAME_CYCLES;
+                *self.latch.entry(b + msc::ISR).or_insert(0) |= 2; // DECI when it ends
+            }
+        }
+        false
+    }
+
+    fn byte(&self, a: u32) -> u8 {
+        self.latch.get(&a).copied().unwrap_or(0)
+    }
+
+    /// Software writes `value` to byte `a`.
+    pub fn write(&mut self, a: u32, value: u8) {
+        let old = self.byte(a);
+        let reg = a & !3;
+        if is_src(reg) && a & 3 == 1 {
+            // Byte 1 holds SRE (bit 4), SRR (5), CLRR (6), SETR (7).
+            let mut srr = old & 0x20;
+            if value & 0x80 != 0 {
+                srr = 0x20;
+            }
+            if value & 0x40 != 0 {
+                srr = 0;
+                // A frame already shifted behind this one raises the request again.
+                for (i, &b) in SSC_BASES.iter().enumerate() {
+                    if reg == b + ssc::RSRC && self.ssc_rx_pending[i] > 0 {
+                        self.ssc_rx_pending[i] -= 1;
+                        srr = 0x20;
+                    }
+                }
+            }
+            self.latch.insert(a, (value & 0x1f) | srr);
+            return;
+        }
+        if self.msc_write(a, value) {
+            return;
+        }
+        self.latch.insert(a, value & !self_clearing_byte_mask(a));
+        self.after_write(a);
+    }
+
+    /// What the hardware does by itself once byte `a` has been written.
+    ///
+    /// SSC: writing the low byte of TB starts a frame; the model finishes it at once. RB
+    /// gets what the (absent) slave shifted back (`[SUP]`: 0, no device attached yet),
+    /// the transmit request is raised (TB is free again) and so is the receive request —
+    /// or, if software has not yet cleared the previous one, it is queued, as the
+    /// hardware's transmit buffer lets a second frame follow the one being received. BSY
+    /// reads clear.
+    fn after_write(&mut self, a: u32) {
+        for (i, &b) in SSC_BASES.iter().enumerate() {
+            if a == b + ssc::TB {
+                for k in 0..4 {
+                    self.latch.insert(b + ssc::RB + k, 0);
+                }
+                *self.latch.entry(b + ssc::TSRC + 1).or_insert(0) |= 0x20;
+                let rx = self.latch.entry(b + ssc::RSRC + 1).or_insert(0);
+                if *rx & 0x20 == 0 {
+                    *rx |= 0x20;
+                } else {
+                    self.ssc_rx_pending[i] += 1;
+                }
+                *self.latch.entry(b + ssc::STAT + 1).or_insert(0) &= !0x10;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_registers_read_by_byte() {
+        let v: u32 = (0..4)
+            .map(|i| u32::from(id_byte(0xF87F_FD08 + i).unwrap()) << (8 * i))
+            .sum();
+        assert_eq!(v, 0x000B_C005);
+        assert_eq!(id_byte(0xF87F_FD0C), None);
+    }
+
+    #[test]
+    fn ssc_frame_completes_at_once() {
+        let mut m = crate::Machine::new(&[], 0);
+        use tricore::Bus;
+        let b = SSC_BASES[1];
+        m.write32(b + ssc::RSRC, 1 << 14); // CLRR
+        assert_eq!(m.read32(b + ssc::RSRC) & (1 << 13), 0);
+        m.write32(b + ssc::TB, 0xd43f);
+        assert_ne!(
+            m.read32(b + ssc::RSRC) & (1 << 13),
+            0,
+            "receive request raised"
+        );
+        assert_eq!(m.read32(b + ssc::STAT) & (1 << 12), 0, "not busy");
+        m.write32(b + ssc::RSRC, (1 << 14) | (1 << 12));
+        assert_eq!(m.read32(b + ssc::RSRC), 1 << 12, "CLRR clears SRR, reads 0");
+        m.write32(b + ssc::RSRC, 1 << 15);
+        assert_eq!(m.read32(b + ssc::RSRC), 1 << 13, "SETR sets SRR");
+    }
+
+    #[test]
+    fn id_addresses_are_unique() {
+        for (i, a) in ID_REGS.iter().enumerate() {
+            assert!(
+                ID_REGS[i + 1..].iter().all(|b| b.addr != a.addr),
+                "{}",
+                a.name
+            );
+            assert_eq!(a.addr & 3, 0, "{}", a.name);
+        }
+    }
+}

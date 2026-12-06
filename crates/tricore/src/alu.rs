@@ -152,6 +152,91 @@ impl Cpu {
         (p as u32, hi)
     }
 
+    /// MADD/MSUB with a 32-bit result: `acc ± a*b`, V when the exact result does not fit
+    /// (QEMU `gen_madd32_d`/`gen_msub32_d`).
+    pub(crate) fn mac32(&mut self, acc: u32, a: u32, b: u32, sub: bool) -> u32 {
+        let x = mac_exact_s(acc, a, b, sub);
+        let r = x as u32;
+        let ovf = x > i64::from(i32::MAX) || x < i64::from(i32::MIN);
+        self.set_v_bit31(if ovf { 0x8000_0000 } else { 0 });
+        self.set_av(r);
+        r
+    }
+
+    /// MADDS/MSUBS: signed, saturated to 32 bits.
+    pub(crate) fn macs32(&mut self, acc: u32, a: u32, b: u32, sub: bool) -> u32 {
+        self.ssov32(mac_exact_s(acc, a, b, sub))
+    }
+
+    /// MADDS.U/MSUBS.U: unsigned, saturated to 32 bits (QEMU `madd32_suov`/`msub32_suov`).
+    pub(crate) fn macsu32(&mut self, acc: u32, a: u32, b: u32, sub: bool) -> u32 {
+        let mul = u64::from(a) * u64::from(b);
+        if !sub {
+            return self.suov32_pos(u64::from(acc) + mul);
+        }
+        let r = u64::from(acc).wrapping_sub(mul);
+        self.set_av(r as u32);
+        if mul > u64::from(acc) {
+            self.psw |= PSW_V | PSW_SV;
+            0
+        } else {
+            self.psw &= !PSW_V;
+            r as u32
+        }
+    }
+
+    /// MADD/MSUB (64-bit, signed, wrapping): `acc ± a*b` on `(lo, hi)`.
+    pub(crate) fn mac64(&mut self, acc: (u32, u32), a: u32, b: u32, sub: bool) -> (u32, u32) {
+        let (r, ovf) = mac64_s(acc, a, b, sub);
+        self.set_v_bit31(if ovf { 0x8000_0000 } else { 0 });
+        let hi = (r >> 32) as u32;
+        self.set_av(hi);
+        (r as u32, hi)
+    }
+
+    /// MADDS/MSUBS (64-bit, signed, saturated) — QEMU `madd64_ssov`/`msub64_ssov`.
+    pub(crate) fn macs64(&mut self, acc: (u32, u32), a: u32, b: u32, sub: bool) -> (u32, u32) {
+        let (r, ovf) = mac64_s(acc, a, b, sub);
+        self.set_av((r >> 32) as u32);
+        let r = if ovf {
+            self.psw |= PSW_V | PSW_SV;
+            let mul_neg = (i64::from(a as i32) * i64::from(b as i32)) < 0;
+            // Overflow goes the way of the product (or against it for a subtraction).
+            if mul_neg == sub {
+                i64::MAX as u64
+            } else {
+                i64::MIN as u64
+            }
+        } else {
+            self.psw &= !PSW_V;
+            r
+        };
+        (r as u32, (r >> 32) as u32)
+    }
+
+    /// MADD.U/MSUB.U (64-bit, unsigned, wrapping).
+    pub(crate) fn macu64(&mut self, acc: (u32, u32), a: u32, b: u32, sub: bool) -> (u32, u32) {
+        let (r, ovf) = mac64_u(acc, a, b, sub);
+        self.set_v_bit31(if ovf { 0x8000_0000 } else { 0 });
+        let hi = (r >> 32) as u32;
+        self.set_av(hi);
+        (r as u32, hi)
+    }
+
+    /// MADDS.U/MSUBS.U (64-bit, unsigned, saturated) — QEMU `madd64_suov`/`msub64_suov`.
+    pub(crate) fn macsu64(&mut self, acc: (u32, u32), a: u32, b: u32, sub: bool) -> (u32, u32) {
+        let (r, ovf) = mac64_u(acc, a, b, sub);
+        self.set_av((r >> 32) as u32);
+        let r = if ovf {
+            self.psw |= PSW_V | PSW_SV;
+            if sub { 0 } else { u64::MAX }
+        } else {
+            self.psw &= !PSW_V;
+            r
+        };
+        (r as u32, (r >> 32) as u32)
+    }
+
     /// SHA by a 6-bit signed count, with carry out. Shared by the register and
     /// immediate forms (QEMU's `HELPER(sha)` and `gen_shaci` agree).
     pub(crate) fn sha(&mut self, a: u32, count: i32) -> u32 {
@@ -393,6 +478,40 @@ pub(crate) fn extr_u(a: u32, pos: u32, width: u32) -> u32 {
     (a >> pos) & (u32::MAX >> (32 - width))
 }
 
+/// `acc ± a*b` exactly, all signed 32-bit operands.
+fn mac_exact_s(acc: u32, a: u32, b: u32, sub: bool) -> i64 {
+    let p = i64::from(a as i32) * i64::from(b as i32);
+    let acc = i64::from(acc as i32);
+    if sub { acc - p } else { acc + p }
+}
+
+fn pair64(acc: (u32, u32)) -> u64 {
+    u64::from(acc.0) | u64::from(acc.1) << 32
+}
+
+/// 64-bit signed `acc ± a*b`, wrapped, and whether it overflowed.
+fn mac64_s(acc: (u32, u32), a: u32, b: u32, sub: bool) -> (u64, bool) {
+    let p = i64::from(a as i32) * i64::from(b as i32);
+    let acc = pair64(acc) as i64;
+    let (r, o) = if sub {
+        acc.overflowing_sub(p)
+    } else {
+        acc.overflowing_add(p)
+    };
+    (r as u64, o)
+}
+
+/// 64-bit unsigned `acc ± a*b`, wrapped, and whether it overflowed.
+fn mac64_u(acc: (u32, u32), a: u32, b: u32, sub: bool) -> (u64, bool) {
+    let p = u64::from(a) * u64::from(b);
+    let acc = pair64(acc);
+    if sub {
+        acc.overflowing_sub(p)
+    } else {
+        acc.overflowing_add(p)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +576,36 @@ mod tests {
         assert_eq!(insert(0xffff_ffff, 0, 4, 8), 0xffff_f00f);
         assert_eq!(extr(0x0000_0f00, 8, 4), 0xffff_ffff);
         assert_eq!(extr_u(0x0000_0f00, 8, 4), 0xf);
+    }
+
+    #[test]
+    fn multiply_accumulate() {
+        let mut c = Cpu::default();
+        assert_eq!(c.mac32(10, 3, 4, false), 22);
+        assert_eq!(c.mac32(10, 3, 4, true), (-2i32) as u32);
+        assert!(!c.flag(PSW_V));
+        c.mac32(0x7fff_ffff, 1, 1, false);
+        assert!(c.flag(PSW_V) && c.flag(PSW_SV), "32-bit wrap sets V");
+        assert_eq!(c.macs32(0x7fff_ffff, 2, 2, false), 0x7fff_ffff, "saturates");
+        assert_eq!(c.macs32(0x8000_0000, 2, 2, true), 0x8000_0000);
+        assert_eq!(c.macsu32(5, 2, 3, true), 0, "unsigned floor");
+        assert_eq!(c.macsu32(u32::MAX, 2, 3, false), u32::MAX);
+        // 64-bit: exact 0x1_0000_0000 * x fits.
+        assert_eq!(c.mac64((1, 0), 0x1_0000, 0x1_0000, false), (1, 1));
+        assert!(!c.flag(PSW_V));
+        assert_eq!(c.mac64((0, 0), 2, 3, true), (-6i32 as u32, u32::MAX));
+        assert_eq!(
+            c.macs64((u32::MAX, 0x7fff_ffff), 1, 1, false),
+            (u32::MAX, 0x7fff_ffff)
+        );
+        assert!(c.flag(PSW_V));
+        assert_eq!(c.macs64((0, 0x8000_0000), 1, 1, true), (0, 0x8000_0000));
+        assert_eq!(c.macu64((u32::MAX, u32::MAX), 1, 1, false), (0, 0));
+        assert!(c.flag(PSW_V), "unsigned carry out");
+        assert_eq!(c.macsu64((1, 0), 1, 2, true), (0, 0));
+        assert_eq!(
+            c.macsu64((u32::MAX, u32::MAX), 1, 1, false),
+            (u32::MAX, u32::MAX)
+        );
     }
 }
