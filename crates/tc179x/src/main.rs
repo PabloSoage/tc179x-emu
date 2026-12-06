@@ -107,6 +107,8 @@ struct Opts {
     break_at: Option<u32>,
     stop_leaving_flash: bool,
     profile: bool,
+    watch: Option<u32>,
+    history: usize,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -127,6 +129,8 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         break_at: None,
         stop_leaving_flash: false,
         profile: false,
+        watch: None,
+        history: 24,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -145,6 +149,14 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
+            "--history" => {
+                o.history = it
+                    .next()
+                    .ok_or("--history needs N")?
+                    .parse()
+                    .map_err(|e| format!("--history: {e}"))?;
+            }
+            "--watch" => o.watch = Some(parse_u32(it.next().ok_or("--watch needs ADDR")?)?),
             "--dump" => {
                 let v = it.next().ok_or("--dump needs START..END FILE")?;
                 let (a, b) = v.split_once("..").ok_or("--dump takes START..END FILE")?;
@@ -274,6 +286,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             .ok_or("no --entry given and no Bosch block header found to derive one")?,
     };
     let mut m = Machine::new(&img, entry);
+    m.watch = o.watch.map(|w| tc1797::map::canonical(w) & !3);
     if !o.no_ssw {
         m.ssw_handoff();
     }
@@ -286,7 +299,7 @@ fn boot(args: &[String]) -> Result<(), String> {
         session::RunOptions {
             max_steps: o.steps,
             stop_on_trap: !o.run_traps,
-            history: 24,
+            history: o.history,
             stop_leaving_flash: o.stop_leaving_flash,
             break_at: o.break_at,
             profile: o.profile,
@@ -334,11 +347,30 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("      {}", line.join(" "));
         }
     }
+    for (pc, a, v) in &m.watch_hits {
+        println!("  watch: pc {pc:#010x} wrote {v:#04x} to {a:#010x}");
+    }
+    let out = m.can_outbox();
+    if !out.is_empty() {
+        let mut ids: std::collections::BTreeMap<(u8, u32), usize> =
+            std::collections::BTreeMap::new();
+        for f in &out {
+            *ids.entry((f.node, f.id)).or_default() += 1;
+        }
+        let v: Vec<String> = ids
+            .iter()
+            .map(|((node, id), n)| format!("n{node}:{id:#x}x{n}"))
+            .collect();
+        println!("  can: {} frame(s) sent: {}", out.len(), v.join(" "));
+    }
     if !m.pcp_channels.is_empty() {
         let v: Vec<String> = m
             .pcp_channels
             .iter()
-            .map(|(c, n)| format!("ch {c}: {n}"))
+            .map(|(c, n)| {
+                let src = m.pcp_sources.get(c).copied().unwrap_or(0);
+                format!("ch {c}: {n} (node {src:#010x})")
+            })
             .collect();
         println!(
             "  pcp: {} instruction(s); channels started: {}",

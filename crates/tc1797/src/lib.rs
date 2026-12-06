@@ -10,6 +10,7 @@
 //! behaviour yet.
 
 pub mod boot;
+pub mod can;
 pub mod ihex;
 mod machine;
 pub mod map;

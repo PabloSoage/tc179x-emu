@@ -275,6 +275,12 @@ pub mod adc {
     pub const GLOBSTR: u32 = 0x38;
 }
 
+/// Cycles an interrupt arbitration round takes after a new request: four arbitration
+/// cycles of two clocks each, the reset setting of `ICR.CARBCYC`/`CONECYC`. `[CIT]`
+/// UM V1.1 §13.4.1–13.4.2 (PDF pp. 1097–1098). `[SUP]`: CPU clock = system clock, one
+/// instruction per cycle.
+pub const ARBITRATION_CYCLES: u64 = 8;
+
 /// How long one MSC frame takes, in CPU cycles. `[SUP]`.
 pub const MSC_FRAME_CYCLES: u64 = 64;
 
@@ -310,6 +316,7 @@ pub fn is_src(reg: u32) -> bool {
         || ASC.contains(&reg)
         || CPU_SRCS.contains(&reg)
         || (PCP_REGS + 0xD0..PCP_REGS + 0x100).contains(&reg) && reg & 3 == 0
+        || (crate::can::CAN_BASE + 0xC0..crate::can::CAN_BASE + 0x100).contains(&reg)
 }
 
 /// A service request the CPU could take: its node and priority.
@@ -325,7 +332,9 @@ pub struct Request {
 /// behaviour needs.
 #[derive(Debug, Default)]
 pub struct Regs {
-    latch: AddrMap<u8>,
+    pub(crate) latch: AddrMap<u8>,
+    /// MultiCAN state beyond plain registers.
+    pub(crate) can: crate::can::MultiCan,
     /// SSC frames finished whose receive request is still to be raised, per module.
     ssc_rx_pending: [u32; 2],
     /// Time now, in CPU clock cycles since reset (the machine advances it).
@@ -342,6 +351,8 @@ pub struct Regs {
     pending: std::collections::BTreeSet<u32>,
     /// Cached arbitration results (CPU, PCP); recomputed when a node changes.
     arb: Option<(Option<Request>, Option<Request>)>,
+    /// Cycle at which the arbitration started by the latest new request completes.
+    arb_done: u64,
     /// Cached `PCP_CS`.
     pcp_cs: u32,
 }
@@ -352,6 +363,10 @@ impl Regs {
         self.arb = None;
         let b = self.latch.entry(src + 1).or_insert(0);
         if on {
+            if *b & 0x20 == 0 {
+                // A new request starts a new arbitration round.
+                self.arb_done = self.now + ARBITRATION_CYCLES;
+            }
             *b |= 0x20;
             self.pending.insert(src);
         } else {
@@ -395,6 +410,9 @@ impl Regs {
 
     /// The highest-priority request to the CPU (cached; see `arbitrate_now`).
     pub fn arbitrate(&mut self) -> Option<Request> {
+        if self.now < self.arb_done {
+            return None;
+        }
         self.arbitration().0
     }
 
@@ -459,7 +477,7 @@ impl Regs {
         self.update_next_event();
     }
 
-    fn word_u32(&self, reg: u32) -> u32 {
+    pub(crate) fn word_u32(&self, reg: u32) -> u32 {
         u32::from_le_bytes(self.word(reg))
     }
 
@@ -542,6 +560,11 @@ impl Regs {
     pub fn read(&self, a: u32) -> u8 {
         if let Some(b) = id_byte(a) {
             return b;
+        }
+        if Self::is_can(a) {
+            if let Some(b) = self.can_read(a) {
+                return b;
+            }
         }
         if let Some(b) = self.timed_byte(a) {
             return b;
@@ -635,7 +658,7 @@ impl Regs {
         false
     }
 
-    fn byte(&self, a: u32) -> u8 {
+    pub(crate) fn byte(&self, a: u32) -> u8 {
         self.latch.get(&a).copied().unwrap_or(0)
     }
 
@@ -664,6 +687,9 @@ impl Regs {
             }
             self.latch.insert(a, value & 0x1f);
             self.set_srr(reg, srr != 0);
+            return;
+        }
+        if Self::is_can(a) && self.can_write(a, value) {
             return;
         }
         if self.msc_write(a, value) || self.stm_write(a, value) {

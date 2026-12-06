@@ -28,6 +28,9 @@ pub struct Access {
 /// features (PDF p. 61). The EDC17 images seen so far fill their own gaps with 0xAF.
 pub const ERASED: u8 = 0x00;
 
+/// Instructions after interrupts are re-enabled during which no request is taken. `[SUP]`.
+pub const IRQ_SHADOW: u8 = 3;
+
 /// A TC1797 with a flash image, the on-chip RAMs and peripheral space.
 ///
 /// Peripheral registers are not modelled yet: each byte written is kept and read back
@@ -49,8 +52,18 @@ pub struct Machine {
     pub pcp: pcp::Pcp,
     /// PCP channel starts, by channel number.
     pub pcp_channels: BTreeMap<u8, u64>,
+    /// The service request node that last started each PCP channel.
+    pub pcp_sources: BTreeMap<u8, u32>,
     /// PCP channels that stopped on an error (first 32 kept).
     pub pcp_faults: Vec<pcp::Step>,
+    /// Word address to watch for writes, if any.
+    pub watch: Option<u32>,
+    /// Writes seen to the watched word: (pc, byte address, value), the last 64.
+    pub watch_hits: Vec<(u32, u32, u8)>,
+    /// PC of the instruction being executed (for the watchpoint).
+    cur_pc: u32,
+    /// Instructions left before a just-enabled interrupt system can take a request.
+    irq_shadow: u8,
     /// The CPU core.
     pub cpu: Cpu,
 }
@@ -80,6 +93,11 @@ impl Machine {
             interrupts: BTreeMap::new(),
             pcp: pcp::Pcp::default(),
             pcp_channels: BTreeMap::new(),
+            pcp_sources: BTreeMap::new(),
+            watch: None,
+            watch_hits: Vec::new(),
+            cur_pc: 0,
+            irq_shadow: 0,
             pcp_faults: Vec::new(),
             cpu: Cpu::reset(entry),
         }
@@ -141,6 +159,16 @@ impl Machine {
             .map(|i| (i, (a - self.rams[i].region.start) as usize))
     }
 
+    /// Deliver a CAN frame from the bus (see [`crate::can`]).
+    pub fn can_receive(&mut self, f: &crate::can::Frame) -> Option<usize> {
+        self.regs.can_receive(f)
+    }
+
+    /// Take the CAN frames the firmware has transmitted since the last call.
+    pub fn can_outbox(&mut self) -> Vec<crate::can::Frame> {
+        std::mem::take(&mut self.regs.can.outbox)
+    }
+
     /// Is `addr` in program flash (either view)?
     #[must_use]
     pub fn is_flash(addr: u32) -> bool {
@@ -159,7 +187,9 @@ impl Machine {
         self.regs.now += 1;
         self.regs.tick();
         let mut cpu = std::mem::take(&mut self.cpu);
-        if let Some(req) = self.regs.arbitrate() {
+        let shadow = self.irq_shadow > 0;
+        self.irq_shadow = self.irq_shadow.saturating_sub(1);
+        if let Some(req) = self.regs.arbitrate().filter(|_| !shadow) {
             if cpu.accepts_interrupt(req.srpn) {
                 // The acknowledge clears SRR in the node being serviced.
                 self.regs.set_srr(req.src, false);
@@ -171,7 +201,15 @@ impl Machine {
                 *self.interrupts.entry(req.srpn).or_default() += 1;
             }
         }
+        let ie_before = cpu.icr & tricore::ICR_IE != 0;
+        self.cur_pc = cpu.pc;
         let r = cpu.step(self);
+        if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
+            // `[SUP]` The TriCore pipeline does not take a request in the few
+            // instructions after the interrupt system is re-enabled: EDC17 code relies
+            // on `enable; rslcx; nop; ret` running as a unit (the manual gives no figure).
+            self.irq_shadow = IRQ_SHADOW;
+        }
         self.cpu = cpu;
         self.pcp_step();
         r
@@ -191,6 +229,7 @@ impl Machine {
             self.regs.arbitrate_pcp().and_then(|req| {
                 self.regs.set_srr(req.src, false);
                 *self.pcp_channels.entry(req.srpn).or_default() += 1;
+                self.pcp_sources.insert(req.srpn, req.src);
                 p.start(self, req.srpn, cfg)
             })
         } else {
@@ -236,6 +275,12 @@ impl Bus for Machine {
     }
 
     fn write8(&mut self, addr: u32, value: u8) {
+        if self.watch == Some(map::canonical(addr) & !3) {
+            if self.watch_hits.len() == 64 {
+                self.watch_hits.remove(0);
+            }
+            self.watch_hits.push((self.cur_pc, addr, value));
+        }
         if let Some((i, off)) = self.ram_slot(addr) {
             self.rams[i].bytes[off] = value;
             return;
