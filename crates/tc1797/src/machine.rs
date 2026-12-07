@@ -185,6 +185,26 @@ impl Machine {
         &mut self.regs.adc
     }
 
+    /// Attach (or detach) a crank/cam wheel generator to the GPTA inputs.
+    pub fn set_wheel(&mut self, w: Option<crate::gpta_io::Wheel>) {
+        self.regs.set_wheel(w);
+    }
+
+    /// Change the wheel generator's speed.
+    pub fn set_rpm(&mut self, rpm: f64) {
+        self.regs.set_rpm(rpm);
+    }
+
+    /// GPTA activity per unit: (LTC events, GTC captures, GPTA service request flags).
+    #[must_use]
+    pub fn gpta_activity(&self) -> [(u64, u64, [u32; 4]); 3] {
+        self.regs
+            .gpta
+            .units
+            .each_ref()
+            .map(|u| (u.events, u.io.captures, u.io.srs))
+    }
+
     /// Conversions done by each ADC kernel.
     #[must_use]
     pub fn adc_conversions(&self) -> [u64; 3] {

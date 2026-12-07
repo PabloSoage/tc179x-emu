@@ -44,6 +44,7 @@ fn main() -> ExitCode {
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
+              [--wheel U.IN[,U.IN]@RPM[/PULSE_US]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -125,6 +126,7 @@ struct Opts {
     a2l: Option<String>,
     show: Vec<String>,
     sample: u64,
+    wheel: Option<tc1797::gpta_io::Wheel>,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -154,6 +156,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         a2l: None,
         show: Vec::new(),
         sample: 0,
+        wheel: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -198,6 +201,10 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .replace('_', "")
                     .parse()
                     .map_err(|e| format!("--sample: {e}"))?;
+            }
+            "--wheel" => {
+                let v = it.next().ok_or("--wheel needs U.IN[,U.IN]@RPM")?;
+                o.wheel = Some(parse_wheel(v)?);
             }
             "--timing" => o.timing.set(it.next().ok_or("--timing needs key=value")?)?,
             "--req" => {
@@ -349,6 +356,7 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     };
     let mut m = Machine::new(&img, entry);
     *m.timing_mut() = o.timing;
+    m.set_wheel(o.wheel);
     for &(k, c, v) in &o.adc {
         m.adc_mut().set_input(k, c, v);
     }
@@ -545,6 +553,14 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     }
     println!("  adc conversions: {:?}", m.adc_conversions());
+    for (u, (ev, cap, srs)) in m.gpta_activity().iter().enumerate() {
+        if *ev > 0 || *cap > 0 {
+            println!(
+                "  gpta{u}: {ev} ltc event(s), {cap} gtc capture(s), srs {:08x} {:08x}",
+                srs[0], srs[1]
+            );
+        }
+    }
     if !m.interrupts.is_empty() {
         let v: Vec<String> = m
             .interrupts
@@ -595,6 +611,31 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `U.IN[,U.IN]@RPM`: crank line, optional cam line, speed.
+fn parse_wheel(v: &str) -> Result<tc1797::gpta_io::Wheel, String> {
+    let bad = || format!("--wheel {v:?}: expected U.IN[,U.IN]@RPM, e.g. 0.8,0.2@800");
+    let (v, pulse_us) = match v.split_once('/') {
+        Some((a, p)) => (a, Some(p.parse::<f64>().map_err(|_| bad())?)),
+        None => (v, None),
+    };
+    let (lines, rpm) = v.split_once('@').ok_or_else(bad)?;
+    let line = |s: &str| -> Result<(usize, u8), String> {
+        let (u, n) = s.split_once('.').ok_or_else(bad)?;
+        let (u, n): (usize, u8) = (u.parse().map_err(|_| bad())?, n.parse().map_err(|_| bad())?);
+        if u > 2 || n > 63 {
+            return Err(bad());
+        }
+        Ok((u, n))
+    };
+    let mut it = lines.split(',');
+    let crank = line(it.next().ok_or_else(bad)?)?;
+    let cam = it.next().map(line).transpose()?;
+    let rpm: f64 = rpm.parse().map_err(|_| bad())?;
+    let mut w = tc1797::gpta_io::Wheel::new(crank, cam, rpm);
+    w.pulse = pulse_us.map(|us| (us * 180.0) as u64);
+    Ok(w)
 }
 
 fn load_a2l(o: &Opts) -> Result<Option<a2l::A2l>, String> {

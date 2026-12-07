@@ -1,0 +1,522 @@
+//! GPTA input side: input lines, filter and prescaler cells (FPC), duty cycle measurement
+//! (DCM), the digital PLL, the global timers (GT) and global timer cells (GTC) in capture
+//! mode, the service request groups, and a crank/cam wheel generator to drive it all.
+//!
+//! `[CIT]` TC1797 User's Manual V1.1, chapter 22: FPC input lines Table 22-10 (p. 1966) and
+//! `FPCCTRk` (p. 2032); DCM §22.3.2.3 (pp. 1891–1893; DCM inputs FPC0/2/3/5 when the PDL
+//! feeds through, p. 1891) and `DCMCTRk` (p. 2037); PLL §22.3.2.4 (pp. 1894–1897) and
+//! `PLLCTR`…`PLLDTR` (pp. 2041–2045); `GTCTRk`/`GTTIMk` (pp. 2046–2047); `GTCCTRk` capture
+//! mode (p. 2051); GTC input multiplexer Table 22-13 (p. 1979, FPC/INT group = FPC[5:0],
+//! INT[1:0]); service request groups Table 22-16 (pp. 1988–1989), nodes `SRCy` at
+//! `7FCH − y·4` (p. 2234), state registers `SRSC0..3`/`SRSS0..3` (pp. 2223–2231).
+//!
+//! `[SUP]`: FPC filters delay an edge by CMP clocks (delayed modes) or not at all
+//! (immediate modes) and do not reject glitches; prescaler modes pass edges through; the
+//! PDL is taken to feed through; the PLL spreads MTI microticks evenly over REV + MTI
+//! f_GPTA clocks after each trigger and keeps that rate (AEN = 0) or stops after MTI pulses
+//! (AEN = 1); GTCs in compare mode, GT compares and GT overflow requests are not modelled.
+
+use crate::gpta::BASES;
+use crate::periph::Regs;
+
+const SRSC0: u32 = 0x10;
+const FPCCTR0: u32 = 0x48;
+const PDLCTR: u32 = 0x78;
+const DCMCTR0: u32 = 0x80;
+const PLLCTR: u32 = 0xC0;
+const PLLMTI: u32 = 0xC4;
+const PLLCNT: u32 = 0xC8;
+const PLLREV: u32 = 0xD0;
+const GTCTR0: u32 = 0xE0;
+const GTC_CTR: u32 = 0x100;
+const SRNR: u32 = 0x30;
+
+/// A signal source inside a unit that cells can listen to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// Input line INn.
+    In(u8),
+    /// Level output of FPCk.
+    Fpc(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Dcm {
+    reset_tick: u64,
+    cav: u32,
+    cov: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Pll {
+    /// f_GPTA tick of the last trigger and microticks emitted before it.
+    start: u64,
+    before: u64,
+    /// MTI and period (REV + MTI) latched at the trigger.
+    n: u64,
+    len: u64,
+    running: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Gt {
+    /// Timer value at `at` (tick, or microtick count for the PLL clock).
+    base: u32,
+    at: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Gtc {
+    x: u32,
+    cen: bool,
+}
+
+/// The input-side state of one unit.
+#[derive(Clone, Debug, Default)]
+pub struct Io {
+    inputs: u64,
+    fpc_out: u8,
+    dcm: [Dcm; 4],
+    pll: Pll,
+    gt: [Gt; 2],
+    gtc: [Gtc; 32],
+    /// Service request state flags SRSC0..3.
+    pub srs: [u32; 4],
+    /// Captures done (for reports).
+    pub captures: u64,
+}
+
+/// A crank wheel with missing teeth and a cam signal, driven into GPTA input lines.
+#[derive(Clone, Copy, Debug)]
+pub struct Wheel {
+    /// Unit and input line of the crank signal.
+    pub crank: (usize, u8),
+    /// Unit and input line of the cam signal, if any.
+    pub cam: Option<(usize, u8)>,
+    /// Teeth on the wheel including the missing ones (60).
+    pub teeth: u32,
+    /// Missing teeth (2).
+    pub missing: u32,
+    /// Engine speed.
+    pub rpm: f64,
+    /// Pulse mode: the line idles high and each tooth is a low pulse this many CPU
+    /// cycles wide (Bosch DG-type sensors encode direction in the width). `None`: a
+    /// square wave, tooth high and gap low.
+    pub pulse: Option<u64>,
+    /// Half-tooth position (0 .. 2·teeth·2 over 720°) and when the next edge is due.
+    pos: u32,
+    next: u64,
+}
+
+impl Wheel {
+    /// A 60-2 wheel on `crank`, optionally a one-window cam on `cam`, at `rpm`.
+    #[must_use]
+    pub fn new(crank: (usize, u8), cam: Option<(usize, u8)>, rpm: f64) -> Self {
+        Self {
+            crank,
+            cam,
+            teeth: 60,
+            missing: 2,
+            rpm,
+            pulse: None,
+            pos: 0,
+            next: 0,
+        }
+    }
+
+    /// Next half-step length: in pulse mode the low pulse, then the rest of the tooth.
+    fn step(&self) -> u64 {
+        match self.pulse {
+            Some(p) => {
+                let tooth = 2 * self.half_tooth();
+                if self.pos % 2 == 0 {
+                    p.min(tooth - 1)
+                } else {
+                    tooth - p.min(tooth - 1)
+                }
+            }
+            None => self.half_tooth(),
+        }
+    }
+
+    /// CPU cycles per half tooth (180 MHz core clock).
+    fn half_tooth(&self) -> u64 {
+        let tooth = 180.0e6 * 60.0 / (self.rpm.max(1.0) * f64::from(self.teeth));
+        (tooth / 2.0).max(1.0) as u64
+    }
+
+    /// Crank and cam levels at half-tooth position `pos`.
+    fn levels(&self, pos: u32) -> (bool, bool) {
+        let per_rev = 2 * self.teeth;
+        let in_rev = pos % per_rev;
+        let tooth = in_rev / 2;
+        // Teeth 0 .. teeth − missing exist; the gap reads low.
+        let present = tooth < self.teeth - self.missing;
+        let crank = if self.pulse.is_some() {
+            !(present && in_rev % 2 == 0)
+        } else {
+            present && in_rev % 2 == 0
+        };
+        // Cam: high for the first half of the first revolution of the 720° cycle.
+        let cam = pos < self.teeth;
+        (crank, cam)
+    }
+}
+
+fn bit(v: u64, n: u8) -> bool {
+    v >> n & 1 != 0
+}
+
+impl Regs {
+    fn gw(&self, u: usize, off: u32) -> u32 {
+        self.word_u32(BASES[u] + off)
+    }
+
+    /// Set GPTA unit `u`'s input line `line` to `level` now.
+    pub fn gpta_input(&mut self, u: usize, line: u8, level: bool) {
+        let io = &mut self.gpta.units[u].io;
+        if bit(io.inputs, line) == level {
+            return;
+        }
+        io.inputs ^= 1 << line;
+        self.gpta_edge(u, Source::In(line), level);
+    }
+
+    /// An edge on `src` of unit `u`: everything listening reacts.
+    fn gpta_edge(&mut self, u: usize, src: Source, level: bool) {
+        // FPCs selecting it.
+        for k in 0..6u8 {
+            let ctr = self.gw(u, FPCCTR0 + 8 * u32::from(k));
+            let ips = (ctr >> 19) & 7;
+            let sel = match ips {
+                0..=3 => Some(Source::In([0, 2, 4, 6, 8, 10][k as usize] + 12 * ips as u8)),
+                5 => Some(Source::Fpc((k + 5) % 6)),
+                _ => None,
+            };
+            if sel != Some(src) {
+                continue;
+            }
+            let delay = match (ctr >> 16) & 7 {
+                0 => u64::from(ctr & 0xffff),
+                4 if level => u64::from(ctr & 0xffff),
+                5 if !level => u64::from(ctr & 0xffff),
+                _ => 0,
+            };
+            let at = self.gpta_cycle_of_tick(self.gpta_ticks(self.now) + delay);
+            self.gpta.pending.push((at, u, k, level));
+            self.gpta.due = self.gpta.due.min(at);
+        }
+        // GTCs capturing it.
+        for g in 0..32usize {
+            if self.gtc_source(u, g) == Some(src) {
+                self.gtc_capture(u, g, level);
+            }
+        }
+        // DCMs fed by FPC0/2/3/5 (PDL in feed-through).
+        if let Source::Fpc(k) = src {
+            let pdl = self.gw(u, PDLCTR);
+            let d = match k {
+                0 if pdl & 1 == 0 => Some(0),
+                2 if pdl & 2 == 0 => Some(1),
+                3 if pdl & 0x10 == 0 => Some(2),
+                5 if pdl & 0x20 == 0 => Some(3),
+                _ => None,
+            };
+            if let Some(d) = d {
+                self.dcm_edge(u, d, level);
+            }
+        }
+    }
+
+    /// FPC output changes that have come due.
+    pub(crate) fn gpta_io_tick(&mut self) {
+        while let Some(i) = self
+            .gpta
+            .pending
+            .iter()
+            .position(|&(at, ..)| at <= self.now)
+        {
+            let (_, u, k, level) = self.gpta.pending.swap_remove(i);
+            let io = &mut self.gpta.units[u].io;
+            if bit(u64::from(io.fpc_out), k) != level {
+                io.fpc_out ^= 1 << k;
+                self.gpta_edge(u, Source::Fpc(k), level);
+            }
+        }
+        if let Some(mut w) = self.gpta.wheel {
+            while w.next <= self.now {
+                w.pos = (w.pos + 1) % (4 * w.teeth);
+                let (crank, cam) = w.levels(w.pos);
+                self.gpta_input(w.crank.0, w.crank.1, crank);
+                if let Some((cu, cl)) = w.cam {
+                    self.gpta_input(cu, cl, cam);
+                }
+                w.next += w.step();
+            }
+            self.gpta.wheel = Some(w);
+        }
+    }
+
+    /// Earliest cycle at which the input side has work.
+    pub(crate) fn gpta_io_due(&self) -> u64 {
+        let p = self.gpta.pending.iter().map(|&(at, ..)| at).min();
+        let w = self.gpta.wheel.map(|w| w.next);
+        p.into_iter().chain(w).min().unwrap_or(u64::MAX)
+    }
+
+    /// The source GTC `g` listens to (GIMCR in the multiplexer array).
+    fn gtc_source(&self, u: usize, g: usize) -> Option<Source> {
+        let unit = &self.gpta.units[u];
+        let grp = g / 8;
+        let idx = if g % 8 < 4 { 47 } else { 46 } + 2 * (3 - grp);
+        let byte = (unit.mra.get(idx).copied()? >> (8 * (g % 4))) & 0xff;
+        if byte & 0x80 == 0 || u == 2 {
+            return None;
+        }
+        let line = (byte & 7) as u8;
+        match (byte >> 4) & 7 {
+            0 => Some(Source::In(8 * grp as u8 + line)),
+            1 if grp < 3 => Some(Source::In(32 + 8 * grp as u8 + line)),
+            4 if line < 6 => Some(Source::Fpc(line)),
+            _ => None,
+        }
+    }
+
+    /// The value of global timer `k` now.
+    fn gt_value(&self, u: usize, k: usize) -> u32 {
+        let mux = (self.gw(u, GTCTR0 + 16 * k as u32) >> 4) & 7;
+        let gt = self.gpta.units[u].io.gt[k];
+        let now = self.gt_count(u, mux);
+        gt.base.wrapping_add(now.wrapping_sub(gt.at) as u32) & 0xff_ffff
+    }
+
+    /// The running count of clock bus line `mux` (pulses since start).
+    fn gt_count(&self, u: usize, mux: u32) -> u64 {
+        let ticks = self.gpta_ticks(self.now);
+        if mux == 1 {
+            return self.pll_emitted(u, ticks);
+        }
+        let ck = self.gw(if u == 2 { 0 } else { u }, 0xD8);
+        match crate::gpta::clock_line_div(mux, ck) {
+            0 => 0,
+            d => ticks / d,
+        }
+    }
+
+    /// Microticks the PLL has emitted up to f_GPTA tick `t`.
+    fn pll_emitted(&self, u: usize, t: u64) -> u64 {
+        let p = self.gpta.units[u].io.pll;
+        if !p.running || p.len == 0 {
+            return p.before;
+        }
+        let aen = self.gw(u, PLLCTR) & 4 != 0;
+        let mut n = t.saturating_sub(p.start) * p.n / p.len;
+        if aen {
+            n = n.min(p.n);
+        }
+        p.before + n
+    }
+
+    fn gtc_capture(&mut self, u: usize, g: usize, level: bool) {
+        let ctr = self.gw(u, GTC_CTR + 8 * g as u32);
+        let m = ctr & 3;
+        if m >= 2 || !self.gpta.units[u].io.gtc[g].cen {
+            return; // compare mode not modelled
+        }
+        let edge = if level { ctr & 0x10 } else { ctr & 0x20 };
+        if edge == 0 {
+            return;
+        }
+        let x = self.gt_value(u, m as usize);
+        let io = &mut self.gpta.units[u].io;
+        io.gtc[g].x = x;
+        io.captures += 1;
+        if ctr & 4 != 0 {
+            io.gtc[g].cen = false;
+        }
+        io.srs[1] |= 1 << g;
+        if ctr & 8 != 0 {
+            let redirect = g % 2 == 1 && self.gw(u, SRNR) >> (g / 2) & 1 != 0;
+            let y = if redirect { 22 + g / 2 } else { 6 + g / 2 };
+            self.gpta_sr(u, y);
+        }
+    }
+
+    fn dcm_edge(&mut self, u: usize, d: usize, level: bool) {
+        let ctr = self.gw(u, DCMCTR0 + 16 * d as u32);
+        let ticks = self.gpta_ticks(self.now);
+        let io = &mut self.gpta.units[u].io;
+        let tim = (ticks - io.dcm[d].reset_tick.min(ticks)) as u32 & 0xff_ffff;
+        let rca = ctr & 1 != 0;
+        if level == rca {
+            io.dcm[d].cav = tim;
+        } else if ctr & 2 != 0 {
+            io.dcm[d].cov = tim;
+        }
+        if (level && ctr & 4 != 0) || (!level && ctr & 8 != 0) {
+            io.dcm[d].reset_tick = ticks;
+        }
+        io.srs[0] |= 1 << (3 * d + usize::from(!level));
+        let pulse = (level && ctr & 0x10 != 0) || (!level && ctr & 0x20 != 0);
+        let req = (level && ctr & 0x80 != 0) || (!level && ctr & 0x100 != 0);
+        if req {
+            self.gpta_sr(u, d);
+        }
+        if pulse && self.gw(u, PLLCTR) & 3 == d as u32 {
+            self.pll_trigger(u, ticks);
+        }
+    }
+
+    fn pll_trigger(&mut self, u: usize, ticks: u64) {
+        let mti = u64::from(self.gw(u, PLLMTI) & 0xffff);
+        let rev = u64::from(self.gw(u, PLLREV) & 0xff_ffff);
+        let before = self.pll_emitted(u, ticks);
+        let p = &mut self.gpta.units[u].io.pll;
+        *p = Pll {
+            start: ticks,
+            before,
+            n: mti,
+            len: rev + mti,
+            running: mti > 0,
+        };
+    }
+
+    /// Raise service request group `y` of unit `u`.
+    fn gpta_sr(&mut self, u: usize, y: usize) {
+        self.set_srr(BASES[u] + 0x7FC - 4 * y as u32, true);
+    }
+
+    /// Reads the input-side model provides (`r` is the word offset in the unit).
+    pub(crate) fn gpta_io_read(&self, u: usize, r: u32) -> Option<u32> {
+        let io = &self.gpta.units[u].io;
+        Some(match r {
+            0x10..=0x2C => {
+                let i = ((r - SRSC0) / 8) as usize;
+                let mut v = io.srs[i];
+                if i >= 2 {
+                    v |= (self.gpta.units[u].sqt >> (32 * (i - 2))) as u32;
+                }
+                v
+            }
+            0x84 | 0x94 | 0xA4 | 0xB4 => {
+                let d = ((r - DCMCTR0) / 16) as usize;
+                let t = self.gpta_ticks(self.now);
+                (t - io.dcm[d].reset_tick.min(t)) as u32 & 0xff_ffff
+            }
+            0x88 | 0x98 | 0xA8 | 0xB8 => io.dcm[((r - DCMCTR0) / 16) as usize].cav,
+            0x8C | 0x9C | 0xAC | 0xBC => io.dcm[((r - DCMCTR0) / 16) as usize].cov,
+            PLLCNT => {
+                let p = io.pll;
+                let t = self.gpta_ticks(self.now);
+                (p.n.saturating_sub(self.pll_emitted(u, t) - p.before)) as u32
+            }
+            0xE8 | 0xF8 => self.gt_value(u, ((r - 0xE8) / 16) as usize),
+            _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r) => {
+                let g = ((r - GTC_CTR) / 8) as usize;
+                if r % 8 == 4 {
+                    io.gtc[g].x
+                } else {
+                    let ctr = self.gw(u, r) & !(0x4400);
+                    ctr | u32::from(io.gtc[g].cen) << 10
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Writes the input-side model handles (byte `byte` of word offset `r`, after the
+    /// latch holds it). Returns whether the write was fully handled.
+    pub(crate) fn gpta_io_write(&mut self, u: usize, r: u32, byte: u32, value: u8) -> bool {
+        let v = u32::from(value) << (8 * byte);
+        match r {
+            0x10..=0x2C => {
+                let i = ((r - SRSC0) / 8) as usize;
+                let set = (r - SRSC0) % 8 == 4;
+                let unit = &mut self.gpta.units[u];
+                if set {
+                    unit.io.srs[i] |= v;
+                } else {
+                    unit.io.srs[i] &= !v;
+                    if i >= 2 {
+                        unit.sqt &= !(u64::from(v) << (32 * (i - 2)));
+                    }
+                }
+                true
+            }
+            0xE8 | 0xF8 if byte == 2 => {
+                let k = ((r - 0xE8) / 16) as usize;
+                let val = self.gw(u, r) & 0xff_ffff;
+                let mux = (self.gw(u, GTCTR0 + 16 * k as u32) >> 4) & 7;
+                let at = self.gt_count(u, mux);
+                self.gpta.units[u].io.gt[k] = Gt { base: val, at };
+                true
+            }
+            0xE0 | 0xF0 if byte == 0 => {
+                // Changing the clock keeps the timer value.
+                let k = ((r - GTCTR0) / 16) as usize;
+                let mux = (u32::from(value) >> 4) & 7;
+                self.gpta.units[u].io.gt[k] = Gt {
+                    base: self.gt_value(u, k),
+                    at: self.gt_count(u, mux),
+                };
+                false
+            }
+            _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r) && r % 8 == 0 && byte == 0 => {
+                self.gpta.units[u].io.gtc[((r - GTC_CTR) / 8) as usize].cen = true;
+                false
+            }
+            _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r) && r % 8 == 4 && byte == 2 => {
+                let g = ((r - GTC_CTR) / 8) as usize;
+                self.gpta.units[u].io.gtc[g].x = self.gw(u, r) & 0xff_ffff;
+                false
+            }
+            0x80 | 0x90 | 0xA0 | 0xB0 if byte == 0 && value & 0x40 != 0 => {
+                // QCK: one output pulse now.
+                let d = ((r - DCMCTR0) / 16) as usize;
+                if self.gw(u, PLLCTR) & 3 == d as u32 {
+                    let t = self.gpta_ticks(self.now);
+                    self.pll_trigger(u, t);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Start (or replace) the wheel generator.
+    pub fn set_wheel(&mut self, w: Option<Wheel>) {
+        self.gpta.wheel = w.map(|mut w| {
+            w.next = self.now + w.step();
+            w
+        });
+        self.gpta.due = self.now;
+    }
+
+    /// Change the wheel's speed.
+    pub fn set_rpm(&mut self, rpm: f64) {
+        if let Some(w) = &mut self.gpta.wheel {
+            w.rpm = rpm;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_has_58_teeth_and_a_gap_per_revolution() {
+        let w = Wheel::new((0, 8), Some((0, 2)), 1000.0);
+        let mut rising = 0;
+        let mut last = false;
+        for pos in 0..120 {
+            let (c, _) = w.levels(pos);
+            if c && !last {
+                rising += 1;
+            }
+            last = c;
+        }
+        assert_eq!(rising, 58);
+        assert_eq!(w.half_tooth(), 90_000);
+    }
+}

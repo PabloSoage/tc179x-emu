@@ -13,6 +13,7 @@ pub mod adc;
 pub mod boot;
 pub mod can;
 pub mod gpta;
+pub mod gpta_io;
 pub mod ihex;
 mod machine;
 pub mod map;

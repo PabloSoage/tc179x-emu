@@ -72,12 +72,14 @@ pub struct Unit {
     ltc: [Ltc; CELLS],
     ctr: [u32; CELLS],
     chains: Vec<Chain>,
-    mra: Vec<u32>,
+    pub(crate) mra: Vec<u32>,
     mra_fill: usize,
     /// Service request flags SQT of the LTCs (set on an event with REN).
     pub sqt: u64,
     /// Events seen (for reports).
     pub events: u64,
+    /// Input side: FPC, DCM, PLL, GT, GTC and service request flags.
+    pub io: crate::gpta_io::Io,
 }
 
 impl Default for Unit {
@@ -90,6 +92,7 @@ impl Default for Unit {
             mra_fill: 0,
             sqt: 0,
             events: 0,
+            io: crate::gpta_io::Io::default(),
         }
     }
 }
@@ -292,7 +295,7 @@ impl Unit {
 }
 
 /// f_GPTA ticks per pulse of clock bus line `line` (0: no pulses modelled).
-fn clock_line_div(line: u32, ckbctr: u32) -> u64 {
+pub(crate) fn clock_line_div(line: u32, ckbctr: u32) -> u64 {
     let pre = |f: u32, alt: u32| if f >= alt { 0 } else { 1u64 << f };
     match line {
         0 => 1,
@@ -311,6 +314,10 @@ pub struct Gpta {
     pub units: [Unit; 3],
     /// Earliest CPU cycle at which a timer has something to do.
     pub(crate) due: u64,
+    /// FPC output changes waiting for their filter delay: (cycle, unit, FPC, level).
+    pub(crate) pending: Vec<(u64, usize, u8, bool)>,
+    /// The crank/cam generator, if one is attached.
+    pub(crate) wheel: Option<crate::gpta_io::Wheel>,
 }
 
 impl Regs {
@@ -338,13 +345,13 @@ impl Regs {
         }
     }
 
-    fn gpta_ticks(&self, cycle: u64) -> u64 {
+    pub(crate) fn gpta_ticks(&self, cycle: u64) -> u64 {
         self.gpta_rate().map_or(0, |(n, d)| {
             (u128::from(cycle) * u128::from(n) / u128::from(d)) as u64
         })
     }
 
-    fn gpta_cycle_of_tick(&self, tick: u64) -> u64 {
+    pub(crate) fn gpta_cycle_of_tick(&self, tick: u64) -> u64 {
         self.gpta_rate().map_or(u64::MAX, |(n, d)| {
             (u128::from(tick) * u128::from(d)).div_ceil(u128::from(n)) as u64
         })
@@ -363,8 +370,10 @@ impl Regs {
         if self.now < self.gpta.due {
             return;
         }
+        self.gpta_io_tick();
         let ticks = self.gpta_ticks(self.now);
         let mut due = u64::MAX;
+        #[allow(clippy::needless_range_loop)] // u indexes BASES and the units
         for u in 0..3 {
             for ci in 0..self.gpta.units[u].chains.len() {
                 let mut c = self.gpta.units[u].chains[ci];
@@ -394,7 +403,12 @@ impl Regs {
                         t.x = t.x.wrapping_add((d - 1) as u16);
                     }
                     c.pulses += d;
+                    let sqt = self.gpta.units[u].sqt;
                     let changes = self.gpta.units[u].pulse(c);
+                    let new = self.gpta.units[u].sqt & !sqt;
+                    for k in (0..CELLS).filter(|k| new >> k & 1 != 0) {
+                        self.set_srr(BASES[u] + 0x7FC - 4 * (22 + k as u32 / 4), true);
+                    }
                     for (k, v) in changes {
                         self.gpta_output(u, k, v);
                     }
@@ -402,7 +416,7 @@ impl Regs {
                 self.gpta.units[u].chains[ci] = c;
             }
         }
-        self.gpta.due = due;
+        self.gpta.due = due.min(self.gpta_io_due());
     }
 
     /// An LTC output changed: drive the trigger lines it feeds.
@@ -431,6 +445,9 @@ impl Regs {
         let (u, off) = Self::gpta_locate(a)?;
         let r = off & !3;
         let sh = 8 * (off & 3);
+        if let Some(v) = self.gpta_io_read(u, r) {
+            return Some((v >> sh) as u8);
+        }
         let unit = &self.gpta.units[u];
         let v = if (LTC_CTR..LTC_CTR + 8 * CELLS as u32).contains(&r) {
             let k = ((r - LTC_CTR) / 8) as usize;
@@ -482,6 +499,12 @@ impl Regs {
         };
         let r = off & !3;
         let byte = off & 3;
+        if r < LTC_CTR && r != MRADIN && r != MRACTL {
+            self.latch.insert(a, value);
+            if self.gpta_io_write(u, r, byte, value) {
+                return true;
+            }
+        }
         if r == MRADIN {
             self.latch.insert(a, value);
             if byte == 3 {
