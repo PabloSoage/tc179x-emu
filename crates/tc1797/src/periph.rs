@@ -505,6 +505,9 @@ impl Regs {
         self.pcp_cs
     }
 
+    /// Both arbitration results. Inline: almost every call finds nothing pending or the
+    /// cached answer; only a fresh arbitration leaves the hot path.
+    #[inline]
     fn arbitration(&mut self) -> (Option<Request>, Option<Request>) {
         if self.pending.is_empty() {
             return (None, None);
@@ -512,12 +515,18 @@ impl Regs {
         if let Some(a) = self.arb {
             return a;
         }
+        self.arbitration_fresh()
+    }
+
+    #[inline(never)]
+    fn arbitration_fresh(&mut self) -> (Option<Request>, Option<Request>) {
         let a = (self.arbitrate_now(), self.arbitrate_pcp_now());
         self.arb = Some(a);
         a
     }
 
     /// The highest-priority request to the CPU (cached; see `arbitrate_now`).
+    #[inline]
     pub fn arbitrate(&mut self) -> Option<Request> {
         if self.now < self.arb_done {
             return None;
@@ -526,6 +535,7 @@ impl Regs {
     }
 
     /// The highest-priority request to the PCP (cached; see `arbitrate_pcp_now`).
+    #[inline]
     pub fn arbitrate_pcp(&mut self) -> Option<Request> {
         self.arbitration().1
     }
@@ -572,7 +582,17 @@ impl Regs {
     }
 
     /// Advance timed peripherals to [`Regs::now`]: fire STM compare matches that are due.
+    /// Inline: on almost every cycle nothing is due, which three compares tell.
+    #[inline]
     pub fn tick(&mut self) {
+        if self.now < self.adc.due && self.now < self.gpta.due && self.now < self.next_event {
+            return;
+        }
+        self.tick_due();
+    }
+
+    #[inline(never)]
+    fn tick_due(&mut self) {
         self.adc_tick();
         self.gpta_tick();
         if self.now < self.next_event {

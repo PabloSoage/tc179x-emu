@@ -145,12 +145,12 @@ impl Cpu {
     /// Fetch, decode and execute one instruction.
     pub fn step(&mut self, bus: &mut impl Bus) -> Result<Event, StepError> {
         let pc = self.pc;
-        let first = bus.read16(pc);
+        let first = bus.fetch16(pc);
         let len = insn_len(first);
         let word = if len == 2 {
             u32::from(first)
         } else {
-            u32::from(first) | u32::from(bus.read16(pc.wrapping_add(2))) << 16
+            u32::from(first) | u32::from(bus.fetch16(pc.wrapping_add(2))) << 16
         };
         let next = pc.wrapping_add(len as u32);
         let flow = if len == 2 {

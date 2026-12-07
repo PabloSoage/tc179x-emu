@@ -12,6 +12,13 @@ pub trait Bus {
     /// Write one byte at `addr`.
     fn write8(&mut self, addr: u32, value: u8);
 
+    /// Fetch an instruction halfword (a read without side effects on any memory code
+    /// can run from; buses may shortcut it).
+    #[inline]
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        self.read16(addr)
+    }
+
     /// Read a little-endian halfword.
     fn read16(&mut self, addr: u32) -> u16 {
         u16::from(self.read8(addr)) | (u16::from(self.read8(addr.wrapping_add(1))) << 8)

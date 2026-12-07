@@ -312,8 +312,9 @@ impl Machine {
 
     /// Is there memory at `addr` the core can fetch from (flash or an on-chip RAM)?
     #[must_use]
+    #[inline]
     pub fn is_fetchable(&self, addr: u32) -> bool {
-        self.slot(addr).is_some()
+        Self::is_flash(addr) || self.slot(addr).is_some()
     }
 
     /// Step once: advance time, deliver a pending interrupt if the core accepts it
@@ -455,6 +456,16 @@ impl Machine {
 }
 
 impl Bus for Machine {
+    /// Code runs from flash almost always: one range check before the page table.
+    #[inline]
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        let off = map::canonical(addr).wrapping_sub(map::PFLASH.start) as usize;
+        match self.flash.get(off..off + 2) {
+            Some(b) => u16::from_le_bytes([b[0], b[1]]),
+            None => self.read16(addr),
+        }
+    }
+
     #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
         match self.plain::<2>(addr) {
