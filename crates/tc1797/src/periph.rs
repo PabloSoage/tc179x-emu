@@ -386,6 +386,17 @@ pub fn is_src(reg: u32) -> bool {
         || (PCP_REGS + 0xD0..PCP_REGS + 0x100).contains(&reg) && reg & 3 == 0
         || (crate::can::CAN_BASE + 0xC0..crate::can::CAN_BASE + 0x100).contains(&reg)
         || (ADC_BASES[0] + 0x3DC..ADC_BASES[0] + 0x400).contains(&reg) && reg & 3 == 0
+        || is_gpta_src(reg)
+}
+
+/// GPTA0/GPTA1 service request nodes `SRC00..37` at `7FCH − y·4` (Table 22-16, p. 1988;
+/// p. 2234) and LTCA2's `SRC00..07`.
+fn is_gpta_src(reg: u32) -> bool {
+    let [g0, g1, l2] = crate::gpta::BASES;
+    reg & 3 == 0
+        && ((g0 + 0x768..g0 + 0x800).contains(&reg)
+            || (g1 + 0x768..g1 + 0x800).contains(&reg)
+            || (l2 + 0x7E0..l2 + 0x800).contains(&reg))
 }
 
 /// A service request the CPU could take: its node and priority.
