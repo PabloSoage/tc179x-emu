@@ -3,7 +3,7 @@
 //! ```text
 //! tc179x info                                   # the TC1797 address map
 //! tc179x selftest                               # a built-in TriCore program, no dump needed
-//! tc179x hexinfo --flash <image>                #     println!("boot: {path} ({img_len} bytes of flash), entry {entry:#010x}");hat an image covers
+//! tc179x hexinfo --flash <image>                # what an image covers
 //! tc179x scan    --flash <image>                # MTCR writes to the trap/context registers
 //! tc179x hex2bin --flash <image> --out <file>   # flat 4 MB program-flash image
 //! tc179x boot    --flash <image> [--entry ADDR] [--steps N] [--run-traps]
@@ -49,6 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
+              [--psic] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -125,6 +126,12 @@ struct Opts {
     stop_leaving_flash: bool,
     profile: bool,
     pcp_profile: bool,
+    /// SSC frames to list in the report.
+    ssc_trace: usize,
+    /// Attach the injector power-stage IC model to SSC0.
+    psic: bool,
+    /// Constant-reply slaves: (module, slave select or any, word).
+    ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
     history: usize,
     reqs: Vec<Vec<u8>>,
@@ -163,6 +170,9 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         stop_leaving_flash: false,
         profile: false,
         pcp_profile: false,
+        ssc_trace: 0,
+        psic: false,
+        ssc_reply: Vec::new(),
         watch: None,
         history: 24,
         reqs: Vec::new(),
@@ -196,6 +206,28 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
             "--pcp-profile" => o.pcp_profile = true,
+            "--psic" => o.psic = true,
+            "--ssc-reply" => {
+                // M=WORD or M/SSOC=WORD
+                let v = it.next().ok_or("--ssc-reply needs M[/SSOC]=WORD")?;
+                let (k, w) = v.split_once('=').ok_or("--ssc-reply takes M[/SSOC]=WORD")?;
+                let (m, s) = match k.split_once('/') {
+                    Some((m, s)) => (m, Some(parse_u32(s)? as u16)),
+                    None => (k, None),
+                };
+                let m: usize = m.parse().map_err(|e| format!("--ssc-reply {v:?}: {e}"))?;
+                if m > 1 {
+                    return Err(format!("--ssc-reply {v:?}: module is 0 or 1"));
+                }
+                o.ssc_reply.push((m, s, parse_u32(w)? as u16));
+            }
+            "--ssc-trace" => {
+                o.ssc_trace = it
+                    .next()
+                    .ok_or("--ssc-trace needs N")?
+                    .parse()
+                    .map_err(|e| format!("--ssc-trace: {e}"))?;
+            }
             "--periph" => {
                 let v = it.next().ok_or("--periph needs START..END")?;
                 let (a, b) = v.split_once("..").ok_or("--periph takes START..END")?;
@@ -398,6 +430,9 @@ fn scan(args: &[String]) -> Result<(), String> {
 }
 
 /// Build the machine the options describe; returns it with the image path and length.
+/// Slave select of the power-stage IC on SSC0 (`SSOC` as the firmware sets it for it).
+const PSIC_SELECT: u16 = 0x0100;
+
 fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     let path = o
         .flash
@@ -443,6 +478,12 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     m.watch = o.watch.map(|w| tc1797::map::canonical(w) & !3);
     if o.pcp_profile {
         m.pcp_profile = Some(std::collections::HashMap::new());
+    }
+    if o.psic {
+        m.attach_ssc(0, Box::new(board::psic::PowerStageIc::new(PSIC_SELECT)));
+    }
+    for &(k, ssoc, word) in &o.ssc_reply {
+        m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
     }
     if !o.no_ssw {
         m.ssw_handoff();
@@ -685,6 +726,19 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     }
     println!("  adc conversions: {:?}", m.adc_conversions());
+    let (frames, count) = m.ssc_frames();
+    if count.iter().any(|&n| n > 0) {
+        println!(
+            "  ssc: {} frame(s) on ssc0, {} on ssc1; first ones:",
+            count[0], count[1]
+        );
+        for f in frames.iter().take(o.ssc_trace) {
+            println!(
+                "    ssc{} @{:>10} ssoc {:04x} tx {:04x} rx {:04x}",
+                f.module, f.at, f.ssoc, f.tx, f.rx
+            );
+        }
+    }
     let w = m.wdt_report();
     println!(
         "  watchdog: {} service(s), {} ENDINIT opening(s), {} access error(s); overflows {} normal, {} time-out; longest gap {:.2} ms, longest open window {:.1} us",

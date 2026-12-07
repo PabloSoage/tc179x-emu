@@ -9,6 +9,9 @@ version = "0.0.1"
 [[package]]
 name = "board"
 version = "0.0.1"
+dependencies = [
+ "tc1797",
+]
 
 [[package]]
 name = "bridge"
@@ -50,6 +53,7 @@ name = "tc179x"
 version = "0.0.1"
 dependencies = [
  "a2l",
+ "board",
  "bridge",
  "session",
  "tc1797",

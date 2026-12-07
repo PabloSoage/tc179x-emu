@@ -18,6 +18,7 @@ tc1797.workspace = true
 session.workspace = true
 bridge.workspace = true
 a2l.workspace = true
+board.workspace = true
 
 [lints]
 workspace = true

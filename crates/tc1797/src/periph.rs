@@ -181,7 +181,66 @@ pub mod ssc {
     pub const RSRC: u32 = 0xF8;
     /// Error service request control.
     pub const ESRC: u32 = 0xFC;
+    /// Slave select output control (`[SUP]` offset): which SLSO lines are enabled and
+    /// their active level.
+    pub const SSOC: u32 = 0x18;
 }
+
+/// One SSC frame as the master shifted it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SscFrame {
+    /// SSC module (0 or 1).
+    pub module: u8,
+    /// `SSOC` at the time (slave select lines).
+    pub ssoc: u16,
+    /// The word written to TB.
+    pub tx: u16,
+    /// What the slave shifted back into RB.
+    pub rx: u16,
+    /// CPU cycle of the frame.
+    pub at: u64,
+}
+
+/// A device on an SSC: shifts a word back for every word it is sent.
+pub trait SscDevice: Send {
+    /// One frame: `tx` from the master with slave select state `ssoc`; returns the word
+    /// shifted back.
+    fn exchange(&mut self, ssoc: u16, tx: u16) -> u16;
+}
+
+/// A bench stand-in: a slave that shifts back the same word on every frame, for frames
+/// with slave select `ssoc` (any when `None`); 0 otherwise.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstReply {
+    /// Slave select state it answers to.
+    pub ssoc: Option<u16>,
+    /// The word it shifts back.
+    pub word: u16,
+}
+
+impl SscDevice for ConstReply {
+    fn exchange(&mut self, ssoc: u16, _tx: u16) -> u16 {
+        if self.ssoc.is_none_or(|s| s == ssoc) {
+            self.word
+        } else {
+            0
+        }
+    }
+}
+
+/// What hangs on each SSC (nothing by default: RB reads 0).
+#[derive(Default)]
+pub struct SscPorts(pub [Option<Box<dyn SscDevice>>; 2]);
+
+impl std::fmt::Debug for SscPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let on = self.0.each_ref().map(Option::is_some);
+        write!(f, "SscPorts({on:?})")
+    }
+}
+
+/// How many SSC frames the trace keeps (the first ones: initialisation).
+pub const SSC_TRACE: usize = 512;
 
 /// STM base address. `[CIT]` §14 STM register table (PDF p. 1132).
 pub const STM_BASE: u32 = 0xF000_0200;
@@ -451,6 +510,12 @@ pub struct Regs {
     pub dflash: crate::pmu::DataFlash,
     /// SSC frames finished whose receive request is still to be raised, per module.
     ssc_rx_pending: [u32; 2],
+    /// Devices on the SSC modules.
+    pub ssc_ports: SscPorts,
+    /// The first [`SSC_TRACE`] frames.
+    pub ssc_frames: Vec<SscFrame>,
+    /// Frames per SSC module.
+    pub ssc_count: [u64; 2],
     /// Time now, in CPU clock cycles since reset (the machine advances it).
     pub now: u64,
     /// Per MSC module: when the next data frame ends (DEDI rises), in cycles.
@@ -898,8 +963,24 @@ impl Regs {
     fn after_write(&mut self, a: u32) {
         for (i, &b) in SSC_BASES.iter().enumerate() {
             if a == b + ssc::TB {
-                for k in 0..4 {
-                    self.latch.insert(b + ssc::RB + k, 0);
+                let tx = u16::from_le_bytes([self.byte(b + ssc::TB), self.byte(b + ssc::TB + 1)]);
+                let ssoc =
+                    u16::from_le_bytes([self.byte(b + ssc::SSOC), self.byte(b + ssc::SSOC + 1)]);
+                let rx = self.ssc_ports.0[i]
+                    .as_mut()
+                    .map_or(0, |d| d.exchange(ssoc, tx));
+                for (k, v) in rx.to_le_bytes().into_iter().chain([0, 0]).enumerate() {
+                    self.latch.insert(b + ssc::RB + k as u32, v);
+                }
+                self.ssc_count[i] += 1;
+                if self.ssc_frames.len() < SSC_TRACE {
+                    self.ssc_frames.push(SscFrame {
+                        module: i as u8,
+                        ssoc,
+                        tx,
+                        rx,
+                        at: self.now,
+                    });
                 }
                 self.set_srr(b + ssc::TSRC, true);
                 if self.byte(b + ssc::RSRC + 1) & 0x20 == 0 {

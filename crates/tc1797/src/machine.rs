@@ -308,6 +308,17 @@ impl Machine {
         &self.regs.wdt
     }
 
+    /// SSC frames traced (the first [`crate::periph::SSC_TRACE`]) and counted per module.
+    #[must_use]
+    pub fn ssc_frames(&self) -> (&[crate::periph::SscFrame], [u64; 2]) {
+        (&self.regs.ssc_frames, self.regs.ssc_count)
+    }
+
+    /// Attach a device to SSC module `module` (0 or 1).
+    pub fn attach_ssc(&mut self, module: usize, dev: Box<dyn crate::periph::SscDevice>) {
+        self.regs.ssc_ports.0[module] = Some(dev);
+    }
+
     /// Conversions done by each ADC kernel.
     #[must_use]
     pub fn adc_conversions(&self) -> [u64; 3] {
