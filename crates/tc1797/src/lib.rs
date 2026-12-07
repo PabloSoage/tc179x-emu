@@ -21,5 +21,5 @@ pub mod periph;
 pub mod pmu;
 pub mod wdt;
 
-pub use machine::{Access, ERASED, Machine, PCP_PC_TAG};
+pub use machine::{Access, ERASED, Machine, PCP_PC_TAG, Quiet, QuietEnd};
 pub use map::Region;

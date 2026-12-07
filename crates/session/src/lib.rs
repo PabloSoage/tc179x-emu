@@ -4,7 +4,7 @@
 //! reaches an instruction the core does not model, a trap, or a step budget, and keep
 //! what happened on the way — the phase-0 picture of the firmware.
 
-use tc1797::Machine;
+use tc1797::{Machine, QuietEnd};
 use tricore::{Event, StepError, Trap};
 
 /// Why a run stopped.
@@ -80,9 +80,31 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
     let mut ring = vec![0u32; cap];
     let mut head = 0usize;
     let mut prof: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    // Without per-PC profiling, breakpoints or the leave-flash check, the machine runs
+    // the whole budget itself (the same steps, less per-instruction bookkeeping).
+    let batch = !opt.profile && opt.break_at.is_none() && !opt.stop_leaving_flash;
     let stop = loop {
         if steps >= opt.max_steps {
             break Stop::Budget;
+        }
+        if batch {
+            let q = m.run_n(opt.max_steps - steps, &mut ring, &mut head);
+            steps += q.steps;
+            match q.end {
+                QuietEnd::Budget | QuietEnd::Event(Ok(Event::Ran)) => {}
+                QuietEnd::SelfLoop(pc) => break Stop::SelfLoop(pc),
+                QuietEnd::Wild(a, b) => break Stop::Wild(a, b),
+                QuietEnd::Event(Ok(Event::Trap(t))) => {
+                    if traps.len() < 64 {
+                        traps.push(t);
+                    }
+                    if opt.stop_on_trap {
+                        break Stop::Trap(t);
+                    }
+                }
+                QuietEnd::Event(Err(e)) => break Stop::Unimplemented(e),
+            }
+            continue;
         }
         let pc = m.cpu.pc;
         if opt.profile {

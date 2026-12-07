@@ -93,6 +93,28 @@ pub struct Machine {
     pages: Box<[u8; 1 << 16]>,
 }
 
+/// What [`Machine::run_n`] did.
+#[derive(Debug)]
+pub struct Quiet {
+    /// Instructions run.
+    pub steps: u64,
+    /// Why it stopped.
+    pub end: QuietEnd,
+}
+
+/// Why [`Machine::run_n`] stopped.
+#[derive(Debug)]
+pub enum QuietEnd {
+    /// `max` instructions ran.
+    Budget,
+    /// The last instruction jumped to itself.
+    SelfLoop(u32),
+    /// The last instruction (at the first PC) left fetchable memory (for the second).
+    Wild(u32, u32),
+    /// The last step was not a plain instruction (a trap, or an unmodelled one).
+    Event(Result<Event, StepError>),
+}
+
 const PAGE_SLOW: u8 = 0;
 const PAGE_FLASH: u8 = 1;
 
@@ -320,10 +342,18 @@ impl Machine {
     /// Step once: advance time, deliver a pending interrupt if the core accepts it
     /// (`[CIT]` TC1797 User's Manual V1.1 §13.3.1.2, §13.5), then run one instruction.
     pub fn step(&mut self) -> Result<Event, StepError> {
-        self.regs.now += 1;
-        self.regs.tick();
         let stand_in = self.spare.take().unwrap_or_default();
         let mut cpu = std::mem::replace(&mut self.cpu, stand_in);
+        let r = self.step_with(&mut cpu);
+        self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
+        r
+    }
+
+    /// One [`Machine::step`] with the core held outside `self`.
+    #[inline]
+    fn step_with(&mut self, cpu: &mut Cpu) -> Result<Event, StepError> {
+        self.regs.now += 1;
+        self.regs.tick();
         let k = self.since_enable;
         let shadow = k < 32 && self.regs.timing.irq_shadow_mask & (1u32 << k) != 0;
         self.since_enable = k.saturating_add(1);
@@ -333,7 +363,6 @@ impl Machine {
                 self.regs.set_srr(req.src, false);
                 if let Err(t) = cpu.take_interrupt(self, req.srpn) {
                     self.regs.set_srr(req.src, true);
-                    self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
                     return Ok(Event::Trap(t));
                 }
                 *self.interrupts.entry(req.srpn).or_default() += 1;
@@ -346,9 +375,42 @@ impl Machine {
             // See [`IRQ_SHADOW`].
             self.since_enable = 0;
         }
-        self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
         self.pcp_step();
         r
+    }
+
+    /// Run up to `max` instructions: exactly `max` calls of [`Machine::step`], but with
+    /// the core taken out once for the whole run instead of per instruction. Records each
+    /// PC in `ring` (power-of-two length) at `*head`. Stops early after any event other
+    /// than a plain instruction, after a self-loop, or when the next PC is not fetchable.
+    pub fn run_n(&mut self, max: u64, ring: &mut [u32], head: &mut usize) -> Quiet {
+        let mask = ring.len() - 1;
+        let stand_in = self.spare.take().unwrap_or_default();
+        let mut cpu = std::mem::replace(&mut self.cpu, stand_in);
+        let mut steps = 0;
+        let end = loop {
+            if steps >= max {
+                break QuietEnd::Budget;
+            }
+            let pc = cpu.pc;
+            ring[*head & mask] = pc;
+            *head = head.wrapping_add(1);
+            let r = self.step_with(&mut cpu);
+            steps += 1;
+            match r {
+                Ok(Event::Ran) => {
+                    if cpu.pc == pc {
+                        break QuietEnd::SelfLoop(pc);
+                    }
+                    if !self.is_fetchable(cpu.pc) {
+                        break QuietEnd::Wild(pc, cpu.pc);
+                    }
+                }
+                other => break QuietEnd::Event(other),
+            }
+        };
+        self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
+        Quiet { steps, end }
     }
 
     /// Give the PCP one step: start the highest-priority channel when idle, or run one
