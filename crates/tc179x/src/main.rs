@@ -44,7 +44,7 @@ fn main() -> ExitCode {
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
-              [--poke ADDR=BYTE] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
+              [--poke ADDR=BYTE] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -114,6 +114,7 @@ struct Opts {
     no_ssw: bool,
     erase: Vec<(u32, u32)>,
     poke: Vec<(u32, u8)>,
+    count: Vec<u32>,
     dump: Option<(u32, u32, String)>,
     break_at: Option<u32>,
     stop_leaving_flash: bool,
@@ -149,6 +150,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         no_ssw: false,
         erase: Vec::new(),
         poke: Vec::new(),
+        count: Vec::new(),
         dump: None,
         break_at: None,
         stop_leaving_flash: false,
@@ -260,6 +262,11 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let (a, b) = v.split_once("..").ok_or("--dump takes START..END FILE")?;
                 let file = it.next().ok_or("--dump needs START..END FILE")?.clone();
                 o.dump = Some((parse_u32(a)?, parse_u32(b)?, file));
+            }
+            "--count" => {
+                o.count
+                    .push(parse_u32(it.next().ok_or("--count needs ADDR")?)?);
+                o.profile = true;
             }
             "--poke" => {
                 let v = it.next().ok_or("--poke needs ADDR=BYTE")?;
@@ -531,7 +538,11 @@ fn boot(args: &[String]) -> Result<(), String> {
             );
         }
     }
-    if o.profile {
+    for &a in &o.count {
+        let n = t.profile.iter().find(|(pc, _)| *pc == a).map_or(0, |p| p.1);
+        println!("  count: {a:#010x} executed {n} time(s)");
+    }
+    if o.profile && o.count.is_empty() {
         // Group by 64-byte block so loops show up as one line.
         let mut blocks: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
         for &(pc, n) in &t.profile {
