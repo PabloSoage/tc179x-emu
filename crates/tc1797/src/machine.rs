@@ -65,7 +65,7 @@ pub struct Machine {
     pub pcp_faults: Vec<pcp::Step>,
     /// Word address to watch for writes, if any.
     pub watch: Option<u32>,
-    /// Writes seen to the watched word: (pc, byte address, value), the last 64.
+    /// Writes seen to the watched word: (pc, byte address, value), the last 1024.
     pub watch_hits: Vec<(u32, u32, u8)>,
     /// PC of the instruction being executed (for the watchpoint).
     cur_pc: u32,
@@ -332,7 +332,7 @@ impl Bus for Machine {
             return;
         }
         if self.watch == Some(map::canonical(addr) & !3) {
-            if self.watch_hits.len() == 64 {
+            if self.watch_hits.len() == 1024 {
                 self.watch_hits.remove(0);
             }
             self.watch_hits.push((self.cur_pc, addr, value));
