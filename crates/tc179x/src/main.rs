@@ -18,6 +18,10 @@ use tc1797::ihex::IntelHex;
 use tc1797::{Machine, map};
 use tricore::{Cpu, FlatMem, csfr};
 
+/// Instructions between re-pins of `--hold` bytes when not sampling. Small enough that the
+/// firmware cannot run far on an unheld value, large enough not to slow the run.
+const HOLD_WINDOW: u64 = 50_000;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or(&[]);
@@ -44,7 +48,7 @@ fn main() -> ExitCode {
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
-              [--poke ADDR=BYTE] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
+              [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -114,6 +118,7 @@ struct Opts {
     no_ssw: bool,
     erase: Vec<(u32, u32)>,
     poke: Vec<(u32, u8)>,
+    hold: Vec<(u32, u8)>,
     count: Vec<u32>,
     dump: Option<(u32, u32, String)>,
     break_at: Option<u32>,
@@ -150,6 +155,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         no_ssw: false,
         erase: Vec::new(),
         poke: Vec::new(),
+        hold: Vec::new(),
         count: Vec::new(),
         dump: None,
         break_at: None,
@@ -273,6 +279,12 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let (a, b) = v.split_once('=').ok_or("--poke takes ADDR=BYTE")?;
                 let b = u8::try_from(parse_u32(b)?).map_err(|e| format!("--poke {v:?}: {e}"))?;
                 o.poke.push((parse_u32(a)?, b));
+            }
+            "--hold" => {
+                let v = it.next().ok_or("--hold needs ADDR=BYTE")?;
+                let (a, b) = v.split_once('=').ok_or("--hold takes ADDR=BYTE")?;
+                let b = u8::try_from(parse_u32(b)?).map_err(|e| format!("--hold {v:?}: {e}"))?;
+                o.hold.push((parse_u32(a)?, b));
             }
             "--erase" => {
                 let v = it.next().ok_or("--erase needs START..END")?;
@@ -507,17 +519,34 @@ fn boot(args: &[String]) -> Result<(), String> {
             },
         )
     };
-    let t = if o.sample > 0 && !shown.is_empty() {
+    let apply_hold = |m: &mut Machine| {
+        for &(a, b) in &o.hold {
+            m.poke_ram(map::canonical(a), b);
+        }
+    };
+    let sampling = o.sample > 0 && !shown.is_empty();
+    // Hold needs the bytes re-pinned periodically; sampling already windows the run.
+    let window = if sampling {
+        o.sample
+    } else if o.hold.is_empty() {
+        0
+    } else {
+        HOLD_WINDOW
+    };
+    let t = if window > 0 {
         let mut done = 0;
         loop {
-            let chunk = o.sample.min(o.steps - done);
+            apply_hold(&mut m);
+            let chunk = window.min(o.steps - done);
             let t = run(&mut m, chunk);
             done += t.steps;
-            let vals: Vec<String> = shown
-                .iter()
-                .map(|v| format!("{}={}", v.name, show_value(&m, a2l.as_ref(), v)))
-                .collect();
-            println!("  @{done:>11}  {}", vals.join("  "));
+            if sampling {
+                let vals: Vec<String> = shown
+                    .iter()
+                    .map(|v| format!("{}={}", v.name, show_value(&m, a2l.as_ref(), v)))
+                    .collect();
+                println!("  @{done:>11}  {}", vals.join("  "));
+            }
             if done >= o.steps || !matches!(t.stop, session::Stop::Budget) {
                 break session::BootTrace { steps: done, ..t };
             }

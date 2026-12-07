@@ -184,6 +184,20 @@ impl Machine {
         self.ram_slot(addr).map(|(i, off)| self.rams[i].bytes[off])
     }
 
+    /// Force byte `addr` of RAM to `value` with no bus side effects, returning whether it
+    /// landed in RAM. A bench primitive: holding a byte the firmware would otherwise write
+    /// lets one observe what the rest of the firmware does when that state is pinned (a
+    /// debugger "freeze"). It never writes flash or peripherals.
+    pub fn poke_ram(&mut self, addr: u32, value: u8) -> bool {
+        match self.ram_slot(addr) {
+            Some((i, off)) => {
+                self.rams[i].bytes[off] = value;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The ADC kernels (set channel inputs with [`crate::adc::Adc::set_input`]).
     pub fn adc_mut(&mut self) -> &mut crate::adc::Adc {
         &mut self.regs.adc
@@ -418,6 +432,14 @@ mod tests {
         // DMU SRAM is mirrored too.
         m.write32(0xAFE8_0000, 7);
         assert_eq!(m.read32(0x8FE8_0000), 7);
+    }
+
+    #[test]
+    fn poke_ram_holds_a_byte_and_refuses_flash() {
+        let mut m = Machine::new(&[0; 0x100], 0xA000_0000);
+        assert!(m.poke_ram(0xD000_0100, 0xA5), "RAM accepts the hold");
+        assert_eq!(m.peek(0xD000_0100), Some(0xA5));
+        assert!(!m.poke_ram(0x8000_0000, 0xFF), "flash is not RAM");
     }
 
     #[test]
