@@ -60,7 +60,13 @@ pub struct Machine {
     /// Interrupts taken, by priority.
     pub interrupts: BTreeMap<u8, u64>,
     /// The PCP coprocessor.
-    pub pcp: pcp::Pcp,
+    pub pcp: Box<pcp::Pcp>,
+    /// The box that stands in for `pcp` while it runs (see `cpu`).
+    pcp_spare: Option<Box<pcp::Pcp>>,
+    /// Instructions run per PCP (channel, pc), when profiling the PCP (`Some`).
+    pub pcp_profile: Option<std::collections::HashMap<(u8, u16), u64>>,
+    /// PCP cycles still owed to a countdown loop it skipped ([`pcp::Pcp::skip_countdown`]).
+    pcp_stall: u64,
     /// PCP channel starts, by channel number.
     pub pcp_channels: BTreeMap<u8, u64>,
     /// The service request node that last started each PCP channel.
@@ -80,6 +86,29 @@ pub struct Machine {
     pub cpu: Box<Cpu>,
     /// The box that stands in for `cpu` while the core runs.
     spare: Option<Box<Cpu>>,
+    /// What each 64 KB page of the canonical address space holds: [`PAGE_SLOW`] (look it
+    /// up the long way: DFLASH, peripherals, unmapped), [`PAGE_FLASH`], or `2 + i` for
+    /// `rams[i]`. Every region starts on a page boundary or shares its page with nothing
+    /// else, so one lookup plus a bounds check decodes any flash or RAM access.
+    pages: Box<[u8; 1 << 16]>,
+}
+
+const PAGE_SLOW: u8 = 0;
+const PAGE_FLASH: u8 = 1;
+
+fn build_pages(rams: &[Ram]) -> Box<[u8; 1 << 16]> {
+    let mut p = Box::new([PAGE_SLOW; 1 << 16]);
+    let mut mark = |start: u32, len: u32, k: u8| {
+        for page in (start >> 16)..=((start + len - 1) >> 16) {
+            debug_assert_eq!(p[page as usize], PAGE_SLOW, "two regions share a page");
+            p[page as usize] = k;
+        }
+    };
+    mark(map::PFLASH.start, map::PFLASH.len, PAGE_FLASH);
+    for (i, r) in rams.iter().enumerate() {
+        mark(r.region.start, r.region.len, 2 + i as u8);
+    }
+    p
 }
 
 impl Machine {
@@ -90,13 +119,14 @@ impl Machine {
         let mut flash = vec![ERASED; map::PFLASH.len as usize];
         let n = image.len().min(flash.len());
         flash[..n].copy_from_slice(&image[..n]);
-        let rams = map::RAM_REGIONS
+        let rams: Vec<Ram> = map::RAM_REGIONS
             .iter()
             .map(|&region| Ram {
                 region,
                 bytes: vec![0; region.len as usize],
             })
             .collect();
+        let pages = build_pages(&rams);
         Self {
             flash,
             rams,
@@ -105,7 +135,10 @@ impl Machine {
             unmapped: crate::periph::AddrMap::default(),
             refused_writes: 0,
             interrupts: BTreeMap::new(),
-            pcp: pcp::Pcp::default(),
+            pcp: Box::default(),
+            pcp_spare: Some(Box::default()),
+            pcp_profile: None,
+            pcp_stall: 0,
             pcp_channels: BTreeMap::new(),
             pcp_sources: BTreeMap::new(),
             watch: None,
@@ -115,6 +148,7 @@ impl Machine {
             pcp_faults: Vec::new(),
             cpu: Box::new(Cpu::reset(entry)),
             spare: Some(Box::default()),
+            pages,
         }
     }
 
@@ -166,12 +200,27 @@ impl Machine {
             .then(|| (a - map::PFLASH.start) as usize)
     }
 
-    fn ram_slot(&self, addr: u32) -> Option<(usize, usize)> {
+    /// The page kind and byte offset of `addr` when it is in flash or a RAM.
+    #[inline]
+    fn slot(&self, addr: u32) -> Option<(u8, usize)> {
         let a = map::canonical(addr);
-        self.rams
-            .iter()
-            .position(|r| r.region.contains(a))
-            .map(|i| (i, (a - self.rams[i].region.start) as usize))
+        match self.pages[(a >> 16) as usize] {
+            PAGE_SLOW => None,
+            PAGE_FLASH => Some((PAGE_FLASH, (a - map::PFLASH.start) as usize)),
+            k => {
+                let r = &self.rams[usize::from(k - 2)];
+                let off = a.wrapping_sub(r.region.start) as usize;
+                (off < r.bytes.len()).then_some((k, off))
+            }
+        }
+    }
+
+    #[inline]
+    fn ram_slot(&self, addr: u32) -> Option<(usize, usize)> {
+        match self.slot(addr) {
+            Some((k, off)) if k >= 2 => Some((usize::from(k - 2), off)),
+            _ => None,
+        }
     }
 
     /// Deliver a CAN frame from the bus (see [`crate::can`]).
@@ -264,7 +313,7 @@ impl Machine {
     /// Is there memory at `addr` the core can fetch from (flash or an on-chip RAM)?
     #[must_use]
     pub fn is_fetchable(&self, addr: u32) -> bool {
-        Self::flash_offset(addr).is_some() || self.ram_slot(addr).is_some()
+        self.slot(addr).is_some()
     }
 
     /// Step once: advance time, deliver a pending interrupt if the core accepts it
@@ -309,8 +358,14 @@ impl Machine {
         if cs & 1 == 0 {
             return;
         }
+        if self.pcp_stall > 0 {
+            // Busy in a countdown loop: same cycles, nothing to interpret.
+            self.pcp_stall -= 1;
+            return;
+        }
         let cfg = pcp::Config::from_cs(cs);
-        let mut p = std::mem::take(&mut self.pcp);
+        let stand_in = self.pcp_spare.take().unwrap_or_default();
+        let mut p = std::mem::replace(&mut self.pcp, stand_in);
         let outcome = if p.channel.is_none() {
             self.regs.arbitrate_pcp().and_then(|req| {
                 self.regs.set_srr(req.src, false);
@@ -321,12 +376,27 @@ impl Machine {
         } else {
             // Attribute memory accesses (the watchpoint) to the PCP while it runs.
             let cpu_pc = self.cur_pc;
+            let skipped = p.skip_countdown(self);
+            if skipped > 0 {
+                // This cycle is the first of the skipped ones.
+                self.pcp_stall = skipped - 1;
+                if let Some(prof) = &mut self.pcp_profile {
+                    let ch = p.channel.unwrap_or(0);
+                    *prof.entry((ch, p.pc)).or_default() += skipped / 2;
+                    *prof.entry((ch, p.pc.wrapping_add(1))).or_default() += skipped / 2;
+                }
+                self.pcp_spare = Some(std::mem::replace(&mut self.pcp, p));
+                return;
+            }
+            if let Some(prof) = &mut self.pcp_profile {
+                *prof.entry((p.channel.unwrap_or(0), p.pc)).or_default() += 1;
+            }
             self.cur_pc = PCP_PC_TAG | u32::from(p.channel.unwrap_or(0)) << 16 | u32::from(p.pc);
             let r = p.step(self, cfg);
             self.cur_pc = cpu_pc;
             Some(r)
         };
-        self.pcp = p;
+        self.pcp_spare = Some(std::mem::replace(&mut self.pcp, p));
         match outcome {
             Some(pcp::Step::Exit {
                 post: Some((srpn, tos)),
@@ -354,13 +424,33 @@ impl Machine {
     /// so flash is checked first. `None` falls back to the byte-wise path.
     #[inline]
     fn plain<const N: usize>(&self, addr: u32) -> Option<[u8; N]> {
-        let a = map::canonical(addr);
-        let take = |s: &[u8], off: usize| s.get(off..off + N).map(|b| b.try_into().ok())?;
-        if map::PFLASH.contains(a) {
-            return take(&self.flash, (a - map::PFLASH.start) as usize);
+        let (k, off) = self.slot(addr)?;
+        let s: &[u8] = if k == PAGE_FLASH {
+            &self.flash
+        } else {
+            &self.rams[usize::from(k - 2)].bytes
+        };
+        s.get(off..off + N)?.try_into().ok()
+    }
+
+    /// Store `N` bytes at `addr` straight into a RAM when nothing watches the write.
+    #[inline]
+    fn plain_store<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) -> bool {
+        if self.watch.is_some() {
+            return false;
         }
-        let r = self.rams.iter().find(|r| r.region.contains(a))?;
-        take(&r.bytes, (a - r.region.start) as usize)
+        match self.slot(addr) {
+            Some((k, off)) if k >= 2 => {
+                match self.rams[usize::from(k - 2)].bytes.get_mut(off..off + N) {
+                    Some(d) => {
+                        d.copy_from_slice(&bytes);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -384,6 +474,9 @@ impl Bus for Machine {
     }
 
     fn read8(&mut self, addr: u32) -> u8 {
+        if let Some([b]) = self.plain::<1>(addr) {
+            return b;
+        }
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             return self.regs.dflash.read(bank, off);
         }
@@ -404,7 +497,18 @@ impl Bus for Machine {
         0
     }
 
+    #[inline]
+    fn write16(&mut self, addr: u32, value: u16) {
+        if !self.plain_store(addr, value.to_le_bytes()) {
+            self.write8(addr, value as u8);
+            self.write8(addr.wrapping_add(1), (value >> 8) as u8);
+        }
+    }
+
     fn write32(&mut self, addr: u32, value: u32) {
+        if self.plain_store(addr, value.to_le_bytes()) {
+            return;
+        }
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             let now = self.regs.now;
             let t = self.regs.timing;
@@ -417,6 +521,9 @@ impl Bus for Machine {
     }
 
     fn write8(&mut self, addr: u32, value: u8) {
+        if self.plain_store(addr, [value]) {
+            return;
+        }
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             // Byte/half-word command cycles: the data byte is what matters.
             if off % 4 == 0 {

@@ -168,6 +168,35 @@ impl Pcp {
         bus.read16(CMEM_BASE + u32::from(pc) * 2)
     }
 
+    /// If the running channel sits on a pure countdown loop `SUB.I Rx, #1` followed by
+    /// `JC -1, cc_NZ`, skip all but its last pass: set Rx to 1 and return how many
+    /// instructions were skipped. The loop touches only Rx and the flags, and the last
+    /// pass (left to the interpreter) sets the flags exactly as the full loop would, so
+    /// the caller only has to keep the PCP busy for the returned number of cycles to
+    /// stay cycle-exact.
+    pub fn skip_countdown(&mut self, bus: &mut impl Bus) -> u64 {
+        if self.channel.is_none() {
+            return 0;
+        }
+        let w = self.fetch(bus, self.pc);
+        // SUB.I Rx, #1: group 4 (bits 15:13 = 100), op 1 (bits 12:9), imm6 = 1.
+        if w & 0xFE3F != 0x8201 {
+            return 0;
+        }
+        // JC offset6 = -2 (back to the SUB.I), cc_NZ.
+        if self.fetch(bus, self.pc.wrapping_add(1)) != 0xE4BE {
+            return 0;
+        }
+        let x = usize::from((w >> 6) & 7);
+        let n = self.r[x];
+        if n < 2 || x == 7 {
+            return 0;
+        }
+        self.r[x] = 1;
+        self.executed += 2 * u64::from(n - 1);
+        2 * u64::from(n - 1)
+    }
+
     fn read_sized(bus: &mut impl Bus, addr: u32, size: u32) -> u32 {
         match size {
             0 => u32::from(bus.read8(addr)),
@@ -774,6 +803,40 @@ mod tests {
             2,
             "EP = 0: entry table address 2 × SRPN"
         );
+    }
+
+    #[test]
+    fn countdown_skip_matches_interpreting_the_loop() {
+        // LD.I R1,#40 ; SUB.I R1,#1 ; JC -2 (cc_NZ) ; EXIT EP=0
+        let ldi = (4 << 13) | (0xc << 9) | (1 << 6) | 40;
+        let subi = (4 << 13) | (1 << 9) | (1 << 6) | 1;
+        let jc = (7 << 13) | (1 << 10) | (2 << 6) | 0x3e;
+        let run = |skip: bool| {
+            let mut m = mem();
+            m.write32(PRAM_BASE + 8 * 4, r7::CEN);
+            load_code(&mut m, 0, &[ldi, subi, jc, 1 << 12]);
+            let mut p = Pcp::default();
+            p.start(&mut m, 1, FULL_RESUME);
+            let mut cycles = 0u64;
+            loop {
+                let s = if skip { p.skip_countdown(&mut m) } else { 0 };
+                if s > 0 {
+                    cycles += s;
+                    continue;
+                }
+                cycles += 1;
+                if p.step(&mut m, FULL_RESUME) != Step::Ran {
+                    break;
+                }
+            }
+            (p.r, p.executed, cycles)
+        };
+        let (r_full, ex_full, cy_full) = run(false);
+        let (r_skip, ex_skip, cy_skip) = run(true);
+        assert_eq!(r_skip, r_full, "same registers and flags");
+        assert_eq!(ex_skip, ex_full, "same instruction count");
+        assert_eq!(cy_skip, cy_full, "same cycles");
+        assert_eq!(cy_full, 1 + 40 * 2 + 1);
     }
 
     #[test]

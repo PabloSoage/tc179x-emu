@@ -48,7 +48,7 @@ fn main() -> ExitCode {
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
-              [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
+              [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -124,6 +124,7 @@ struct Opts {
     break_at: Option<u32>,
     stop_leaving_flash: bool,
     profile: bool,
+    pcp_profile: bool,
     watch: Option<u32>,
     history: usize,
     reqs: Vec<Vec<u8>>,
@@ -161,6 +162,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         break_at: None,
         stop_leaving_flash: false,
         profile: false,
+        pcp_profile: false,
         watch: None,
         history: 24,
         reqs: Vec::new(),
@@ -193,6 +195,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
+            "--pcp-profile" => o.pcp_profile = true,
             "--periph" => {
                 let v = it.next().ok_or("--periph needs START..END")?;
                 let (a, b) = v.split_once("..").ok_or("--periph takes START..END")?;
@@ -438,6 +441,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
         m.adc_mut().set_input(k, c, v);
     }
     m.watch = o.watch.map(|w| tc1797::map::canonical(w) & !3);
+    if o.pcp_profile {
+        m.pcp_profile = Some(std::collections::HashMap::new());
+    }
     if !o.no_ssw {
         m.ssw_handoff();
     }
@@ -570,6 +576,26 @@ fn boot(args: &[String]) -> Result<(), String> {
     for &a in &o.count {
         let n = t.profile.iter().find(|(pc, _)| *pc == a).map_or(0, |p| p.1);
         println!("  count: {a:#010x} executed {n} time(s)");
+    }
+    if let Some(prof) = &m.pcp_profile {
+        let total: u64 = prof.values().sum();
+        let mut by_ch: std::collections::BTreeMap<u8, u64> = std::collections::BTreeMap::new();
+        for (&(ch, _), &n) in prof {
+            *by_ch.entry(ch).or_default() += n;
+        }
+        println!("  pcp profile: {total} instruction(s)");
+        for (ch, n) in &by_ch {
+            println!(
+                "    ch {ch:>2}: {n:>12}  {:5.1}%",
+                *n as f64 * 100.0 / total.max(1) as f64
+            );
+        }
+        let mut v: Vec<_> = prof.iter().collect();
+        v.sort_by_key(|a| std::cmp::Reverse(*a.1));
+        println!("  hottest pcp pcs:");
+        for &(&(ch, pc), n) in v.iter().take(24) {
+            println!("    ch {ch:>2} pc {pc:#06x}  {n:>12}");
+        }
     }
     if o.profile && o.count.is_empty() {
         // Group by 64-byte block so loops show up as one line.

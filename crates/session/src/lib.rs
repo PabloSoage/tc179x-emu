@@ -4,8 +4,6 @@
 //! reaches an instruction the core does not model, a trap, or a step budget, and keep
 //! what happened on the way — the phase-0 picture of the firmware.
 
-use std::collections::VecDeque;
-
 use tc1797::Machine;
 use tricore::{Event, StepError, Trap};
 
@@ -77,7 +75,10 @@ impl Default for RunOptions {
 pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
     let mut steps = 0;
     let mut traps = Vec::new();
-    let mut recent = VecDeque::with_capacity(opt.history + 1);
+    // Recent PCs in a power-of-two ring: one store and one add per step.
+    let cap = opt.history.max(1).next_power_of_two();
+    let mut ring = vec![0u32; cap];
+    let mut head = 0usize;
     let mut prof: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     let stop = loop {
         if steps >= opt.max_steps {
@@ -90,12 +91,8 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
         if opt.break_at == Some(pc) && steps > 0 {
             break Stop::Break(pc);
         }
-        if opt.history > 0 {
-            if recent.len() == opt.history {
-                recent.pop_front();
-            }
-            recent.push_back(pc);
-        }
+        ring[head & (cap - 1)] = pc;
+        head = head.wrapping_add(1);
         match m.step() {
             Ok(Event::Ran) => {
                 steps += 1;
@@ -125,7 +122,10 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
         steps,
         stop,
         traps,
-        recent_pcs: recent.into_iter().collect(),
+        recent_pcs: {
+            let n = opt.history.min(head);
+            (head - n..head).map(|i| ring[i & (cap - 1)]).collect()
+        },
         profile: {
             let mut v: Vec<(u32, u64)> = prof.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
