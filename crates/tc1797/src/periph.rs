@@ -387,7 +387,26 @@ pub fn is_src(reg: u32) -> bool {
         || (crate::can::CAN_BASE + 0xC0..crate::can::CAN_BASE + 0x100).contains(&reg)
         || (ADC_BASES[0] + 0x3DC..ADC_BASES[0] + 0x400).contains(&reg) && reg & 3 == 0
         || is_gpta_src(reg)
+        || OTHER_SRCS
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&reg) && reg & 3 == 0)
 }
+
+/// Further nodes of Table 13-2 (UM V1.1 p. 1108): DMA_SRC0..7 (`DMA + 2FCH − x·4`),
+/// DMA_MLI0SRC0..3 (`2ACH − x·4`), DMA_MLI1SRC0..1 (`2BCH − y·4`) (pp. 963–964, DMA at
+/// `F000_3C00`); SCU_SRC0..3 (`SCU + 1FCH − n·4`, SCU at `F000_0500`, p. 297); CBS_SRC0/1
+/// (`F000_04FC/04F8`, p. 1129); LBCU_SRC (`F87F_FEFC`) and SBCU_SRC (`F000_01FC`) (offset
+/// 0FCH, pp. 401, 445); FADC_SRC0..3 `[SUP]` at `FADC + 1FCH − n·4` like the others.
+const OTHER_SRCS: [(u32, u32); 8] = [
+    (0xF000_3EE0, 0xF000_3EFC),
+    (0xF000_3EA0, 0xF000_3EAC),
+    (0xF000_3EB8, 0xF000_3EBC),
+    (0xF000_06F0, 0xF000_06FC),
+    (0xF000_04F8, 0xF000_04FC),
+    (0xF87F_FEFC, 0xF87F_FEFC),
+    (0xF000_01FC, 0xF000_01FC),
+    (0xF010_05F0, 0xF010_05FC),
+];
 
 /// GPTA0/GPTA1 service request nodes `SRC00..37` at `7FCH − y·4` (Table 22-16, p. 1988;
 /// p. 2234) and LTCA2's `SRC00..07`.

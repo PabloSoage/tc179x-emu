@@ -44,7 +44,7 @@ fn main() -> ExitCode {
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
-              [--wheel U.IN[,U.IN]@RPM[/PULSE_US]]
+              [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -127,6 +127,9 @@ struct Opts {
     show: Vec<String>,
     sample: u64,
     wheel: Option<tc1797::gpta_io::Wheel>,
+    cam_edges: Vec<f64>,
+    cam_invert: bool,
+    cam_low: Option<f64>,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -157,6 +160,9 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         show: Vec::new(),
         sample: 0,
         wheel: None,
+        cam_edges: Vec::new(),
+        cam_invert: false,
+        cam_low: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -205,6 +211,25 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--wheel" => {
                 let v = it.next().ok_or("--wheel needs U.IN[,U.IN]@RPM")?;
                 o.wheel = Some(parse_wheel(v)?);
+            }
+            "--cam-invert" => o.cam_invert = true,
+            "--cam-low" => {
+                let v = it.next().ok_or("--cam-low needs DEG")?;
+                o.cam_low = Some(v.parse().map_err(|e| format!("--cam-low: {e}"))?);
+            }
+            "--cam-edges" => {
+                let v = it.next().ok_or("--cam-edges needs DEG,DEG,...")?;
+                o.cam_edges = v
+                    .split(',')
+                    .map(|x| {
+                        x.trim()
+                            .parse::<f64>()
+                            .map_err(|e| format!("--cam-edges {v:?}: {e}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                if o.cam_edges.len() > 16 {
+                    return Err("--cam-edges takes at most 16 angles".into());
+                }
             }
             "--timing" => o.timing.set(it.next().ok_or("--timing needs key=value")?)?,
             "--req" => {
@@ -356,7 +381,17 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     };
     let mut m = Machine::new(&img, entry);
     *m.timing_mut() = o.timing;
-    m.set_wheel(o.wheel);
+    let mut wheel = o.wheel;
+    if let (Some(w), false) = (&mut wheel, o.cam_edges.is_empty()) {
+        let mut e = [0.0; 16];
+        e[..o.cam_edges.len()].copy_from_slice(&o.cam_edges);
+        w.cam_edges = Some((e, o.cam_edges.len()));
+        w.cam_invert = o.cam_invert;
+        if let Some(l) = o.cam_low {
+            w.cam_low = l;
+        }
+    }
+    m.set_wheel(wheel);
     for &(k, c, v) in &o.adc {
         m.adc_mut().set_input(k, c, v);
     }

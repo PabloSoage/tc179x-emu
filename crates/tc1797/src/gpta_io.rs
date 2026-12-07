@@ -69,6 +69,9 @@ struct Gt {
 struct Gtc {
     x: u32,
     cen: bool,
+    out: bool,
+    /// Timer value at the last compare check.
+    last: u32,
 }
 
 /// The input-side state of one unit.
@@ -84,6 +87,8 @@ pub struct Io {
     pub srs: [u32; 4],
     /// Captures done (for reports).
     pub captures: u64,
+    /// Compare events (for reports).
+    pub compares: u64,
 }
 
 /// A crank wheel with missing teeth and a cam signal, driven into GPTA input lines.
@@ -103,6 +108,14 @@ pub struct Wheel {
     /// cycles wide (Bosch DG-type sensors encode direction in the width). `None`: a
     /// square wave, tooth high and gap low.
     pub pulse: Option<u64>,
+    /// Cam pattern: crank angles (0–720°, from the first tooth after the gap) of the cam
+    /// signal's falling edges; the signal stays low `cam_low` degrees after each. `None`:
+    /// one window, high for the first revolution's first half.
+    pub cam_edges: Option<([f64; 16], usize)>,
+    /// Width of the cam's low phases in degrees.
+    pub cam_low: f64,
+    /// Invert the cam signal (the listed edges become rising edges).
+    pub cam_invert: bool,
     /// Half-tooth position (0 .. 2·teeth·2 over 720°) and when the next edge is due.
     pos: u32,
     next: u64,
@@ -119,6 +132,9 @@ impl Wheel {
             missing: 2,
             rpm,
             pulse: None,
+            cam_edges: None,
+            cam_low: 20.0,
+            cam_invert: false,
             pos: 0,
             next: 0,
         }
@@ -157,8 +173,22 @@ impl Wheel {
         } else {
             present && in_rev % 2 == 0
         };
-        // Cam: high for the first half of the first revolution of the 720° cycle.
-        let cam = pos < self.teeth;
+        let deg_per_half = 360.0 / f64::from(2 * self.teeth);
+        let angle = if self.pulse.is_some() {
+            f64::from(pos / 2) * 2.0 * deg_per_half
+        } else {
+            f64::from(pos) * deg_per_half
+        };
+        let cam = match self.cam_edges {
+            Some((e, n)) => {
+                self.cam_invert
+                    != !e[..n]
+                        .iter()
+                        .any(|&a| (angle - a).rem_euclid(720.0) < self.cam_low)
+            }
+            // High for the first half of the first revolution of the 720° cycle.
+            None => pos < self.teeth,
+        };
         (crank, cam)
     }
 }
@@ -243,6 +273,7 @@ impl Regs {
                 self.gpta_edge(u, Source::Fpc(k), level);
             }
         }
+        self.gtc_compares();
         if let Some(mut w) = self.gpta.wheel {
             while w.next <= self.now {
                 w.pos = (w.pos + 1) % (4 * w.teeth);
@@ -261,7 +292,86 @@ impl Regs {
     pub(crate) fn gpta_io_due(&self) -> u64 {
         let p = self.gpta.pending.iter().map(|&(at, ..)| at).min();
         let w = self.gpta.wheel.map(|w| w.next);
-        p.into_iter().chain(w).min().unwrap_or(u64::MAX)
+        let c = (0..2).filter_map(|u| self.gtc_next_compare(u)).min();
+        p.into_iter().chain(w).chain(c).min().unwrap_or(u64::MAX)
+    }
+
+    /// GTCs in compare mode whose timer has reached their X register since the last check.
+    fn gtc_compares(&mut self) {
+        for u in 0..2 {
+            for g in 0..32usize {
+                let ctr = self.gw(u, GTC_CTR + 8 * g as u32);
+                if ctr & 2 == 0 {
+                    continue;
+                }
+                let k = (ctr & 1) as usize;
+                let v = self.gt_value(u, k);
+                let c = self.gpta.units[u].io.gtc[g];
+                let moved = v.wrapping_sub(c.last) & 0xff_ffff;
+                let to_x = c.x.wrapping_sub(c.last) & 0xff_ffff;
+                self.gpta.units[u].io.gtc[g].last = v;
+                if !c.cen || moved == 0 || to_x == 0 || to_x > moved {
+                    continue;
+                }
+                self.gtc_event(u, g, ctr);
+            }
+        }
+    }
+
+    /// A compare (or capture) event of GTC `g`: flag, request, one-shot, output action.
+    fn gtc_event(&mut self, u: usize, g: usize, ctr: u32) {
+        let io = &mut self.gpta.units[u].io;
+        io.compares += 1;
+        io.srs[1] |= 1 << g;
+        if ctr & 4 != 0 {
+            io.gtc[g].cen = false;
+        }
+        let ocm = (ctr >> 11) & 3;
+        let o = &mut io.gtc[g].out;
+        *o = match ocm {
+            1 => !*o,
+            2 => false,
+            3 => true,
+            _ => *o,
+        };
+        if ctr & 8 != 0 {
+            let redirect = g % 2 == 1 && self.gw(u, SRNR) >> (g / 2) & 1 != 0;
+            let y = if redirect { 22 + g / 2 } else { 6 + g / 2 };
+            self.gpta_sr(u, y);
+        }
+    }
+
+    /// When the next GTC compare of unit `u` will match (CPU cycle), if predictable.
+    fn gtc_next_compare(&self, u: usize) -> Option<u64> {
+        let ticks = self.gpta_ticks(self.now);
+        let mut best: Option<u64> = None;
+        for g in 0..32usize {
+            let ctr = self.gw(u, GTC_CTR + 8 * g as u32);
+            let c = self.gpta.units[u].io.gtc[g];
+            if ctr & 2 == 0 || !c.cen {
+                continue;
+            }
+            let k = (ctr & 1) as usize;
+            let v = self.gt_value(u, k);
+            let left = u64::from(c.x.wrapping_sub(v) & 0xff_ffff).max(1);
+            let mux = (self.gw(u, GTCTR0 + 16 * k as u32) >> 4) & 7;
+            let dt = if mux == 1 {
+                let p = self.gpta.units[u].io.pll;
+                if !p.running || p.n == 0 {
+                    continue;
+                }
+                (left * p.len).div_ceil(p.n)
+            } else {
+                let ck = self.gw(u, 0xD8);
+                match crate::gpta::clock_line_div(mux, ck) {
+                    0 => continue,
+                    d => left * d,
+                }
+            };
+            let at = self.gpta_cycle_of_tick(ticks + dt);
+            best = Some(best.map_or(at, |b| b.min(at)));
+        }
+        best
     }
 
     /// The source GTC `g` listens to (GIMCR in the multiplexer array).
@@ -462,12 +572,26 @@ impl Regs {
                 false
             }
             _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r) && r % 8 == 0 && byte == 0 => {
-                self.gpta.units[u].io.gtc[((r - GTC_CTR) / 8) as usize].cen = true;
+                let g = ((r - GTC_CTR) / 8) as usize;
+                let k = (u32::from(value) & 1) as usize;
+                let v = self.gt_value(u, k);
+                let c = &mut self.gpta.units[u].io.gtc[g];
+                c.cen = true;
+                c.last = v;
+                self.gpta.due = self.now;
                 false
             }
             _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r) && r % 8 == 4 && byte == 2 => {
                 let g = ((r - GTC_CTR) / 8) as usize;
                 self.gpta.units[u].io.gtc[g].x = self.gw(u, r) & 0xff_ffff;
+                self.gpta.due = self.now;
+                false
+            }
+            PLLCTR | PLLMTI | 0xCC | PLLREV if byte == 0 => {
+                // New PLL parameters take effect now; without AEN the PLL runs on
+                // continuously (p. 1894).
+                let t = self.gpta_ticks(self.now);
+                self.pll_trigger(u, t);
                 false
             }
             0x80 | 0x90 | 0xA0 | 0xB0 if byte == 0 && value & 0x40 != 0 => {
