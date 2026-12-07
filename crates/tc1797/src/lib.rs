@@ -19,6 +19,7 @@ mod machine;
 pub mod map;
 pub mod periph;
 pub mod pmu;
+pub mod wdt;
 
 pub use machine::{Access, ERASED, Machine};
 pub use map::Region;

@@ -611,6 +611,20 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     }
     println!("  adc conversions: {:?}", m.adc_conversions());
+    let w = m.wdt_report();
+    println!(
+        "  watchdog: {} service(s), {} ENDINIT opening(s), {} access error(s); overflows {} normal, {} time-out; longest gap {:.2} ms, longest open window {:.1} us",
+        w.services,
+        w.openings,
+        w.access_errors,
+        w.overflows,
+        w.timeout_overflows,
+        w.longest as f64 / 180_000.0,
+        w.longest_open as f64 / 180.0
+    );
+    if let Some((f, l)) = w.overflow_span {
+        println!("            overflows between instruction {f} and {l}");
+    }
     for (u, (ev, cap, srs)) in m.gpta_activity().iter().enumerate() {
         if *ev > 0 || *cap > 0 {
             println!(

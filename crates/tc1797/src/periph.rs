@@ -462,6 +462,8 @@ pub struct Regs {
     pub(crate) adc: crate::adc::Adc,
     /// The GPTA units.
     pub(crate) gpta: crate::gpta::Gpta,
+    /// The watchdog timer.
+    pub(crate) wdt: crate::wdt::Wdt,
 }
 
 impl Regs {
@@ -685,6 +687,11 @@ impl Regs {
                 return b;
             }
         }
+        if Self::is_wdt(a) {
+            if let Some(b) = self.wdt_read(a) {
+                return b;
+            }
+        }
         if a & !3 == crate::pmu::FSR {
             return (self.dflash.fsr(self.now) >> (8 * (a & 3))) as u8;
         }
@@ -811,6 +818,9 @@ impl Regs {
             return;
         }
         if Self::is_gpta(a) && self.gpta_write(a, value) {
+            return;
+        }
+        if Self::is_wdt(a) && self.wdt_write(a, value) {
             return;
         }
         if self.msc_write(a, value) || self.stm_write(a, value) {

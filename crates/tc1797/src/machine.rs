@@ -205,6 +205,12 @@ impl Machine {
             .map(|u| (u.events, u.io.captures, u.io.srs))
     }
 
+    /// The watchdog's statistics, brought up to date.
+    pub fn wdt_report(&mut self) -> &crate::wdt::Wdt {
+        self.regs.wdt_settle();
+        &self.regs.wdt
+    }
+
     /// Conversions done by each ADC kernel.
     #[must_use]
     pub fn adc_conversions(&self) -> [u64; 3] {
