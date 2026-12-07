@@ -56,6 +56,8 @@ struct Pll {
     n: u64,
     len: u64,
     running: bool,
+    /// Fraction of a microtick carried into this period, in units of 1/len.
+    frac: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -116,6 +118,9 @@ pub struct Wheel {
     pub cam_low: f64,
     /// Invert the cam signal (the listed edges become rising edges).
     pub cam_invert: bool,
+    /// Toggle mode: the cam signal changes level at every listed angle (both edges
+    /// count) instead of a low pulse at each.
+    pub cam_toggle: bool,
     /// Half-tooth position (0 .. 2·teeth·2 over 720°) and when the next edge is due.
     pos: u32,
     next: u64,
@@ -135,6 +140,7 @@ impl Wheel {
             cam_edges: None,
             cam_low: 20.0,
             cam_invert: false,
+            cam_toggle: false,
             pos: 0,
             next: 0,
         }
@@ -180,6 +186,11 @@ impl Wheel {
             f64::from(pos) * deg_per_half
         };
         let cam = match self.cam_edges {
+            Some((e, n)) if self.cam_toggle => {
+                // Level = parity of the listed angles passed since 0°; starts high.
+                let passed = e[..n].iter().filter(|&&a| angle >= a).count();
+                self.cam_invert != (passed % 2 == 0)
+            }
             Some((e, n)) => {
                 self.cam_invert
                     != !e[..n]
@@ -420,7 +431,7 @@ impl Regs {
             return p.before;
         }
         let aen = self.gw(u, PLLCTR) & 4 != 0;
-        let mut n = t.saturating_sub(p.start) * p.n / p.len;
+        let mut n = (p.frac + t.saturating_sub(p.start) * p.n) / p.len;
         if aen {
             n = n.min(p.n);
         }
@@ -473,21 +484,37 @@ impl Regs {
             self.gpta_sr(u, d);
         }
         if pulse && self.gw(u, PLLCTR) & 3 == d as u32 {
-            self.pll_trigger(u, ticks);
+            self.pll_trigger(u, ticks, true);
         }
     }
 
-    fn pll_trigger(&mut self, u: usize, ticks: u64) {
+    /// Re-base the PLL at `ticks` with the current MTI/REV. An input trigger (`edge`) closes
+    /// the period (at least MTI microticks) and starts a fresh one; a register write keeps
+    /// the microtick phase. `[SUP]` the manual describes the compensation only loosely.
+    fn pll_trigger(&mut self, u: usize, ticks: u64, edge: bool) {
         let mti = u64::from(self.gw(u, PLLMTI) & 0xffff);
         let rev = u64::from(self.gw(u, PLLREV) & 0xff_ffff);
-        let before = self.pll_emitted(u, ticks);
-        let p = &mut self.gpta.units[u].io.pll;
-        *p = Pll {
+        let p = self.gpta.units[u].io.pll;
+        let mut before = self.pll_emitted(u, ticks);
+        if edge && p.running {
+            // An input edge closes the period: pulses still owed to it are delivered
+            // (compensation of the lack of output pulses, p. 1897).
+            before = before.max(p.before + p.n);
+        }
+        let len = rev + mti;
+        let frac = if edge || !p.running || p.len == 0 || len == 0 {
+            0
+        } else {
+            let total = p.frac + ticks.saturating_sub(p.start) * p.n;
+            (total % p.len) * len / p.len
+        };
+        self.gpta.units[u].io.pll = Pll {
             start: ticks,
             before,
             n: mti,
-            len: rev + mti,
+            len,
             running: mti > 0,
+            frac,
         };
     }
 
@@ -591,7 +618,7 @@ impl Regs {
                 // New PLL parameters take effect now; without AEN the PLL runs on
                 // continuously (p. 1894).
                 let t = self.gpta_ticks(self.now);
-                self.pll_trigger(u, t);
+                self.pll_trigger(u, t, false);
                 false
             }
             0x80 | 0x90 | 0xA0 | 0xB0 if byte == 0 && value & 0x40 != 0 => {
@@ -599,7 +626,7 @@ impl Regs {
                 let d = ((r - DCMCTR0) / 16) as usize;
                 if self.gw(u, PLLCTR) & 3 == d as u32 {
                     let t = self.gpta_ticks(self.now);
-                    self.pll_trigger(u, t);
+                    self.pll_trigger(u, t, true);
                 }
                 false
             }

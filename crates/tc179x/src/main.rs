@@ -44,7 +44,7 @@ fn main() -> ExitCode {
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
-              [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert]]
+              [--poke ADDR=BYTE] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -113,6 +113,7 @@ struct Opts {
     run_traps: bool,
     no_ssw: bool,
     erase: Vec<(u32, u32)>,
+    poke: Vec<(u32, u8)>,
     dump: Option<(u32, u32, String)>,
     break_at: Option<u32>,
     stop_leaving_flash: bool,
@@ -129,6 +130,7 @@ struct Opts {
     wheel: Option<tc1797::gpta_io::Wheel>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
+    cam_toggle: bool,
     cam_low: Option<f64>,
 }
 
@@ -146,6 +148,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         run_traps: false,
         no_ssw: false,
         erase: Vec::new(),
+        poke: Vec::new(),
         dump: None,
         break_at: None,
         stop_leaving_flash: false,
@@ -162,6 +165,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         wheel: None,
         cam_edges: Vec::new(),
         cam_invert: false,
+        cam_toggle: false,
         cam_low: None,
     };
     let mut it = args.iter();
@@ -213,6 +217,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 o.wheel = Some(parse_wheel(v)?);
             }
             "--cam-invert" => o.cam_invert = true,
+            "--cam-toggle" => o.cam_toggle = true,
             "--cam-low" => {
                 let v = it.next().ok_or("--cam-low needs DEG")?;
                 o.cam_low = Some(v.parse().map_err(|e| format!("--cam-low: {e}"))?);
@@ -255,6 +260,12 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let (a, b) = v.split_once("..").ok_or("--dump takes START..END FILE")?;
                 let file = it.next().ok_or("--dump needs START..END FILE")?.clone();
                 o.dump = Some((parse_u32(a)?, parse_u32(b)?, file));
+            }
+            "--poke" => {
+                let v = it.next().ok_or("--poke needs ADDR=BYTE")?;
+                let (a, b) = v.split_once('=').ok_or("--poke takes ADDR=BYTE")?;
+                let b = u8::try_from(parse_u32(b)?).map_err(|e| format!("--poke {v:?}: {e}"))?;
+                o.poke.push((parse_u32(a)?, b));
             }
             "--erase" => {
                 let v = it.next().ok_or("--erase needs START..END")?;
@@ -374,6 +385,17 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     for &(a, b) in &o.erase {
         erase(&mut img, a, b)?;
     }
+    for &(a, b) in &o.poke {
+        // An experiment on the image in memory (for example a calibration switch); the
+        // file is not touched.
+        let off = (a & 0x1fff_ffff | tc1797::map::FLASH_LINK_BASE)
+            .wrapping_sub(tc1797::map::FLASH_LINK_BASE) as usize;
+        let cell = img
+            .get_mut(off)
+            .ok_or_else(|| format!("--poke {a:#x}: outside the flash image"))?;
+        println!("poke: {a:#010x}: {cell:#04x} -> {b:#04x}");
+        *cell = b;
+    }
     let entry = match o.entry {
         Some(e) => e,
         None => tc1797::boot::bosch_entry(&img)
@@ -387,6 +409,7 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
         e[..o.cam_edges.len()].copy_from_slice(&o.cam_edges);
         w.cam_edges = Some((e, o.cam_edges.len()));
         w.cam_invert = o.cam_invert;
+        w.cam_toggle = o.cam_toggle;
         if let Some(l) = o.cam_low {
             w.cam_low = l;
         }
@@ -716,11 +739,19 @@ fn shown(a: Option<&a2l::A2l>, pats: &[String]) -> Result<Vec<a2l::Measurement>,
 
 fn show_value(m: &Machine, a: Option<&a2l::A2l>, v: &a2l::Measurement) -> String {
     let n = v.dtype.size();
-    let bytes: Option<Vec<u8>> = (0..n as u32).map(|i| m.peek(v.address + i)).collect();
-    match (a, bytes) {
-        (Some(a), Some(b)) => a.value(v, &b).to_string(),
-        _ => "(not in RAM/flash)".into(),
+    let one = |k: usize| -> String {
+        let at = v.address + (k * n) as u32;
+        let bytes: Option<Vec<u8>> = (0..n as u32).map(|i| m.peek(at + i)).collect();
+        match (a, bytes) {
+            (Some(a), Some(b)) => a.value(v, &b).to_string(),
+            _ => "(not in RAM/flash)".into(),
+        }
+    };
+    if v.count <= 1 {
+        return one(0);
     }
+    let items: Vec<String> = (0..v.count.min(32)).map(one).collect();
+    format!("[{}]", items.join(", "))
 }
 
 /// `tc179x a2l --a2l FILE --find TEXT`: list measurements by name.
