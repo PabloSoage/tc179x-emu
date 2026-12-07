@@ -12,9 +12,17 @@
 //!
 //! `[SUP]`: FPC filters delay an edge by CMP clocks (delayed modes) or not at all
 //! (immediate modes) and do not reject glitches; prescaler modes pass edges through; the
-//! PDL is taken to feed through; the PLL spreads MTI microticks evenly over REV + MTI
-//! f_GPTA clocks after each trigger and keeps that rate (AEN = 0) or stops after MTI pulses
-//! (AEN = 1); GTCs in compare mode, GT compares and GT overflow requests are not modelled.
+//! PDL is taken to feed through; GT compares and GT overflow requests are not modelled.
+//!
+//! PLL (pp. 1894–1897): the delta register adds STP (a negative step) every f_GPTA clock
+//! and REV whenever it went negative, emitting one microtick each time, so the PLL emits
+//! |STP| microticks every REV + |STP| clocks whatever MTI says. MTI only loads the pulse
+//! counter CNT at each trigger edge; with AEN = 1 output stops when CNT reaches zero and a
+//! trigger arriving earlier delivers the remaining pulses at once (`[SUP]` "at full
+//! speed" taken as immediate). With AEN = 0 the edge does not touch the output: the
+//! firmware compensates in software through STP and REV. `[MED]` the EDC17CP44 firmware
+//! writes STP = −MTI + correction and REV = period − |STP|; modelling the output from MTI
+//! instead made its correction loop settle at half the rate.
 
 use crate::gpta::BASES;
 use crate::periph::Regs;
@@ -26,6 +34,7 @@ const DCMCTR0: u32 = 0x80;
 const PLLCTR: u32 = 0xC0;
 const PLLMTI: u32 = 0xC4;
 const PLLCNT: u32 = 0xC8;
+const PLLSTP: u32 = 0xCC;
 const PLLREV: u32 = 0xD0;
 const GTCTR0: u32 = 0xE0;
 const GTC_CTR: u32 = 0x100;
@@ -49,15 +58,20 @@ struct Dcm {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Pll {
-    /// f_GPTA tick of the last trigger and microticks emitted before it.
+    /// f_GPTA tick the current rate took effect and microticks emitted before it.
     start: u64,
     before: u64,
-    /// MTI and period (REV + MTI) latched at the trigger.
-    n: u64,
+    /// |STP| microticks every `len` = REV + |STP| clocks.
+    step: u64,
     len: u64,
     running: bool,
-    /// Fraction of a microtick carried into this period, in units of 1/len.
+    /// Delta-register phase carried into this rate, in units of 1/len of a microtick.
     frac: u64,
+    /// Microticks emitted at the last trigger edge and the MTI loaded into CNT there.
+    edge_base: u64,
+    cnt: u64,
+    /// AEN latched when this rate took effect.
+    aen: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -439,10 +453,10 @@ impl Regs {
             let mux = (self.gw(u, GTCTR0 + 16 * k as u32) >> 4) & 7;
             let dt = if mux == 1 {
                 let p = self.gpta.units[u].io.pll;
-                if !p.running || p.n == 0 {
+                if !p.running || p.step == 0 {
                     continue;
                 }
-                (left * p.len).div_ceil(p.n)
+                (left * p.len).div_ceil(p.step)
             } else {
                 let ck = self.gw(u, 0xD8);
                 match crate::gpta::clock_line_div(mux, ck) {
@@ -501,12 +515,12 @@ impl Regs {
         if !p.running || p.len == 0 {
             return p.before;
         }
-        let aen = self.gw(u, PLLCTR) & 4 != 0;
-        let mut n = (p.frac + t.saturating_sub(p.start) * p.n) / p.len;
-        if aen {
-            n = n.min(p.n);
+        let n = p.before + (p.frac + t.saturating_sub(p.start) * p.step) / p.len;
+        if p.aen {
+            n.min(p.edge_base + p.cnt).max(p.before)
+        } else {
+            n
         }
-        p.before + n
     }
 
     fn gtc_capture(&mut self, u: usize, g: usize, level: bool) {
@@ -559,33 +573,41 @@ impl Regs {
         }
     }
 
-    /// Re-base the PLL at `ticks` with the current MTI/REV. An input trigger (`edge`) closes
-    /// the period (at least MTI microticks) and starts a fresh one; a register write keeps
-    /// the microtick phase. `[SUP]` the manual describes the compensation only loosely.
+    /// Re-base the PLL at `ticks` with the current STP/REV, keeping the delta-register
+    /// phase. A trigger `edge` also reloads CNT from MTI and, with AEN = 1, first delivers
+    /// the pulses still owed to the closing period.
     fn pll_trigger(&mut self, u: usize, ticks: u64, edge: bool) {
-        let mti = u64::from(self.gw(u, PLLMTI) & 0xffff);
+        let stp = self.gw(u, PLLSTP) & 0xffff;
+        let step = u64::from((0x1_0000 - stp) & 0xffff);
         let rev = u64::from(self.gw(u, PLLREV) & 0xff_ffff);
+        let aen = self.gw(u, PLLCTR) & 4 != 0;
         let p = self.gpta.units[u].io.pll;
         let mut before = self.pll_emitted(u, ticks);
-        if edge && p.running {
-            // An input edge closes the period: pulses still owed to it are delivered
-            // (compensation of the lack of output pulses, p. 1897).
-            before = before.max(p.before + p.n);
+        let (mut edge_base, mut cnt) = (p.edge_base, p.cnt);
+        if edge {
+            if p.aen && p.running {
+                before = before.max(p.edge_base + p.cnt);
+            }
+            edge_base = before;
+            cnt = u64::from(self.gw(u, PLLMTI) & 0xffff);
         }
-        let len = rev + mti;
-        let frac = if edge || !p.running || p.len == 0 || len == 0 {
+        let len = rev + step;
+        let frac = if (edge && aen) || !p.running || p.len == 0 || len == 0 {
             0
         } else {
-            let total = p.frac + ticks.saturating_sub(p.start) * p.n;
+            let total = p.frac + ticks.saturating_sub(p.start) * p.step;
             (total % p.len) * len / p.len
         };
         self.gpta.units[u].io.pll = Pll {
             start: ticks,
             before,
-            n: mti,
+            step,
             len,
-            running: mti > 0,
+            running: step > 0 && len > 0,
             frac,
+            edge_base,
+            cnt,
+            aen,
         };
     }
 
@@ -616,7 +638,7 @@ impl Regs {
             PLLCNT => {
                 let p = io.pll;
                 let t = self.gpta_ticks(self.now);
-                (p.n.saturating_sub(self.pll_emitted(u, t) - p.before)) as u32
+                (p.cnt.saturating_sub(self.pll_emitted(u, t) - p.edge_base)) as u32
             }
             0xE8 | 0xF8 => self.gt_value(u, ((r - 0xE8) / 16) as usize),
             _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r) => {
@@ -685,9 +707,10 @@ impl Regs {
                 self.gpta.due = self.now;
                 false
             }
-            PLLCTR | PLLMTI | 0xCC | PLLREV if byte == 0 => {
+            PLLCTR | PLLMTI | PLLSTP | PLLREV => {
                 // New PLL parameters take effect now; without AEN the PLL runs on
-                // continuously (p. 1894).
+                // continuously (p. 1894). Every byte re-bases: at one tick that is idempotent
+                // and the last byte of a word write leaves the full value.
                 let t = self.gpta_ticks(self.now);
                 self.pll_trigger(u, t, false);
                 false
@@ -750,5 +773,38 @@ mod tests {
         }
         assert_eq!(rising, 58);
         assert_eq!(w.half_tooth(), 90_000);
+    }
+
+    fn w32(r: &mut Regs, a: u32, v: u32) {
+        for (i, b) in v.to_le_bytes().into_iter().enumerate() {
+            r.latch.insert(a + i as u32, b);
+        }
+    }
+
+    #[test]
+    fn pll_rate_comes_from_step_and_reload_not_from_mti() {
+        // Manual example (p. 1896): 13 clocks per period, 3 pulses: REV = 10, STP = -3.
+        let mut r = Regs::default();
+        let b = BASES[0];
+        w32(&mut r, b + PLLREV, 10);
+        w32(&mut r, b + PLLSTP, 0xFFFD);
+        w32(&mut r, b + PLLMTI, 3);
+        w32(&mut r, b + PLLCTR, 3);
+        r.pll_trigger(0, 0, true);
+        assert_eq!(r.pll_emitted(0, 13 * 100), 300);
+        // MTI does not change the rate with AEN = 0 ...
+        w32(&mut r, b + PLLMTI, 9);
+        r.pll_trigger(0, 1300, false);
+        assert_eq!(r.pll_emitted(0, 2600), 600);
+        // ... but with AEN = 1 output stops after MTI pulses from the edge.
+        w32(&mut r, b + PLLCTR, 7);
+        r.pll_trigger(0, 2600, true);
+        assert_eq!(r.pll_emitted(0, 2600 + 13 * 10), 609);
+        // A trigger owed pulses delivers them at once.
+        w32(&mut r, b + PLLMTI, 100);
+        r.pll_trigger(0, 2600 + 13, true);
+        assert_eq!(r.pll_emitted(0, 2600 + 13), 609);
+        r.pll_trigger(0, 2600 + 26, true);
+        assert_eq!(r.pll_emitted(0, 2600 + 26), 709);
     }
 }
