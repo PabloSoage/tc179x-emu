@@ -75,8 +75,11 @@ pub struct Machine {
     cur_pc: u32,
     /// Instructions run since the interrupt system was last enabled (saturating).
     since_enable: u8,
-    /// The CPU core.
-    pub cpu: Cpu,
+    /// The CPU core. Boxed so each step moves it out and back as a pointer (the core
+    /// needs the machine as its bus while it runs) instead of copying the register file.
+    pub cpu: Box<Cpu>,
+    /// The box that stands in for `cpu` while the core runs.
+    spare: Option<Box<Cpu>>,
 }
 
 impl Machine {
@@ -110,7 +113,8 @@ impl Machine {
             cur_pc: 0,
             since_enable: u8::MAX,
             pcp_faults: Vec::new(),
-            cpu: Cpu::reset(entry),
+            cpu: Box::new(Cpu::reset(entry)),
+            spare: Some(Box::default()),
         }
     }
 
@@ -268,7 +272,8 @@ impl Machine {
     pub fn step(&mut self) -> Result<Event, StepError> {
         self.regs.now += 1;
         self.regs.tick();
-        let mut cpu = std::mem::take(&mut self.cpu);
+        let stand_in = self.spare.take().unwrap_or_default();
+        let mut cpu = std::mem::replace(&mut self.cpu, stand_in);
         let k = self.since_enable;
         let shadow = k < 32 && self.regs.timing.irq_shadow_mask & (1u32 << k) != 0;
         self.since_enable = k.saturating_add(1);
@@ -278,7 +283,7 @@ impl Machine {
                 self.regs.set_srr(req.src, false);
                 if let Err(t) = cpu.take_interrupt(self, req.srpn) {
                     self.regs.set_srr(req.src, true);
-                    self.cpu = cpu;
+                    self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
                     return Ok(Event::Trap(t));
                 }
                 *self.interrupts.entry(req.srpn).or_default() += 1;
@@ -291,7 +296,7 @@ impl Machine {
             // See [`IRQ_SHADOW`].
             self.since_enable = 0;
         }
-        self.cpu = cpu;
+        self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
         self.pcp_step();
         r
     }
@@ -343,7 +348,41 @@ impl Machine {
     }
 }
 
+impl Machine {
+    /// `N` bytes at `addr` when they all lie in program flash or one RAM (memories
+    /// without read side effects), decoded once. PFLASH and the DFLASH banks are disjoint,
+    /// so flash is checked first. `None` falls back to the byte-wise path.
+    #[inline]
+    fn plain<const N: usize>(&self, addr: u32) -> Option<[u8; N]> {
+        let a = map::canonical(addr);
+        let take = |s: &[u8], off: usize| s.get(off..off + N).map(|b| b.try_into().ok())?;
+        if map::PFLASH.contains(a) {
+            return take(&self.flash, (a - map::PFLASH.start) as usize);
+        }
+        let r = self.rams.iter().find(|r| r.region.contains(a))?;
+        take(&r.bytes, (a - r.region.start) as usize)
+    }
+}
+
 impl Bus for Machine {
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        match self.plain::<2>(addr) {
+            Some(b) => u16::from_le_bytes(b),
+            None => u16::from(self.read8(addr)) | u16::from(self.read8(addr.wrapping_add(1))) << 8,
+        }
+    }
+
+    #[inline]
+    fn read32(&mut self, addr: u32) -> u32 {
+        match self.plain::<4>(addr) {
+            Some(b) => u32::from_le_bytes(b),
+            None => {
+                u32::from(self.read16(addr)) | u32::from(self.read16(addr.wrapping_add(2))) << 16
+            }
+        }
+    }
+
     fn read8(&mut self, addr: u32) -> u8 {
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             return self.regs.dflash.read(bank, off);
