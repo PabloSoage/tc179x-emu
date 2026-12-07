@@ -143,6 +143,7 @@ fn ctx(r: Result<(), u8>) -> Flow {
 
 impl Cpu {
     /// Fetch, decode and execute one instruction.
+    #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) -> Result<Event, StepError> {
         let pc = self.pc;
         let first = bus.fetch16(pc);

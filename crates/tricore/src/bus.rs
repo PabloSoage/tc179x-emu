@@ -19,6 +19,21 @@ pub trait Bus {
         self.read16(addr)
     }
 
+    /// Write a 16-word context save area at `ea` (word `i` at `ea + 4i`), as sixteen
+    /// [`Bus::write32`]. Buses may store it in one go when that is the same thing.
+    #[inline]
+    fn write_ctx(&mut self, ea: u32, w: &[u32; 16]) {
+        for (i, v) in w.iter().enumerate() {
+            self.write32(ea.wrapping_add(4 * i as u32), *v);
+        }
+    }
+
+    /// Read a 16-word context save area at `ea`, as sixteen [`Bus::read32`].
+    #[inline]
+    fn read_ctx(&mut self, ea: u32) -> [u32; 16] {
+        std::array::from_fn(|i| self.read32(ea.wrapping_add(4 * i as u32)))
+    }
+
     /// Read a little-endian halfword.
     fn read16(&mut self, addr: u32) -> u16 {
         u16::from(self.read8(addr)) | (u16::from(self.read8(addr.wrapping_add(1))) << 8)

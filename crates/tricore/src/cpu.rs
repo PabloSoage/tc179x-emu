@@ -279,9 +279,7 @@ impl Cpu {
             self.d[11], self.a[12], self.a[13], self.a[14], self.a[15], self.d[12], self.d[13],
             self.d[14], self.d[15],
         ];
-        for (i, v) in w.iter().enumerate() {
-            bus.write32(ea.wrapping_add(4 * i as u32), *v);
-        }
+        bus.write_ctx(ea, &w);
     }
 
     fn save_lower(&self, bus: &mut impl Bus, ea: u32) {
@@ -290,53 +288,27 @@ impl Cpu {
             self.d[3], self.a[4], self.a[5], self.a[6], self.a[7], self.d[4], self.d[5], self.d[6],
             self.d[7],
         ];
-        for (i, v) in w.iter().enumerate() {
-            bus.write32(ea.wrapping_add(4 * i as u32), *v);
-        }
+        bus.write_ctx(ea, &w);
     }
 
     /// Restore an upper context; returns `(pcxi, psw)` as stored.
     fn restore_upper(&mut self, bus: &mut impl Bus, ea: u32) -> (u32, u32) {
-        let r = |bus: &mut _, i: u32| Bus::read32(bus, ea.wrapping_add(4 * i));
-        let pcxi = r(bus, 0);
-        let psw = r(bus, 1);
-        self.a[10] = r(bus, 2);
-        self.a[11] = r(bus, 3);
-        self.d[8] = r(bus, 4);
-        self.d[9] = r(bus, 5);
-        self.d[10] = r(bus, 6);
-        self.d[11] = r(bus, 7);
-        self.a[12] = r(bus, 8);
-        self.a[13] = r(bus, 9);
-        self.a[14] = r(bus, 10);
-        self.a[15] = r(bus, 11);
-        self.d[12] = r(bus, 12);
-        self.d[13] = r(bus, 13);
-        self.d[14] = r(bus, 14);
-        self.d[15] = r(bus, 15);
-        (pcxi, psw)
+        let w = bus.read_ctx(ea);
+        [self.a[10], self.a[11]] = [w[2], w[3]];
+        self.d[8..12].copy_from_slice(&w[4..8]);
+        self.a[12..16].copy_from_slice(&w[8..12]);
+        self.d[12..16].copy_from_slice(&w[12..16]);
+        (w[0], w[1])
     }
 
     /// Restore a lower context; returns `(pcxi, a11)` as stored.
     fn restore_lower(&mut self, bus: &mut impl Bus, ea: u32) -> (u32, u32) {
-        let r = |bus: &mut _, i: u32| Bus::read32(bus, ea.wrapping_add(4 * i));
-        let pcxi = r(bus, 0);
-        let ra = r(bus, 1);
-        self.a[2] = r(bus, 2);
-        self.a[3] = r(bus, 3);
-        self.d[0] = r(bus, 4);
-        self.d[1] = r(bus, 5);
-        self.d[2] = r(bus, 6);
-        self.d[3] = r(bus, 7);
-        self.a[4] = r(bus, 8);
-        self.a[5] = r(bus, 9);
-        self.a[6] = r(bus, 10);
-        self.a[7] = r(bus, 11);
-        self.d[4] = r(bus, 12);
-        self.d[5] = r(bus, 13);
-        self.d[6] = r(bus, 14);
-        self.d[7] = r(bus, 15);
-        (pcxi, ra)
+        let w = bus.read_ctx(ea);
+        [self.a[2], self.a[3]] = [w[2], w[3]];
+        self.d[0..4].copy_from_slice(&w[4..8]);
+        self.a[4..8].copy_from_slice(&w[8..12]);
+        self.d[4..8].copy_from_slice(&w[12..16]);
+        (w[0], w[1])
     }
 
     /// Take a context from the free list, link it as the new previous context, and save

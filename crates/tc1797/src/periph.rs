@@ -427,6 +427,19 @@ pub struct Request {
     pub srpn: u8,
 }
 
+/// `Option<Request>` as one integer: 0 for none, else bit 40 | SRPN << 32 | SRC.
+fn pack(r: Option<Request>) -> u64 {
+    r.map_or(0, |r| 1 << 40 | u64::from(r.srpn) << 32 | u64::from(r.src))
+}
+
+#[inline]
+fn unpack(v: u64) -> Option<Request> {
+    (v != 0).then_some(Request {
+        src: v as u32,
+        srpn: (v >> 32) as u8,
+    })
+}
+
 /// The peripheral register file: a byte latch plus the little state the modelled
 /// behaviour needs.
 #[derive(Debug, Default)]
@@ -450,8 +463,13 @@ pub struct Regs {
     next_event: u64,
     /// Service request nodes whose SRR is set.
     pending: std::collections::BTreeSet<u32>,
-    /// Cached arbitration results (CPU, PCP); recomputed when a node changes.
-    arb: Option<(Option<Request>, Option<Request>)>,
+    /// Whether `arb_cpu`/`arb_pcp` hold the current arbitration; cleared when a node
+    /// changes.
+    arb_fresh: bool,
+    /// Cached arbitration results, packed by [`pack`] (plain integers: the per-step
+    /// check reads them without copying a struct through memory).
+    arb_cpu: u64,
+    arb_pcp: u64,
     /// Cycle at which the arbitration started by the latest new request completes.
     arb_done: u64,
     /// Cached `PCP_CS`.
@@ -469,7 +487,7 @@ pub struct Regs {
 impl Regs {
     /// Set or clear SRR (bit 13) of the node at `src`.
     pub fn set_srr(&mut self, src: u32, on: bool) {
-        self.arb = None;
+        self.arb_fresh = false;
         let b = self.latch.entry(src + 1).or_insert(0);
         if on {
             if *b & 0x20 == 0 {
@@ -512,17 +530,33 @@ impl Regs {
         if self.pending.is_empty() {
             return (None, None);
         }
-        if let Some(a) = self.arb {
-            return a;
+        if !self.arb_fresh {
+            self.arbitration_fresh();
         }
-        self.arbitration_fresh()
+        (unpack(self.arb_cpu), unpack(self.arb_pcp))
     }
 
     #[inline(never)]
-    fn arbitration_fresh(&mut self) -> (Option<Request>, Option<Request>) {
-        let a = (self.arbitrate_now(), self.arbitrate_pcp_now());
-        self.arb = Some(a);
-        a
+    fn arbitration_fresh(&mut self) {
+        self.arb_cpu = pack(self.arbitrate_now());
+        self.arb_pcp = pack(self.arbitrate_pcp_now());
+        self.arb_fresh = true;
+    }
+
+    /// How many of the next steps are quiet: no peripheral is due to tick, and neither
+    /// the CPU nor the PCP has a request to take (so per-step arbitration would find
+    /// nothing). Only bus accesses can change that (see `Machine::run_n`).
+    #[inline]
+    pub(crate) fn quiet_steps(&mut self) -> u64 {
+        if !self.pending.is_empty() {
+            let (cpu, pcp) = self.arbitration();
+            if cpu.is_some() || pcp.is_some() {
+                return 0;
+            }
+        }
+        let due = self.adc.due.min(self.gpta.due).min(self.next_event);
+        // Step k (1-based) ticks at `now + k`; quiet while that stays below `due`.
+        due.saturating_sub(self.now).saturating_sub(1)
     }
 
     /// The highest-priority request to the CPU (cached; see `arbitrate_now`).
@@ -809,7 +843,7 @@ impl Regs {
         let old = self.byte(a);
         let reg = a & !3;
         if is_src(reg) {
-            self.arb = None;
+            self.arb_fresh = false;
         }
         if is_src(reg) && a & 3 == 1 {
             // Byte 1 holds SRE (bit 4), SRR (5), CLRR (6), SETR (7).

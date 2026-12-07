@@ -81,6 +81,9 @@ pub struct Machine {
     cur_pc: u32,
     /// Instructions run since the interrupt system was last enabled (saturating).
     since_enable: u8,
+    /// Set by every slow bus access (peripherals, DFLASH, unmapped, watched writes):
+    /// those are the only things an instruction does that can wake the peripherals.
+    touched: bool,
     /// The CPU core. Boxed so each step moves it out and back as a pointer (the core
     /// needs the machine as its bus while it runs) instead of copying the register file.
     pub cpu: Box<Cpu>,
@@ -167,6 +170,7 @@ impl Machine {
             watch_hits: Vec::new(),
             cur_pc: 0,
             since_enable: u8::MAX,
+            touched: false,
             pcp_faults: Vec::new(),
             cpu: Box::new(Cpu::reset(entry)),
             spare: Some(Box::default()),
@@ -388,9 +392,54 @@ impl Machine {
         let stand_in = self.spare.take().unwrap_or_default();
         let mut cpu = std::mem::replace(&mut self.cpu, stand_in);
         let mut steps = 0;
-        let end = loop {
+        let end = 'run: loop {
             if steps >= max {
                 break QuietEnd::Budget;
+            }
+            // Quiet lane: while no peripheral is due, no request is up and the PCP has
+            // nothing to do but wait, a step is just the instruction (and the clock).
+            // Leave it as soon as an instruction touches the slow bus. Same result as
+            // `step_with`, step for step.
+            let lane = self.quiet_lane().min(max - steps);
+            if lane > 1 {
+                self.touched = false;
+                let mut n = 0;
+                let stop = loop {
+                    let pc = cpu.pc;
+                    ring[*head & mask] = pc;
+                    *head = head.wrapping_add(1);
+                    self.regs.now += 1;
+                    self.since_enable = self.since_enable.saturating_add(1);
+                    let ie_before = cpu.icr & tricore::ICR_IE != 0;
+                    self.cur_pc = pc;
+                    let r = cpu.step(self);
+                    if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
+                        self.since_enable = 0;
+                    }
+                    n += 1;
+                    let stop = match r {
+                        Ok(Event::Ran) if cpu.pc == pc => Some(QuietEnd::SelfLoop(pc)),
+                        Ok(Event::Ran) if !self.is_fetchable(cpu.pc) => {
+                            Some(QuietEnd::Wild(pc, cpu.pc))
+                        }
+                        Ok(Event::Ran) => None,
+                        other => Some(QuietEnd::Event(other)),
+                    };
+                    if stop.is_some() || self.touched || n == lane {
+                        break stop;
+                    }
+                };
+                steps += n;
+                // The PCP's share of all but the last step was waiting (or nothing); the
+                // last one runs for real, as it may see what that instruction wrote.
+                if self.pcp_stall > 0 && self.regs.pcp_cs() & 1 != 0 {
+                    self.pcp_stall -= n - 1;
+                }
+                self.pcp_step();
+                if let Some(end) = stop {
+                    break 'run end;
+                }
+                continue;
             }
             let pc = cpu.pc;
             ring[*head & mask] = pc;
@@ -411,6 +460,21 @@ impl Machine {
         };
         self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
         Quiet { steps, end }
+    }
+
+    /// Steps ahead in which [`Machine::step_with`] would only run the instruction: no
+    /// peripheral tick, no request to arbitrate, and a PCP that is off, idle with nothing
+    /// to start, or waiting out a skipped countdown (bounded by it).
+    #[inline]
+    fn quiet_lane(&mut self) -> u64 {
+        let quiet = self.regs.quiet_steps();
+        if quiet == 0 || self.regs.pcp_cs() & 1 == 0 {
+            return quiet;
+        }
+        if self.pcp_stall > 0 {
+            return quiet.min(self.pcp_stall);
+        }
+        if self.pcp.channel.is_none() { quiet } else { 0 }
     }
 
     /// Give the PCP one step: start the highest-priority channel when idle, or run one
@@ -523,6 +587,7 @@ impl Machine {
 impl Machine {
     #[inline(never)]
     fn read8_slow(&mut self, addr: u32) -> u8 {
+        self.touched = true;
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             return self.regs.dflash.read(bank, off);
         }
@@ -545,16 +610,19 @@ impl Machine {
 
     #[inline(never)]
     fn read16_slow(&mut self, addr: u32) -> u16 {
+        self.touched = true;
         u16::from(self.read8(addr)) | u16::from(self.read8(addr.wrapping_add(1))) << 8
     }
 
     #[inline(never)]
     fn read32_slow(&mut self, addr: u32) -> u32 {
+        self.touched = true;
         u32::from(self.read16(addr)) | u32::from(self.read16(addr.wrapping_add(2))) << 16
     }
 
     #[inline(never)]
     fn write8_slow(&mut self, addr: u32, value: u8) {
+        self.touched = true;
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             // Byte/half-word command cycles: the data byte is what matters.
             if off % 4 == 0 {
@@ -591,12 +659,14 @@ impl Machine {
 
     #[inline(never)]
     fn write16_slow(&mut self, addr: u32, value: u16) {
+        self.touched = true;
         self.write8(addr, value as u8);
         self.write8(addr.wrapping_add(1), (value >> 8) as u8);
     }
 
     #[inline(never)]
     fn write32_slow(&mut self, addr: u32, value: u32) {
+        self.touched = true;
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             let now = self.regs.now;
             let t = self.regs.timing;
@@ -617,6 +687,30 @@ impl Bus for Machine {
         match self.flash.get(off..off + 2) {
             Some(b) => u16::from_le_bytes([b[0], b[1]]),
             None => self.read16(addr),
+        }
+    }
+
+    /// A context save area lies in one RAM: one 64-byte copy when nothing watches.
+    #[inline]
+    fn write_ctx(&mut self, ea: u32, w: &[u32; 16]) {
+        let mut b = [0u8; 64];
+        for (d, v) in b.chunks_exact_mut(4).zip(w) {
+            d.copy_from_slice(&v.to_le_bytes());
+        }
+        if !self.plain_store::<64>(ea, b) {
+            for (i, v) in w.iter().enumerate() {
+                self.write32(ea.wrapping_add(4 * i as u32), *v);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_ctx(&mut self, ea: u32) -> [u32; 16] {
+        match self.plain::<64>(ea) {
+            Some(b) if self.slot(ea).is_some_and(|(k, _)| k >= 2) => std::array::from_fn(|i| {
+                u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+            }),
+            _ => std::array::from_fn(|i| self.read32(ea.wrapping_add(4 * i as u32))),
         }
     }
 
@@ -735,6 +829,42 @@ mod tests {
             0,
             "SRR acknowledged"
         );
+    }
+
+    #[test]
+    fn run_n_quiet_lane_matches_single_steps() {
+        use crate::periph::{STM_BASE, stm};
+        // Same STM interrupt as above: the lane must stop short of the compare match and
+        // hand the step that takes it to the full path.
+        let setup = || {
+            let mut m = Machine::new(&[0; 0x2000], 0xA000_0000);
+            m.ssw_handoff();
+            m.cpu.biv = 0xA000_1000;
+            m.cpu.icr = tricore::ICR_IE;
+            m.write32(STM_BASE + stm::CMCON, 0x1f);
+            m.write32(STM_BASE + stm::CMP0, 20);
+            m.write32(STM_BASE + stm::ICR, 1);
+            m.write32(STM_BASE + stm::SRC0, (1 << 12) | 5);
+            m
+        };
+        let mut a = setup();
+        for _ in 0..200 {
+            a.step().unwrap();
+        }
+        let mut b = setup();
+        let mut ring = vec![0; 256];
+        let mut head = 0;
+        let mut done = 0;
+        while done < 200 {
+            let q = b.run_n(200 - done, &mut ring, &mut head);
+            done += q.steps;
+        }
+        assert_eq!(b.interrupts, a.interrupts);
+        assert_eq!(
+            (b.cpu.pc, b.cpu.icr, b.regs.now),
+            (a.cpu.pc, a.cpu.icr, a.regs.now)
+        );
+        assert_eq!(head, 200, "every step recorded");
     }
 
     #[test]
