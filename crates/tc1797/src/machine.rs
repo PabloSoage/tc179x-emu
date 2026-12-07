@@ -517,39 +517,12 @@ impl Machine {
     }
 }
 
-impl Bus for Machine {
-    /// Code runs from flash almost always: one range check before the page table.
-    #[inline]
-    fn fetch16(&mut self, addr: u32) -> u16 {
-        let off = map::canonical(addr).wrapping_sub(map::PFLASH.start) as usize;
-        match self.flash.get(off..off + 2) {
-            Some(b) => u16::from_le_bytes([b[0], b[1]]),
-            None => self.read16(addr),
-        }
-    }
-
-    #[inline]
-    fn read16(&mut self, addr: u32) -> u16 {
-        match self.plain::<2>(addr) {
-            Some(b) => u16::from_le_bytes(b),
-            None => u16::from(self.read8(addr)) | u16::from(self.read8(addr.wrapping_add(1))) << 8,
-        }
-    }
-
-    #[inline]
-    fn read32(&mut self, addr: u32) -> u32 {
-        match self.plain::<4>(addr) {
-            Some(b) => u32::from_le_bytes(b),
-            None => {
-                u32::from(self.read16(addr)) | u32::from(self.read16(addr.wrapping_add(2))) << 16
-            }
-        }
-    }
-
-    fn read8(&mut self, addr: u32) -> u8 {
-        if let Some([b]) = self.plain::<1>(addr) {
-            return b;
-        }
+/// The slow halves of the bus: anything that is not a plain flash or RAM access
+/// (DFLASH, peripherals, unmapped space, watched writes). Kept out of line so the fast
+/// halves inline into the core.
+impl Machine {
+    #[inline(never)]
+    fn read8_slow(&mut self, addr: u32) -> u8 {
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             return self.regs.dflash.read(bank, off);
         }
@@ -570,33 +543,18 @@ impl Bus for Machine {
         0
     }
 
-    #[inline]
-    fn write16(&mut self, addr: u32, value: u16) {
-        if !self.plain_store(addr, value.to_le_bytes()) {
-            self.write8(addr, value as u8);
-            self.write8(addr.wrapping_add(1), (value >> 8) as u8);
-        }
+    #[inline(never)]
+    fn read16_slow(&mut self, addr: u32) -> u16 {
+        u16::from(self.read8(addr)) | u16::from(self.read8(addr.wrapping_add(1))) << 8
     }
 
-    fn write32(&mut self, addr: u32, value: u32) {
-        if self.plain_store(addr, value.to_le_bytes()) {
-            return;
-        }
-        if let Some((bank, off)) = crate::pmu::locate(addr) {
-            let now = self.regs.now;
-            let t = self.regs.timing;
-            self.regs.dflash.command(bank, off, value, now, &t);
-            return;
-        }
-        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
-            self.write8(addr.wrapping_add(i as u32), b);
-        }
+    #[inline(never)]
+    fn read32_slow(&mut self, addr: u32) -> u32 {
+        u32::from(self.read16(addr)) | u32::from(self.read16(addr.wrapping_add(2))) << 16
     }
 
-    fn write8(&mut self, addr: u32, value: u8) {
-        if self.plain_store(addr, [value]) {
-            return;
-        }
+    #[inline(never)]
+    fn write8_slow(&mut self, addr: u32, value: u8) {
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             // Byte/half-word command cycles: the data byte is what matters.
             if off % 4 == 0 {
@@ -629,6 +587,82 @@ impl Bus for Machine {
             return;
         }
         self.unmapped.entry(a).or_default().writes += 1;
+    }
+
+    #[inline(never)]
+    fn write16_slow(&mut self, addr: u32, value: u16) {
+        self.write8(addr, value as u8);
+        self.write8(addr.wrapping_add(1), (value >> 8) as u8);
+    }
+
+    #[inline(never)]
+    fn write32_slow(&mut self, addr: u32, value: u32) {
+        if let Some((bank, off)) = crate::pmu::locate(addr) {
+            let now = self.regs.now;
+            let t = self.regs.timing;
+            self.regs.dflash.command(bank, off, value, now, &t);
+            return;
+        }
+        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+            self.write8(addr.wrapping_add(i as u32), b);
+        }
+    }
+}
+
+impl Bus for Machine {
+    /// Code runs from flash almost always: one range check before the page table.
+    #[inline]
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        let off = map::canonical(addr).wrapping_sub(map::PFLASH.start) as usize;
+        match self.flash.get(off..off + 2) {
+            Some(b) => u16::from_le_bytes([b[0], b[1]]),
+            None => self.read16(addr),
+        }
+    }
+
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        match self.plain::<1>(addr) {
+            Some([b]) => b,
+            None => self.read8_slow(addr),
+        }
+    }
+
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        match self.plain::<2>(addr) {
+            Some(b) => u16::from_le_bytes(b),
+            None => self.read16_slow(addr),
+        }
+    }
+
+    #[inline]
+    fn read32(&mut self, addr: u32) -> u32 {
+        match self.plain::<4>(addr) {
+            Some(b) => u32::from_le_bytes(b),
+            None => self.read32_slow(addr),
+        }
+    }
+
+    #[inline]
+    fn write8(&mut self, addr: u32, value: u8) {
+        if !self.plain_store(addr, [value]) {
+            self.write8_slow(addr, value);
+        }
+    }
+
+    #[inline]
+    fn write16(&mut self, addr: u32, value: u16) {
+        if !self.plain_store(addr, value.to_le_bytes()) {
+            self.write16_slow(addr, value);
+        }
+    }
+
+    #[inline]
+    fn write32(&mut self, addr: u32, value: u32) {
+        if !self.plain_store(addr, value.to_le_bytes()) {
+            self.write32_slow(addr, value);
+        }
     }
 }
 
