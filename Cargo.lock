@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "a2l"
+version = "0.0.1"
+
+[[package]]
 name = "board"
 version = "0.0.1"
 
@@ -45,6 +49,7 @@ dependencies = [
 name = "tc179x"
 version = "0.0.1"
 dependencies = [
+ "a2l",
  "bridge",
  "session",
  "tc1797",

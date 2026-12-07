@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         Some("hex2bin") => hex2bin(rest),
         Some("boot") => boot(rest),
         Some("uds") => uds(rest),
+        Some("a2l") => a2l_find(rest),
         _ => Err("usage:
   tc179x info
   tc179x selftest
@@ -42,7 +43,8 @@ fn main() -> ExitCode {
               [--erase START..END] [--dump START..END FILE] [--watch ADDR]
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
-              [--adc K.CH=VOLTS]
+              [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
+  tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
     };
@@ -120,6 +122,9 @@ struct Opts {
     timing: tc1797::periph::Timing,
     periph: Option<(u32, u32)>,
     adc: Vec<(usize, usize, f64)>,
+    a2l: Option<String>,
+    show: Vec<String>,
+    sample: u64,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -146,6 +151,9 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         timing: tc1797::periph::Timing::default(),
         periph: None,
         adc: Vec::new(),
+        a2l: None,
+        show: Vec::new(),
+        sample: 0,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -180,6 +188,16 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     return Err(bad());
                 }
                 o.adc.push((k, c, volts.parse().map_err(|_| bad())?));
+            }
+            "--a2l" => o.a2l = Some(it.next().ok_or("--a2l needs FILE")?.clone()),
+            "--show" => o.show.push(it.next().ok_or("--show needs NAME")?.clone()),
+            "--sample" => {
+                o.sample = it
+                    .next()
+                    .ok_or("--sample needs N")?
+                    .replace('_', "")
+                    .parse()
+                    .map_err(|e| format!("--sample: {e}"))?;
             }
             "--timing" => o.timing.set(it.next().ok_or("--timing needs key=value")?)?,
             "--req" => {
@@ -401,18 +419,52 @@ fn boot(args: &[String]) -> Result<(), String> {
     let o = opts(args)?;
     let (mut m, path, img_len, entry) = machine(&o)?;
     println!("boot: {path} ({img_len} bytes of flash), entry {entry:#010x}");
-    let t = session::run(
-        &mut m,
-        session::RunOptions {
-            max_steps: o.steps,
-            stop_on_trap: !o.run_traps,
-            history: o.history,
-            stop_leaving_flash: o.stop_leaving_flash,
-            break_at: o.break_at,
-            profile: o.profile,
-        },
-    );
+    let a2l = load_a2l(&o)?;
+    let shown = shown(a2l.as_ref(), &o.show)?;
+    let run = |m: &mut Machine, steps: u64| {
+        session::run(
+            m,
+            session::RunOptions {
+                max_steps: steps,
+                stop_on_trap: !o.run_traps,
+                history: o.history,
+                stop_leaving_flash: o.stop_leaving_flash,
+                break_at: o.break_at,
+                profile: o.profile,
+            },
+        )
+    };
+    let t = if o.sample > 0 && !shown.is_empty() {
+        let mut done = 0;
+        loop {
+            let chunk = o.sample.min(o.steps - done);
+            let t = run(&mut m, chunk);
+            done += t.steps;
+            let vals: Vec<String> = shown
+                .iter()
+                .map(|v| format!("{}={}", v.name, show_value(&m, a2l.as_ref(), v)))
+                .collect();
+            println!("  @{done:>11}  {}", vals.join("  "));
+            if done >= o.steps || !matches!(t.stop, session::Stop::Budget) {
+                break session::BootTrace { steps: done, ..t };
+            }
+        }
+    } else {
+        run(&mut m, o.steps)
+    };
     println!("boot: {} instruction(s); stopped: {:?}", t.steps, t.stop);
+    if !shown.is_empty() {
+        println!("  a2l variables:");
+        for v in &shown {
+            println!(
+                "    {:#010x}  {:<40} {}  | {}",
+                v.address,
+                v.name,
+                show_value(&m, a2l.as_ref(), v),
+                v.desc
+            );
+        }
+    }
     if o.profile {
         // Group by 64-byte block so loops show up as one line.
         let mut blocks: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
@@ -540,6 +592,71 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
         for (p, (n, r, w)) in pages.iter().take(24) {
             println!("    {p:#010x}+64K  {n:>6} addr  r{r:<8} w{w}");
+        }
+    }
+    Ok(())
+}
+
+fn load_a2l(o: &Opts) -> Result<Option<a2l::A2l>, String> {
+    let Some(p) = &o.a2l else {
+        return if o.show.is_empty() {
+            Ok(None)
+        } else {
+            Err("--show needs --a2l FILE".into())
+        };
+    };
+    let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+    // A2L files are Latin-1 in practice.
+    let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+    let a = a2l::A2l::parse(&text);
+    println!(
+        "a2l: {p}: {} measurement(s), {} conversion(s)",
+        a.measurements.len(),
+        a.methods.len()
+    );
+    Ok(Some(a))
+}
+
+/// The measurements `--show` asks for: an exact name, or every name containing the text
+/// (at most 40 per pattern).
+fn shown(a: Option<&a2l::A2l>, pats: &[String]) -> Result<Vec<a2l::Measurement>, String> {
+    let Some(a) = a else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for p in pats {
+        if let Some(m) = a.measurements.get(p) {
+            out.push(m.clone());
+            continue;
+        }
+        let f = a.find(p);
+        if f.is_empty() {
+            return Err(format!("--show {p:?}: no measurement matches"));
+        }
+        out.extend(f.into_iter().take(40).cloned());
+    }
+    Ok(out)
+}
+
+fn show_value(m: &Machine, a: Option<&a2l::A2l>, v: &a2l::Measurement) -> String {
+    let n = v.dtype.size();
+    let bytes: Option<Vec<u8>> = (0..n as u32).map(|i| m.peek(v.address + i)).collect();
+    match (a, bytes) {
+        (Some(a), Some(b)) => a.value(v, &b).to_string(),
+        _ => "(not in RAM/flash)".into(),
+    }
+}
+
+/// `tc179x a2l --a2l FILE --find TEXT`: list measurements by name.
+fn a2l_find(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    let a = load_a2l(&o)?.ok_or("--a2l FILE is required")?;
+    for p in &o.show {
+        for m in a.find(p) {
+            println!(
+                "{:#010x}  {:<8?} {:<44} {}",
+                m.address, m.dtype, m.name, m.desc
+            );
         }
     }
     Ok(())

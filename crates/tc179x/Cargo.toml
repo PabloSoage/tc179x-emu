@@ -17,6 +17,7 @@ tricore.workspace = true
 tc1797.workspace = true
 session.workspace = true
 bridge.workspace = true
+a2l.workspace = true
 
 [lints]
 workspace = true

@@ -18,6 +18,7 @@ board = { path = "crates/board" }
 engine = { path = "crates/engine" }
 bridge = { path = "crates/bridge" }
 session = { path = "crates/session" }
+a2l = { path = "crates/a2l" }
 
 [profile.release]
 lto = "fat"

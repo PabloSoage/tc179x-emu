@@ -171,6 +171,15 @@ impl Machine {
         self.regs.can_receive(f)
     }
 
+    /// Read byte `addr` of flash or RAM without side effects (`None` elsewhere).
+    #[must_use]
+    pub fn peek(&self, addr: u32) -> Option<u8> {
+        if let Some(off) = Self::flash_offset(addr) {
+            return Some(self.flash[off]);
+        }
+        self.ram_slot(addr).map(|(i, off)| self.rams[i].bytes[off])
+    }
+
     /// The ADC kernels (set channel inputs with [`crate::adc::Adc::set_input`]).
     pub fn adc_mut(&mut self) -> &mut crate::adc::Adc {
         &mut self.regs.adc
