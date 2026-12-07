@@ -28,6 +28,10 @@ pub struct Access {
 /// features (PDF p. 61). The EDC17 images seen so far fill their own gaps with 0xAF.
 pub const ERASED: u8 = 0x00;
 
+/// Watchpoint hits made by the PCP carry this tag in their "pc": `FC` in the top byte,
+/// the channel in bits 23:16 and the PCP program counter in bits 15:0.
+pub const PCP_PC_TAG: u32 = 0xFC00_0000;
+
 /// Instructions after interrupts are re-enabled during which no request is taken. `[SUP]`
 /// for the hardware rule; `[MED]` for what the firmware needs: in EDC17CP44 code the
 /// sequence `enable; rslcx; nop; ret` must not be interrupted at the boundary before the
@@ -296,7 +300,12 @@ impl Machine {
                 p.start(self, req.srpn, cfg)
             })
         } else {
-            Some(p.step(self, cfg))
+            // Attribute memory accesses (the watchpoint) to the PCP while it runs.
+            let cpu_pc = self.cur_pc;
+            self.cur_pc = PCP_PC_TAG | u32::from(p.channel.unwrap_or(0)) << 16 | u32::from(p.pc);
+            let r = p.step(self, cfg);
+            self.cur_pc = cpu_pc;
+            Some(r)
         };
         self.pcp = p;
         match outcome {

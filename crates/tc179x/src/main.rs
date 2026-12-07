@@ -573,7 +573,15 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     }
     for (pc, a, v) in &m.watch_hits {
-        println!("  watch: pc {pc:#010x} wrote {v:#04x} to {a:#010x}");
+        if pc & 0xFF00_0000 == tc1797::PCP_PC_TAG {
+            println!(
+                "  watch: pcp ch {} pc {:#06x} wrote {v:#04x} to {a:#010x}",
+                (pc >> 16) & 0xff,
+                pc & 0xffff
+            );
+        } else {
+            println!("  watch: pc {pc:#010x} wrote {v:#04x} to {a:#010x}");
+        }
     }
     let (progs, erases) = m.dflash_ops();
     if progs + erases > 0 {

@@ -124,6 +124,10 @@ pub struct Wheel {
     /// Half-tooth position (0 .. 2·teeth·2 over 720°) and when the next edge is due.
     pos: u32,
     next: u64,
+    /// Cycle at which the current 720° cycle began (tooth 0 of the first revolution).
+    t0: u64,
+    /// Next cam edge, when the cam has its own edge list.
+    cam_next: u64,
 }
 
 impl Wheel {
@@ -143,7 +147,54 @@ impl Wheel {
             cam_toggle: false,
             pos: 0,
             next: 0,
+            t0: 0,
+            cam_next: u64::MAX,
         }
+    }
+
+    /// CPU cycles per crank degree.
+    fn cycles_per_degree(&self) -> f64 {
+        2.0 * self.half_tooth() as f64 * f64::from(self.teeth) / 360.0
+    }
+
+    /// Cam level at crank angle `a` (0–720°) for an edge list.
+    fn cam_at(&self, a: f64) -> bool {
+        let Some((e, n)) = self.cam_edges else {
+            return true;
+        };
+        let level = if self.cam_toggle {
+            e[..n].iter().filter(|&&x| a >= x).count() % 2 == 0
+        } else {
+            !e[..n]
+                .iter()
+                .any(|&x| (a - x).rem_euclid(720.0) < self.cam_low)
+        };
+        self.cam_invert != level
+    }
+
+    /// The next cam edge after cycle `t` (its own edge list, exact angles).
+    fn next_cam_edge(&self, t: u64) -> u64 {
+        let Some((e, n)) = self.cam_edges else {
+            return u64::MAX;
+        };
+        let cpd = self.cycles_per_degree();
+        let a = (t.saturating_sub(self.t0)) as f64 / cpd;
+        let mut best = f64::MAX;
+        for &x in &e[..n] {
+            let marks = if self.cam_toggle {
+                [x, f64::NAN]
+            } else {
+                [x, x + self.cam_low]
+            };
+            for m in marks.into_iter().filter(|m| !m.is_nan()) {
+                let mut c = m.rem_euclid(720.0);
+                while c <= a {
+                    c += 720.0;
+                }
+                best = best.min(c);
+            }
+        }
+        self.t0 + (best * cpd).ceil() as u64
     }
 
     /// Next half-step length: in pulse mode the low pulse, then the rest of the tooth.
@@ -286,14 +337,34 @@ impl Regs {
         }
         self.gtc_compares();
         if let Some(mut w) = self.gpta.wheel {
-            while w.next <= self.now {
-                w.pos = (w.pos + 1) % (4 * w.teeth);
-                let (crank, cam) = w.levels(w.pos);
-                self.gpta_input(w.crank.0, w.crank.1, crank);
-                if let Some((cu, cl)) = w.cam {
-                    self.gpta_input(cu, cl, cam);
+            let own_cam = w.cam_edges.is_some();
+            loop {
+                if w.next <= self.now && w.next <= w.cam_next {
+                    let at = w.next;
+                    w.pos = (w.pos + 1) % (4 * w.teeth);
+                    if w.pos == 0 {
+                        w.t0 = at;
+                        if own_cam {
+                            w.cam_next = w.next_cam_edge(at);
+                        }
+                    }
+                    let (crank, cam) = w.levels(w.pos);
+                    self.gpta_input(w.crank.0, w.crank.1, crank);
+                    if let (Some((cu, cl)), false) = (w.cam, own_cam) {
+                        self.gpta_input(cu, cl, cam);
+                    }
+                    w.next += w.step();
+                } else if w.cam_next <= self.now {
+                    let at = w.cam_next;
+                    let a = (at - w.t0) as f64 / w.cycles_per_degree();
+                    let level = w.cam_at(a.rem_euclid(720.0));
+                    if let Some((cu, cl)) = w.cam {
+                        self.gpta_input(cu, cl, level);
+                    }
+                    w.cam_next = w.next_cam_edge(at);
+                } else {
+                    break;
                 }
-                w.next += w.step();
             }
             self.gpta.wheel = Some(w);
         }
@@ -302,7 +373,7 @@ impl Regs {
     /// Earliest cycle at which the input side has work.
     pub(crate) fn gpta_io_due(&self) -> u64 {
         let p = self.gpta.pending.iter().map(|&(at, ..)| at).min();
-        let w = self.gpta.wheel.map(|w| w.next);
+        let w = self.gpta.wheel.map(|w| w.next.min(w.cam_next));
         let c = (0..2).filter_map(|u| self.gtc_next_compare(u)).min();
         p.into_iter().chain(w).chain(c).min().unwrap_or(u64::MAX)
     }
@@ -636,10 +707,20 @@ impl Regs {
 
     /// Start (or replace) the wheel generator.
     pub fn set_wheel(&mut self, w: Option<Wheel>) {
+        let now = self.now;
         self.gpta.wheel = w.map(|mut w| {
-            w.next = self.now + w.step();
+            w.next = now + w.step();
+            w.t0 = now;
+            w.cam_next = w.next_cam_edge(now);
             w
         });
+        if let Some(w) = self.gpta.wheel {
+            if let Some((cu, cl)) = w.cam {
+                if w.cam_edges.is_some() {
+                    self.gpta_input(cu, cl, w.cam_at(0.0));
+                }
+            }
+        }
         self.gpta.due = self.now;
     }
 
