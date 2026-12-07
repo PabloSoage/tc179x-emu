@@ -41,6 +41,8 @@ fn main() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE] [--watch ADDR]
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
+              [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
+              [--adc K.CH=VOLTS]
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
     };
@@ -115,6 +117,9 @@ struct Opts {
     watch: Option<u32>,
     history: usize,
     reqs: Vec<Vec<u8>>,
+    timing: tc1797::periph::Timing,
+    periph: Option<(u32, u32)>,
+    adc: Vec<(usize, usize, f64)>,
 }
 
 fn parse_u32(s: &str) -> Result<u32, String> {
@@ -138,6 +143,9 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         watch: None,
         history: 24,
         reqs: Vec::new(),
+        timing: tc1797::periph::Timing::default(),
+        periph: None,
+        adc: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -156,6 +164,24 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
+            "--periph" => {
+                let v = it.next().ok_or("--periph needs START..END")?;
+                let (a, b) = v.split_once("..").ok_or("--periph takes START..END")?;
+                o.periph = Some((parse_u32(a)?, parse_u32(b)?));
+            }
+            "--adc" => {
+                let v = it.next().ok_or("--adc needs K.CH=VOLTS")?;
+                let bad = || format!("--adc {v:?}: expected K.CH=VOLTS, e.g. 0.3=2.5");
+                let (kc, volts) = v.split_once('=').ok_or_else(bad)?;
+                let (k, c) = kc.split_once('.').ok_or_else(bad)?;
+                let (k, c): (usize, usize) =
+                    (k.parse().map_err(|_| bad())?, c.parse().map_err(|_| bad())?);
+                if k > 2 || c > 15 {
+                    return Err(bad());
+                }
+                o.adc.push((k, c, volts.parse().map_err(|_| bad())?));
+            }
+            "--timing" => o.timing.set(it.next().ok_or("--timing needs key=value")?)?,
             "--req" => {
                 let v = it
                     .next()
@@ -304,6 +330,10 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
             .ok_or("no --entry given and no Bosch block header found to derive one")?,
     };
     let mut m = Machine::new(&img, entry);
+    *m.timing_mut() = o.timing;
+    for &(k, c, v) in &o.adc {
+        m.adc_mut().set_input(k, c, v);
+    }
     m.watch = o.watch.map(|w| tc1797::map::canonical(w) & !3);
     if !o.no_ssw {
         m.ssw_handoff();
@@ -462,6 +492,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("  pcp fault: {f:?}");
         }
     }
+    println!("  adc conversions: {:?}", m.adc_conversions());
     if !m.interrupts.is_empty() {
         let v: Vec<String> = m
             .interrupts
@@ -486,7 +517,14 @@ fn boot(args: &[String]) -> Result<(), String> {
     );
     println!("  peripheral addresses touched: {}", m.peripherals.len());
     let sorted: std::collections::BTreeMap<_, _> = m.peripherals.iter().collect();
-    for (a, acc) in sorted.iter().take(40) {
+    let (lo, hi, cap) = o
+        .periph
+        .map_or((0, u32::MAX, 40), |(a, b)| (a, b, usize::MAX));
+    for (a, acc) in sorted
+        .iter()
+        .filter(|(a, _)| (lo..hi).contains(*a))
+        .take(cap)
+    {
         println!("    {a:#010x}  r{:<6} w{}", acc.reads, acc.writes);
     }
     if !m.unmapped.is_empty() {

@@ -28,7 +28,14 @@ pub struct Access {
 /// features (PDF p. 61). The EDC17 images seen so far fill their own gaps with 0xAF.
 pub const ERASED: u8 = 0x00;
 
-/// Instructions after interrupts are re-enabled during which no request is taken. `[SUP]`.
+/// Instructions after interrupts are re-enabled during which no request is taken. `[SUP]`
+/// for the hardware rule; `[MED]` for what the firmware needs: in EDC17CP44 code the
+/// sequence `enable; rslcx; nop; ret` must not be interrupted at the boundary before the
+/// `ret` (taking a request there hangs all three reference images, while the boundaries
+/// before `rslcx` and `nop` are harmless — `tc179x boot --timing shadowmask=…`). The
+/// manual blocks requests during ICR-modifying and multi-cycle instructions (UM V1.1
+/// §13.3.1.2, PDF p. 1095) but gives no count; three is the smallest plain shadow that
+/// covers the `ret`.
 pub const IRQ_SHADOW: u8 = 3;
 
 /// A TC1797 with a flash image, the on-chip RAMs and peripheral space.
@@ -62,8 +69,8 @@ pub struct Machine {
     pub watch_hits: Vec<(u32, u32, u8)>,
     /// PC of the instruction being executed (for the watchpoint).
     cur_pc: u32,
-    /// Instructions left before a just-enabled interrupt system can take a request.
-    irq_shadow: u8,
+    /// Instructions run since the interrupt system was last enabled (saturating).
+    since_enable: u8,
     /// The CPU core.
     pub cpu: Cpu,
 }
@@ -97,7 +104,7 @@ impl Machine {
             watch: None,
             watch_hits: Vec::new(),
             cur_pc: 0,
-            irq_shadow: 0,
+            since_enable: u8::MAX,
             pcp_faults: Vec::new(),
             cpu: Cpu::reset(entry),
         }
@@ -164,7 +171,23 @@ impl Machine {
         self.regs.can_receive(f)
     }
 
-    /// Data flash page programs and sector erases so far.
+    /// The ADC kernels (set channel inputs with [`crate::adc::Adc::set_input`]).
+    pub fn adc_mut(&mut self) -> &mut crate::adc::Adc {
+        &mut self.regs.adc
+    }
+
+    /// Conversions done by each ADC kernel.
+    #[must_use]
+    pub fn adc_conversions(&self) -> [u64; 3] {
+        self.regs.adc.kernels.each_ref().map(|k| k.conversions)
+    }
+
+    /// Timing figures the model uses (see [`crate::periph::Timing`]).
+    pub fn timing_mut(&mut self) -> &mut crate::periph::Timing {
+        &mut self.regs.timing
+    }
+
+    /// Data flash programs and erases so far.
     #[must_use]
     pub fn dflash_ops(&self) -> (u64, u64) {
         self.regs.dflash.ops
@@ -193,8 +216,9 @@ impl Machine {
         self.regs.now += 1;
         self.regs.tick();
         let mut cpu = std::mem::take(&mut self.cpu);
-        let shadow = self.irq_shadow > 0;
-        self.irq_shadow = self.irq_shadow.saturating_sub(1);
+        let k = self.since_enable;
+        let shadow = k < 32 && self.regs.timing.irq_shadow_mask & (1u32 << k) != 0;
+        self.since_enable = k.saturating_add(1);
         if let Some(req) = self.regs.arbitrate().filter(|_| !shadow) {
             if cpu.accepts_interrupt(req.srpn) {
                 // The acknowledge clears SRR in the node being serviced.
@@ -211,10 +235,8 @@ impl Machine {
         self.cur_pc = cpu.pc;
         let r = cpu.step(self);
         if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
-            // `[SUP]` The TriCore pipeline does not take a request in the few
-            // instructions after the interrupt system is re-enabled: EDC17 code relies
-            // on `enable; rslcx; nop; ret` running as a unit (the manual gives no figure).
-            self.irq_shadow = IRQ_SHADOW;
+            // See [`IRQ_SHADOW`].
+            self.since_enable = 0;
         }
         self.cpu = cpu;
         self.pcp_step();
@@ -277,7 +299,9 @@ impl Bus for Machine {
         let a = map::canonical(addr);
         if map::is_peripheral(a) {
             self.peripherals.entry(a).or_default().reads += 1;
-            return self.regs.read(a);
+            let v = self.regs.read(a);
+            self.regs.adc_after_read(a);
+            return v;
         }
         self.unmapped.entry(a).or_default().reads += 1;
         0
@@ -286,7 +310,8 @@ impl Bus for Machine {
     fn write32(&mut self, addr: u32, value: u32) {
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             let now = self.regs.now;
-            self.regs.dflash.command(bank, off, value, now);
+            let t = self.regs.timing;
+            self.regs.dflash.command(bank, off, value, now, &t);
             return;
         }
         for (i, b) in value.to_le_bytes().into_iter().enumerate() {
@@ -299,7 +324,10 @@ impl Bus for Machine {
             // Byte/half-word command cycles: the data byte is what matters.
             if off % 4 == 0 {
                 let now = self.regs.now;
-                self.regs.dflash.command(bank, off, u32::from(value), now);
+                let t = self.regs.timing;
+                self.regs
+                    .dflash
+                    .command(bank, off, u32::from(value), now, &t);
             }
             return;
         }

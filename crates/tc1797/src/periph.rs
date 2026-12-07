@@ -278,11 +278,79 @@ pub mod adc {
 /// Cycles an interrupt arbitration round takes after a new request: four arbitration
 /// cycles of two clocks each, the reset setting of `ICR.CARBCYC`/`CONECYC`. `[CIT]`
 /// UM V1.1 §13.4.1–13.4.2 (PDF pp. 1097–1098). `[SUP]`: CPU clock = system clock, one
-/// instruction per cycle.
+/// instruction per cycle. `[MED]`: the firmware runs and answers UDS alike with 0 to 256
+/// cycles; at 1024 it stops answering.
 pub const ARBITRATION_CYCLES: u64 = 8;
 
-/// How long one MSC frame takes, in CPU cycles. `[SUP]`.
+/// How long one MSC frame takes, in CPU cycles. `[SUP]`; the firmware is insensitive to
+/// it over 1–100 000 cycles `[MED]` (`tc179x boot --timing msc=N`).
 pub const MSC_FRAME_CYCLES: u64 = 64;
+
+/// Timing figures the manuals do not pin down exactly. They are adjustable so their effect
+/// on the firmware can be measured (`tc179x boot --timing key=value`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    /// Instruction boundaries after the one that sets `ICR.IE` at which no interrupt is
+    /// taken: bit k set blocks the boundary before the (k+1)-th following instruction.
+    /// The default blocks the first [`crate::machine::IRQ_SHADOW`].
+    pub irq_shadow_mask: u32,
+    /// Cycles of an interrupt arbitration round ([`ARBITRATION_CYCLES`]).
+    pub arbitration: u64,
+    /// Cycles of an MSC frame ([`MSC_FRAME_CYCLES`]).
+    pub msc_frame: u64,
+    /// Cycles a DFLASH page program keeps the bank busy ([`crate::pmu::PROGRAM_CYCLES`]).
+    pub dflash_program: u64,
+    /// Cycles a DFLASH sector erase keeps the bank busy ([`crate::pmu::ERASE_CYCLES`]).
+    pub dflash_erase: u64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            irq_shadow_mask: (1 << crate::machine::IRQ_SHADOW) - 1,
+            arbitration: ARBITRATION_CYCLES,
+            msc_frame: MSC_FRAME_CYCLES,
+            dflash_program: crate::pmu::PROGRAM_CYCLES,
+            dflash_erase: crate::pmu::ERASE_CYCLES,
+        }
+    }
+}
+
+impl Timing {
+    /// Set one figure from `key=value`. Keys: `shadow` (block the first N boundaries
+    /// after `ENABLE`), `shadowmask` (bit mask of blocked boundaries, `0b…` or decimal),
+    /// `arb`, `msc`, `program`, `erase`.
+    ///
+    /// # Errors
+    /// An unknown key or a value that is not a number.
+    pub fn set(&mut self, kv: &str) -> Result<(), String> {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("timing {kv:?}: expected key=value"))?;
+        let v = v.trim();
+        let n = if let Some(b) = v.strip_prefix("0b") {
+            u64::from_str_radix(b, 2)
+        } else {
+            v.parse()
+        }
+        .map_err(|e| format!("timing {kv:?}: {e}"))?;
+        match k.trim() {
+            "shadow" if n <= 32 => {
+                self.irq_shadow_mask = u32::try_from((1u64 << n) - 1).unwrap_or(u32::MAX);
+            }
+            "shadowmask" => {
+                self.irq_shadow_mask =
+                    u32::try_from(n).map_err(|e| format!("timing {kv:?}: {e}"))?;
+            }
+            "arb" => self.arbitration = n,
+            "msc" => self.msc_frame = n,
+            "program" => self.dflash_program = n,
+            "erase" => self.dflash_erase = n,
+            other => return Err(format!("unknown timing key {other:?}")),
+        }
+        Ok(())
+    }
+}
 
 /// Is `reg` (word address) a service request control register the model knows?
 ///
@@ -317,6 +385,7 @@ pub fn is_src(reg: u32) -> bool {
         || CPU_SRCS.contains(&reg)
         || (PCP_REGS + 0xD0..PCP_REGS + 0x100).contains(&reg) && reg & 3 == 0
         || (crate::can::CAN_BASE + 0xC0..crate::can::CAN_BASE + 0x100).contains(&reg)
+        || (ADC_BASES[0] + 0x3DC..ADC_BASES[0] + 0x400).contains(&reg) && reg & 3 == 0
 }
 
 /// A service request the CPU could take: its node and priority.
@@ -357,6 +426,10 @@ pub struct Regs {
     arb_done: u64,
     /// Cached `PCP_CS`.
     pcp_cs: u32,
+    /// Timing figures in use.
+    pub timing: Timing,
+    /// The ADC kernels.
+    pub(crate) adc: crate::adc::Adc,
 }
 
 impl Regs {
@@ -367,7 +440,7 @@ impl Regs {
         if on {
             if *b & 0x20 == 0 {
                 // A new request starts a new arbitration round.
-                self.arb_done = self.now + ARBITRATION_CYCLES;
+                self.arb_done = self.now + self.timing.arbitration;
             }
             *b |= 0x20;
             self.pending.insert(src);
@@ -466,6 +539,7 @@ impl Regs {
 
     /// Advance timed peripherals to [`Regs::now`]: fire STM compare matches that are due.
     pub fn tick(&mut self) {
+        self.adc_tick();
         if self.now < self.next_event {
             return;
         }
@@ -568,6 +642,11 @@ impl Regs {
                 return b;
             }
         }
+        if Self::is_adc(a) {
+            if let Some(b) = self.adc_read(a) {
+                return b;
+            }
+        }
         if a & !3 == crate::pmu::FSR {
             return (self.dflash.fsr(self.now) >> (8 * (a & 3))) as u8;
         }
@@ -593,13 +672,6 @@ impl Regs {
             let n = (reg - STM_BASE - stm::TIM0) / 4;
             let shift = [0, 4, 8, 12, 16, 20, 32, 32][n as usize];
             return Some((self.stm() >> shift >> sh) as u8);
-        }
-        for &b in &ADC_BASES {
-            if a == b + adc::GLOBSTR + 1 {
-                // `[SUP]`: the analog part powers up at once.
-                let ctr = self.byte(b + adc::GLOBCTR + 1) & 0x03;
-                return Some((self.byte(a) & !0x03) | ctr);
-            }
         }
         for (i, &b) in MSC_BASES.iter().enumerate() {
             if reg == b + msc::ISR {
@@ -644,7 +716,7 @@ impl Regs {
                 let isr = self.latch.entry(b + msc::ISR).or_insert(0);
                 *isr &= !(value & 0x0f);
                 if value & 1 != 0 {
-                    self.msc_data_due[i] = self.now + MSC_FRAME_CYCLES;
+                    self.msc_data_due[i] = self.now + self.timing.msc_frame;
                 }
                 return true;
             }
@@ -656,7 +728,7 @@ impl Regs {
                 return true;
             }
             if a == b + msc::DC {
-                self.msc_cmd_due[i] = self.now + MSC_FRAME_CYCLES;
+                self.msc_cmd_due[i] = self.now + self.timing.msc_frame;
                 *self.latch.entry(b + msc::ISR).or_insert(0) |= 2; // DECI when it ends
             }
         }
@@ -697,6 +769,9 @@ impl Regs {
         if Self::is_can(a) && self.can_write(a, value) {
             return;
         }
+        if Self::is_adc(a) && self.adc_write(a, value) {
+            return;
+        }
         if self.msc_write(a, value) || self.stm_write(a, value) {
             return;
         }
@@ -730,6 +805,14 @@ impl Regs {
                 *self.latch.entry(b + ssc::STAT + 1).or_insert(0) &= !0x10;
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Regs {
+    /// Whether the node at `src` has a request pending.
+    pub(crate) fn pending_contains(&self, src: u32) -> bool {
+        self.pending.contains(&src)
     }
 }
 

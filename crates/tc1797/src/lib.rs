@@ -9,6 +9,7 @@
 //! non-cached views, and peripheral space as a recording latch. No peripheral has
 //! behaviour yet.
 
+pub mod adc;
 pub mod boot;
 pub mod can;
 pub mod ihex;

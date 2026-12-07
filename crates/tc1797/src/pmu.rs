@@ -12,8 +12,8 @@
 //!
 //! `[SUP]`: a DFLASH sector is a whole 32 KB bank; programming ORs the page buffer into
 //! the page (flash bits go 0 → 1, erased reads 0, as the manual states for delivery);
-//! program and erase take [`PROGRAM_CYCLES`] and [`ERASE_CYCLES`] (real erases take
-//! tens of milliseconds); program flash commands are not modelled.
+//! program flash commands are not modelled. Program and erase keep the bank busy for the
+//! data sheet's maximum times ([`PROGRAM_CYCLES`], [`ERASE_CYCLES`]).
 
 /// DFLASH bank size.
 pub const BANK_LEN: usize = 32 * 1024;
@@ -23,10 +23,13 @@ pub const BANKS: [u32; 2] = [0xAFE0_0000, 0xAFE1_0000];
 pub const PAGE: usize = 128;
 /// FSR address (`FLASH0_FSR`). `[CIT]` UM p. 469 (offset 1010H from the flash module).
 pub const FSR: u32 = 0xF800_2010;
-/// How long a page program keeps the bank busy, in CPU cycles. `[SUP]`.
-pub const PROGRAM_CYCLES: u64 = 4_000;
-/// How long a sector erase keeps the bank busy, in CPU cycles. `[SUP]`.
-pub const ERASE_CYCLES: u64 = 200_000;
+/// How long a page program keeps the bank busy, in CPU cycles: t_PR max 5 ms per page at
+/// f_CPU = 180 MHz. `[CIT]` TC1797 Data Sheet V1.1, Table 34 flash parameters (PDF
+/// p. 188); only a maximum is given, so the model uses it.
+pub const PROGRAM_CYCLES: u64 = 5 * 180_000;
+/// How long a sector erase keeps the bank busy, in CPU cycles: t_ERD max 2.5 s for the
+/// two 32-KB sectors at 180 MHz, so half of that per sector. `[CIT]` same table.
+pub const ERASE_CYCLES: u64 = 2_500 * 180_000 / 2;
 
 /// FSR bits.
 pub mod fsr {
@@ -111,7 +114,14 @@ impl DataFlash {
     }
 
     /// A 32-bit write to `addr` in bank `bank` at cycle `now`: one command cycle.
-    pub fn command(&mut self, bank: usize, off: usize, value: u32, now: u64) {
+    pub fn command(
+        &mut self,
+        bank: usize,
+        off: usize,
+        value: u32,
+        now: u64,
+        t: &crate::periph::Timing,
+    ) {
         let a = (off as u32) & 0xffff;
         let d = value as u8;
         // Load Page: data words go into the assembly buffer.
@@ -188,7 +198,7 @@ impl DataFlash {
                         self.mem[base + i] |= b;
                     }
                     self.flags |= fsr::PROG;
-                    self.busy_until[bank] = now + PROGRAM_CYCLES;
+                    self.busy_until[bank] = now + t.dflash_program;
                     self.ops.0 += 1;
                     self.seq.clear();
                 } else if s[2] == (0x5554, 0xC0) {
@@ -201,7 +211,7 @@ impl DataFlash {
                     let base = bank * BANK_LEN;
                     self.mem[base..base + BANK_LEN].fill(0);
                     self.flags |= fsr::ERASE;
-                    self.busy_until[bank] = now + ERASE_CYCLES;
+                    self.busy_until[bank] = now + t.dflash_erase;
                     self.ops.1 += 1;
                 } else if s[5].1 == 0xC0 {
                     // Erase UC block: no user configuration modelled.
@@ -221,7 +231,13 @@ mod tests {
     use super::*;
 
     fn cmd(f: &mut DataFlash, bank: usize, off: u32, v: u32, now: u64) {
-        f.command(bank, off as usize, v, now);
+        f.command(
+            bank,
+            off as usize,
+            v,
+            now,
+            &crate::periph::Timing::default(),
+        );
     }
 
     #[test]
