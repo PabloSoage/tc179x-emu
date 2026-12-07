@@ -359,7 +359,21 @@ impl Regs {
     /// with that edge enabled and have the external trigger on start a sequence (scan) or
     /// see a trigger event (queue).
     pub fn adc_trigger(&mut self, kernel: usize, input: u8, rising: bool) {
+        self.adc_trigger_filtered(kernel, None, input, rising);
+    }
+
+    /// [`Regs::adc_trigger`] limited to request source `only`, when given.
+    pub(crate) fn adc_trigger_filtered(
+        &mut self,
+        kernel: usize,
+        only: Option<usize>,
+        input: u8,
+        rising: bool,
+    ) {
         for (s, &sb) in SRC_BASE.iter().enumerate() {
+            if only.is_some_and(|o| o != s) {
+                continue;
+            }
             let rsir = self.adc_word(kernel, reg::RSIR0 + 4 * s as u32);
             let edge = if rising { 1 << 13 } else { 1 << 12 };
             if (rsir >> 8) & 7 != u32::from(input) || rsir & edge == 0 {

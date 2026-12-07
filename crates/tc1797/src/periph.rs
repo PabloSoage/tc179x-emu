@@ -430,6 +430,8 @@ pub struct Regs {
     pub timing: Timing,
     /// The ADC kernels.
     pub(crate) adc: crate::adc::Adc,
+    /// The GPTA units.
+    pub(crate) gpta: crate::gpta::Gpta,
 }
 
 impl Regs {
@@ -540,6 +542,7 @@ impl Regs {
     /// Advance timed peripherals to [`Regs::now`]: fire STM compare matches that are due.
     pub fn tick(&mut self) {
         self.adc_tick();
+        self.gpta_tick();
         if self.now < self.next_event {
             return;
         }
@@ -644,6 +647,11 @@ impl Regs {
         }
         if Self::is_adc(a) {
             if let Some(b) = self.adc_read(a) {
+                return b;
+            }
+        }
+        if Self::is_gpta(a) {
+            if let Some(b) = self.gpta_read(a) {
                 return b;
             }
         }
@@ -770,6 +778,9 @@ impl Regs {
             return;
         }
         if Self::is_adc(a) && self.adc_write(a, value) {
+            return;
+        }
+        if Self::is_gpta(a) && self.gpta_write(a, value) {
             return;
         }
         if self.msc_write(a, value) || self.stm_write(a, value) {

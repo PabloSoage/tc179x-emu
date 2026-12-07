@@ -1,0 +1,652 @@
+//! GPTA0, GPTA1 and LTCA2: the local timer cells (LTC), the clock bus, the multiplexer
+//! register array and the on-chip trigger lines to the ADC.
+//!
+//! `[CIT]` TC1797 User's Manual V1.1, chapter 22 (GPTA v5): clock distribution and
+//! `CKBCTR` (§22.3.2.5, PDF pp. 1899–1901; register p. 2049), the clock line a timer
+//! counts (`CLK0` = f_GPTA, `CLK1` = PLL; p. 2042, p. 2032); LTC architecture §22.3.3.3
+//! (pp. 1931–1933); the LTC algorithm §22.3.6.7 (pp. 2010–2016), which [`Unit::pulse`]
+//! follows; `LTCCTRk`/`LTCXRk` (pp. 2056–2069); multiplexer register array programming
+//! §22.3.4.6 (p. 1985) with its FIFO order (Figure 22-78); output multiplexer `OMCRx`
+//! (Table 22-11, p. 2074), trigger multiplexer `OTMCRx` (Table 22-12, p. 1975; register
+//! p. 2078), LTC input multiplexer `LIMCRx` (p. 2083); fractional divider `FDR` (p. 2173).
+//! f_SYS is half the CPU clock (Data Sheet V1.1, p. 56 footnote: 2:1 mode above 90 MHz).
+//!
+//! The model is event-driven: between pulses that can change anything (a compare match,
+//! an overflow, a pending reset) a timer is advanced in one step.
+//!
+//! `[SUP]`: only clock-bus inputs drive timers (port, GTC and PDL inputs are not modelled
+//! yet, so such timers stand still); capture mode, GTCs, global timers, DCM, FPC and PLL
+//! are not modelled; output-mode (M) lines propagate only from a timer to the compare
+//! cells it feeds; a disabled compare cell passes its upper neighbour's event down like an
+//! inactive one; the ADC trigger lines `TRIGxx` are those of GPTA0; LTCA2's own
+//! multiplexer array is not decoded (its cells have no clock).
+
+use crate::periph::Regs;
+
+/// Base addresses of GPTA0, GPTA1 and LTCA2.
+pub const BASES: [u32; 3] = [0xF000_1800, 0xF000_2000, 0xF000_2800];
+/// Local timer cells per unit (LTCA2 implements the first 32).
+pub const CELLS: usize = 64;
+const LTC_CTR: u32 = 0x200;
+const FDR: u32 = 0x0C;
+const MRACTL: u32 = 0x38;
+const MRADIN: u32 = 0x3C;
+const MRADOUT: u32 = 0x40;
+const CKBCTR: u32 = 0xD8;
+/// Words in a GPTA multiplexer register array.
+const MRA_WORDS: usize = 54;
+
+/// One local timer cell's hardware-owned state (the control bits software writes stay in
+/// the register latch).
+#[derive(Clone, Copy, Debug, Default)]
+struct Ltc {
+    x: u16,
+    out: bool,
+    /// Cell enable (CEN).
+    cen: bool,
+    /// Enable on action (EOA).
+    eoa: bool,
+    /// Select line value (timer modes) / level seen (compare).
+    slv: bool,
+    /// Coherent update pending (CUD).
+    cud: bool,
+    /// Reset requested by the cell above (reset timer mode).
+    reset: bool,
+}
+
+/// A timer cell and the cells above it that see its value.
+#[derive(Clone, Copy, Debug)]
+struct Chain {
+    timer: usize,
+    /// One past the last cell fed by this timer.
+    end: usize,
+    /// f_GPTA ticks per counting pulse (0: the timer does not count).
+    div: u64,
+    /// Pulses processed so far (absolute pulse index).
+    pulses: u64,
+}
+
+/// One GPTA or LTCA unit.
+#[derive(Clone, Debug)]
+pub struct Unit {
+    ltc: [Ltc; CELLS],
+    ctr: [u32; CELLS],
+    chains: Vec<Chain>,
+    mra: Vec<u32>,
+    mra_fill: usize,
+    /// Service request flags SQT of the LTCs (set on an event with REN).
+    pub sqt: u64,
+    /// Events seen (for reports).
+    pub events: u64,
+}
+
+impl Default for Unit {
+    fn default() -> Self {
+        Self {
+            ltc: [Ltc::default(); CELLS],
+            ctr: [0; CELLS],
+            chains: Vec::new(),
+            mra: vec![0; MRA_WORDS],
+            mra_fill: 0,
+            sqt: 0,
+            events: 0,
+        }
+    }
+}
+
+fn mode(ctr: u32) -> u32 {
+    ctr & 3
+}
+fn is_timer(ctr: u32) -> bool {
+    mode(ctr) >= 2
+}
+
+impl Unit {
+    /// Act on the output control mode `m` (OCM[1:0]): hold, toggle, clear, set.
+    fn set_out(&mut self, k: usize, m: u32) -> Option<bool> {
+        let old = self.ltc[k].out;
+        self.ltc[k].out = match m & 3 {
+            1 => !old,
+            2 => false,
+            3 => true,
+            _ => old,
+        };
+        (self.ltc[k].out != old).then_some(self.ltc[k].out)
+    }
+
+    /// One counting pulse of chain `c`: the timer and every cell it feeds, in the order
+    /// of the manual's algorithm. Returns output changes (cell, new level).
+    fn pulse(&mut self, c: Chain) -> Vec<(usize, bool)> {
+        let mut changes = Vec::new();
+        let j = c.timer;
+        let tctr = self.ctr[j];
+        let mut events = [false; CELLS];
+        // Timer().
+        let t = &mut self.ltc[j];
+        if t.cen {
+            if t.reset {
+                t.reset = false;
+                t.x = 0xFFFF;
+                if t.cud {
+                    t.slv = !t.slv;
+                    t.cud = false;
+                }
+            } else {
+                t.x = t.x.wrapping_add(1);
+            }
+            events[j] = t.x == 0xFFFF;
+        }
+        let y = self.ltc[j].x;
+        let si = self.ltc[j].slv;
+        // Compare() for the cells above, all seeing the timer change.
+        let mut active = [false; CELLS];
+        for k in j + 1..c.end {
+            let ctr = self.ctr[k];
+            if mode(ctr) != 1 || !self.ltc[k].cen {
+                continue;
+            }
+            let (sol, soh) = (ctr & 0x10 != 0, ctr & 0x20 != 0);
+            active[k] = (si && soh) || (!si && sol);
+            self.ltc[k].slv = si;
+            if active[k] && self.ltc[k].x == y {
+                events[k] = true;
+            }
+        }
+        // Manage_Mux(): output actions and the M lines, upwards from the timer.
+        let mut m_in = 0u32;
+        #[allow(clippy::needless_range_loop)] // k also indexes ctr and ltc
+        for k in j..c.end {
+            let ctr = self.ctr[k];
+            let ocm = (ctr >> 11) & 7;
+            let byp = mode(ctr) == 1 && ctr & 0x40 != 0;
+            if self.ltc[k].eoa && m_in != 0 {
+                self.ltc[k].cen = true;
+                self.ltc[k].eoa = false;
+            }
+            let m_out;
+            if events[k] {
+                if let Some(v) = self.set_out(k, ocm) {
+                    changes.push((k, v));
+                }
+                m_out = if byp { m_in } else { ocm & 3 };
+                self.events += 1;
+                if ctr & 8 != 0 {
+                    self.sqt |= 1 << k;
+                }
+                if ctr & 4 != 0 {
+                    self.ltc[k].cen = false; // one-shot
+                }
+            } else if ocm & 4 != 0 {
+                if let Some(v) = self.set_out(k, m_in) {
+                    changes.push((k, v));
+                }
+                m_out = m_in;
+            } else {
+                m_out = if byp { m_in } else { 0 };
+            }
+            m_in = m_out;
+        }
+        // Event lines run downwards: the timer is reset by the event of the first active
+        // cell above it (inactive cells pass their upper neighbour's event).
+        let mut ei = false;
+        for k in (j + 1..c.end).rev() {
+            ei = if active[k] { events[k] } else { ei };
+        }
+        if mode(tctr) == 3 && ei {
+            self.ltc[j].reset = true;
+        }
+        changes
+    }
+
+    /// Pulses from the current state until one that can change anything (at least 1).
+    fn quiet(&self, c: Chain) -> u64 {
+        let t = self.ltc[c.timer];
+        if t.reset {
+            return 1;
+        }
+        let mut d = u64::from(0xFFFFu16.wrapping_sub(t.x));
+        if d == 0 {
+            d = 0x1_0000;
+        }
+        for k in c.timer + 1..c.end {
+            if mode(self.ctr[k]) == 1 && self.ltc[k].cen {
+                let mut e = u64::from(self.ltc[k].x.wrapping_sub(t.x));
+                if e == 0 {
+                    e = 0x1_0000;
+                }
+                d = d.min(e);
+            }
+        }
+        d
+    }
+
+    /// Rebuild the timer chains from the cells' modes and their clock inputs.
+    fn rebuild(&mut self, ckbctr: u32, ltcpre: u64, pulses_now: impl Fn(u64) -> u64) {
+        let n = self.ctr.len();
+        let mut chains = Vec::new();
+        for j in 0..n {
+            if !is_timer(self.ctr[j]) {
+                continue;
+            }
+            let end = (j + 1..n).find(|&k| is_timer(self.ctr[k])).unwrap_or(n);
+            let div = self.input_div(j, ckbctr, ltcpre);
+            let old = self.chains.iter().find(|c| c.timer == j && c.div == div);
+            chains.push(Chain {
+                timer: j,
+                end,
+                div,
+                pulses: old.map_or_else(|| pulses_now(div), |c| c.pulses),
+            });
+        }
+        self.chains = chains;
+    }
+
+    /// f_GPTA ticks per counting pulse of timer cell `j` (0 if it does not count).
+    fn input_div(&self, j: usize, ckbctr: u32, ltcpre: u64) -> u64 {
+        let ctr = self.ctr[j];
+        let ilm = ctr & 0x100 != 0;
+        if ilm && ctr & 0x10 != 0 {
+            return ltcpre; // prescaler mode
+        }
+        // LIMCRL/H g: FIFO words 31 + 2(7-g) (L) and 30 + 2(7-g) (H).
+        let (g, n) = (j / 8, j % 8);
+        let idx = if n < 4 { 31 } else { 30 } + 2 * (7 - g);
+        let byte = (self.mra.get(idx).copied().unwrap_or(0) >> (8 * (n % 4))) & 0xff;
+        if byte & 0x80 == 0 || (byte >> 4) & 7 != 3 {
+            return 0; // not a clock bus line
+        }
+        let line = byte & 7;
+        let d = clock_line_div(line, ckbctr);
+        // Edge-sensitive counting needs edges: the undivided module clock has none.
+        if !ilm && d == 1 {
+            return 0;
+        }
+        d
+    }
+
+    /// The LTC whose output drives GPTA output line `out` (0–31), through OMCR.
+    fn out_source(&self, out: usize) -> Option<usize> {
+        let g = out / 8;
+        let idx = if out % 8 < 4 { 3 } else { 2 } + 2 * (13 - g);
+        let byte = (self.mra[idx] >> (8 * (out % 4))) & 0x7f;
+        let line = (byte & 7) as usize;
+        match (byte >> 4) & 7 {
+            1 => Some(8 * g + line),
+            2 => Some(32 + 8 * g + line),
+            _ => None, // GTC group or reserved
+        }
+    }
+
+    /// The LTC driving on-chip trigger line `trig` (00–07, 10–17), through OTMCR/OMCR.
+    fn trig_source(&self, trig: u8) -> Option<usize> {
+        const OUTS: [[usize; 8]; 2] =
+            [[0, 2, 8, 10, 16, 19, 24, 27], [1, 3, 9, 11, 18, 25, 26, 28]];
+        let (grp, n) = (usize::from(trig / 10), usize::from(trig % 10));
+        if grp > 1 || n > 7 {
+            return None;
+        }
+        let otm = self.mra[1 - grp]; // FIFO word 0 is OTMCR1, word 1 OTMCR0
+        let sel = ((otm >> (4 * n)) & 7) as usize;
+        self.out_source(OUTS[grp][sel])
+    }
+}
+
+/// f_GPTA ticks per pulse of clock bus line `line` (0: no pulses modelled).
+fn clock_line_div(line: u32, ckbctr: u32) -> u64 {
+    let pre = |f: u32, alt: u32| if f >= alt { 0 } else { 1u64 << f };
+    match line {
+        0 => 1,
+        2 => pre(ckbctr & 0xf, 14),
+        4 => pre((ckbctr >> 4) & 0xf, 15),
+        6 => pre((ckbctr >> 8) & 0xf, 15),
+        7 => pre((ckbctr >> 12) & 0xf, 15),
+        _ => 0, // PLL, DCM and FPC lines
+    }
+}
+
+/// The GPTA units and their shared clock.
+#[derive(Clone, Debug, Default)]
+pub struct Gpta {
+    /// GPTA0, GPTA1, LTCA2.
+    pub units: [Unit; 3],
+    /// Earliest CPU cycle at which a timer has something to do.
+    pub(crate) due: u64,
+}
+
+impl Regs {
+    pub(crate) fn is_gpta(a: u32) -> bool {
+        (BASES[0]..BASES[2] + 0x800).contains(&a)
+    }
+
+    fn gpta_locate(a: u32) -> Option<(usize, u32)> {
+        BASES
+            .iter()
+            .position(|&b| (b..b + 0x800).contains(&a))
+            .map(|u| (u, a - BASES[u]))
+    }
+
+    /// (numerator, denominator) of f_GPTA ticks per CPU cycle.
+    fn gpta_rate(&self) -> Option<(u64, u64)> {
+        let fdr = self.word_u32(BASES[0] + FDR);
+        let step = u64::from(fdr & 0x3ff);
+        match (fdr >> 14) & 3 {
+            // f_GPTA = f_SYS / (1024 − STEP), f_SYS = f_CPU / 2.
+            1 => Some((1, 2 * (1024 - step))),
+            // f_GPTA = f_SYS · STEP / 1024.
+            2 if step > 0 => Some((step, 2048)),
+            _ => None,
+        }
+    }
+
+    fn gpta_ticks(&self, cycle: u64) -> u64 {
+        self.gpta_rate().map_or(0, |(n, d)| {
+            (u128::from(cycle) * u128::from(n) / u128::from(d)) as u64
+        })
+    }
+
+    fn gpta_cycle_of_tick(&self, tick: u64) -> u64 {
+        self.gpta_rate().map_or(u64::MAX, |(n, d)| {
+            (u128::from(tick) * u128::from(d)).div_ceil(u128::from(n)) as u64
+        })
+    }
+
+    fn gpta_rebuild(&mut self, u: usize) {
+        let ck = self.word_u32(BASES[if u == 2 { 0 } else { u }] + CKBCTR);
+        let ltcpre = 1u64 << ((ck >> 18) & 7);
+        let ticks = self.gpta_ticks(self.now);
+        self.gpta.units[u].rebuild(ck, ltcpre, |div| ticks.checked_div(div).unwrap_or(0));
+        self.gpta.due = self.now;
+    }
+
+    /// Run every timer chain up to [`Regs::now`].
+    pub(crate) fn gpta_tick(&mut self) {
+        if self.now < self.gpta.due {
+            return;
+        }
+        let ticks = self.gpta_ticks(self.now);
+        let mut due = u64::MAX;
+        for u in 0..3 {
+            for ci in 0..self.gpta.units[u].chains.len() {
+                let mut c = self.gpta.units[u].chains[ci];
+                if c.div == 0 {
+                    continue;
+                }
+                let target = ticks / c.div;
+                if !self.gpta.units[u].ltc[c.timer].cen {
+                    c.pulses = target;
+                    self.gpta.units[u].chains[ci] = c;
+                    continue;
+                }
+                loop {
+                    let d = self.gpta.units[u].quiet(c);
+                    if c.pulses + d > target {
+                        let skip = target - c.pulses;
+                        let t = &mut self.gpta.units[u].ltc[c.timer];
+                        if t.cen {
+                            t.x = t.x.wrapping_add(skip as u16);
+                        }
+                        c.pulses = target;
+                        due = due.min(self.gpta_cycle_of_tick((c.pulses + d) * c.div));
+                        break;
+                    }
+                    let t = &mut self.gpta.units[u].ltc[c.timer];
+                    if t.cen {
+                        t.x = t.x.wrapping_add((d - 1) as u16);
+                    }
+                    c.pulses += d;
+                    let changes = self.gpta.units[u].pulse(c);
+                    for (k, v) in changes {
+                        self.gpta_output(u, k, v);
+                    }
+                }
+                self.gpta.units[u].chains[ci] = c;
+            }
+        }
+        self.gpta.due = due;
+    }
+
+    /// An LTC output changed: drive the trigger lines it feeds.
+    fn gpta_output(&mut self, u: usize, k: usize, level: bool) {
+        if u != 0 || self.word_u32(BASES[0] + MRACTL) & 1 == 0 {
+            return; // trigger lines are GPTA0's; MAEN off holds them low
+        }
+        for trig in [0u8, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17] {
+            if self.gpta.units[0].trig_source(trig) != Some(k) {
+                continue;
+            }
+            for (kernel, srcs) in crate::adc::GPTA_TRIGGERS.iter().enumerate() {
+                for (src, inputs) in srcs.iter().enumerate() {
+                    for (input, t) in inputs.iter().enumerate() {
+                        if *t == Some(trig) {
+                            self.adc_trigger_source(kernel, src, input as u8, level);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bytes the GPTA model provides.
+    pub(crate) fn gpta_read(&self, a: u32) -> Option<u8> {
+        let (u, off) = Self::gpta_locate(a)?;
+        let r = off & !3;
+        let sh = 8 * (off & 3);
+        let unit = &self.gpta.units[u];
+        let v = if (LTC_CTR..LTC_CTR + 8 * CELLS as u32).contains(&r) {
+            let k = ((r - LTC_CTR) / 8) as usize;
+            let c = unit.ltc[k];
+            if r % 8 == 0 {
+                let ctr = unit.ctr[k];
+                let mut v = ctr & !(0x8000 | 0x4000 | 0x400 | 0x80);
+                v |= u32::from(c.out) << 15 | u32::from(c.cen) << 10;
+                if is_timer(ctr) {
+                    v = (v & !0x240) | u32::from(c.slv) << 6 | u32::from(c.cud) << 9;
+                } else {
+                    v = (v & !0x280) | u32::from(c.slv) << 9;
+                    if mode(ctr) == 1 {
+                        v |= u32::from(c.eoa) << 7;
+                    }
+                }
+                v
+            } else {
+                self.gpta_x(u, k)
+            }
+        } else if r == MRADOUT {
+            unit.mra[MRA_WORDS - 1]
+        } else if r == MRACTL {
+            let w = self.word_u32(a & !3) & 1;
+            w | u32::from(unit.mra_fill >= MRA_WORDS) << 2 | (unit.mra_fill as u32) << 8
+        } else {
+            return None;
+        };
+        Some((v >> sh) as u8)
+    }
+
+    /// The X register of cell `k`, with a counting timer brought up to now.
+    fn gpta_x(&self, u: usize, k: usize) -> u32 {
+        let unit = &self.gpta.units[u];
+        let mut x = unit.ltc[k].x;
+        if let Some(c) = unit.chains.iter().find(|c| c.timer == k && c.div > 0) {
+            if unit.ltc[k].cen && !unit.ltc[k].reset {
+                let p = self.gpta_ticks(self.now) / c.div;
+                x = x.wrapping_add(p.saturating_sub(c.pulses) as u16);
+            }
+        }
+        u32::from(x)
+    }
+
+    /// GPTA writes with an effect. Returns whether the write was fully handled.
+    pub(crate) fn gpta_write(&mut self, a: u32, value: u8) -> bool {
+        let Some((u, off)) = Self::gpta_locate(a) else {
+            return false;
+        };
+        let r = off & !3;
+        let byte = off & 3;
+        if r == MRADIN {
+            self.latch.insert(a, value);
+            if byte == 3 {
+                let w = self.word_u32(BASES[u] + MRADIN);
+                let unit = &mut self.gpta.units[u];
+                let cap = if u == 2 { 24 } else { MRA_WORDS };
+                if unit.mra_fill < cap {
+                    // Each write shifts the FIFO up one place.
+                    unit.mra.rotate_left(1);
+                    unit.mra[MRA_WORDS - 1] = w;
+                    unit.mra_fill += 1;
+                }
+            }
+            return true;
+        }
+        if r == MRACTL && byte == 0 {
+            self.latch.insert(a, value & 1);
+            if value & 2 != 0 {
+                let unit = &mut self.gpta.units[u];
+                unit.mra_fill = 0;
+            }
+            if value & 1 != 0 {
+                self.gpta_rebuild(u);
+            }
+            return true;
+        }
+        if (LTC_CTR..LTC_CTR + 8 * CELLS as u32).contains(&r) {
+            let k = ((r - LTC_CTR) / 8) as usize;
+            self.latch.insert(a, value);
+            if byte != 1 {
+                return true;
+            }
+            self.gpta_tick_now();
+            let w = self.word_u32(BASES[u] + r);
+            if r % 8 == 0 {
+                self.gpta_ctr(u, k, w);
+            } else {
+                let unit = &mut self.gpta.units[u];
+                unit.ltc[k].x = w as u16;
+                if is_timer(unit.ctr[k]) && unit.ltc[k].x == 0xFFFF {
+                    unit.events += 1;
+                }
+            }
+            self.gpta_rebuild(u);
+            return true;
+        }
+        if r == FDR || r == CKBCTR {
+            self.latch.insert(a, value);
+            self.gpta_tick_now();
+            for u in 0..3 {
+                self.gpta_rebuild(u);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn gpta_tick_now(&mut self) {
+        self.gpta.due = self.now;
+        self.gpta_tick();
+    }
+
+    /// Software wrote LTCCTRk = `w`.
+    fn gpta_ctr(&mut self, u: usize, k: usize, w: u32) {
+        let unit = &mut self.gpta.units[u];
+        let old_mode = mode(unit.ctr[k]);
+        unit.ctr[k] = w & 0x1_7fff & !0x4000;
+        let c = &mut unit.ltc[k];
+        if is_timer(w) {
+            if w & 0x80 != 0 {
+                c.cud = false;
+            }
+            if w & 0x200 != 0 && mode(w) == 3 {
+                c.cud = true;
+            }
+            c.slv = w & 0x40 != 0;
+            c.cen = true;
+        } else {
+            if mode(w) == 1 {
+                c.eoa = w & 0x80 != 0;
+            }
+            c.cen = !c.eoa;
+        }
+        if old_mode != mode(w) && mode(w) != 3 {
+            c.cud = false;
+        }
+        if w & 0x4000 != 0 {
+            // OIA: the OCM action now.
+            if let Some(v) = unit.set_out(k, (w >> 11) & 3) {
+                self.gpta_output(u, k, v);
+            }
+        }
+    }
+
+    /// Edge-trigger the ADC request source `src` of `kernel` through REQTR input `input`.
+    pub(crate) fn adc_trigger_source(
+        &mut self,
+        kernel: usize,
+        src: usize,
+        input: u8,
+        rising: bool,
+    ) {
+        self.adc_trigger_filtered(kernel, Some(src), input, rising);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w32(r: &mut Regs, a: u32, v: u32) {
+        for (i, b) in v.to_le_bytes().into_iter().enumerate() {
+            r.write(a + i as u32, b);
+        }
+    }
+
+    /// GPTA0 programmed like the EDC17: f_GPTA = f_SYS·228/1024, LTC00 a reset timer on
+    /// CLK0, LTC01 compare at 9998 toggling its output, OUT01 → TRIG16 → ADC0 source 1.
+    fn setup() -> Regs {
+        let mut r = Regs::default();
+        let b = BASES[0];
+        w32(&mut r, b + FDR, 0x80e4);
+        let mut mra = [0u32; MRA_WORDS];
+        mra[0] = 0x0000_1000; // OTMCR1: TRIG16 ← IN10 (OUT01)
+        mra[1] = 0x7000_0010; // OTMCR0
+        mra[3 + 2 * 13] = 0x1620_1100; // OMCRL0: OUT01 ← LTC01
+        mra[31 + 2 * 7] = 0x00a4_00b0; // LIMCRL0: LTC00 ← CLK0
+        w32(&mut r, b + MRACTL, 2);
+        for w in mra {
+            w32(&mut r, b + MRADIN, w);
+        }
+        w32(&mut r, b + MRACTL, 1);
+        w32(&mut r, b + LTC_CTR, 0x4d03); // LTC00 reset timer, toggle
+        w32(&mut r, b + LTC_CTR + 8, 0x8d31); // LTC01 compare, toggle
+        w32(&mut r, b + LTC_CTR + 12, 0x270e);
+        r
+    }
+
+    #[test]
+    fn mra_fifo_keeps_the_write_order() {
+        let r = setup();
+        let u = &r.gpta.units[0];
+        assert_eq!(u.mra[0], 0x1000);
+        assert_eq!(u.trig_source(16), Some(1));
+        assert_eq!(u.input_div(0, 0, 1), 1);
+    }
+
+    #[test]
+    fn pwm_period_is_compare_plus_two_pulses() {
+        let mut r = setup();
+        let edges = |r: &Regs| r.gpta.units[0].events;
+        // 10 000 f_GPTA ticks per period; one tick every 2048/228 CPU cycles.
+        let per = 10_000 * 2048 / 228;
+        for _ in 0..3 * per + per / 2 {
+            r.now += 1;
+            r.tick();
+        }
+        // Two events per period (the compare in LTC01, the reset in LTC00).
+        let n = edges(&r);
+        assert!(
+            (6..=8).contains(&n),
+            "{n} events in three and a half periods"
+        );
+        assert!(r.gpta_x(0, 0) > 4_000, "half way through a period");
+        let x = r.gpta_x(0, 0);
+        assert!(x < 10_000, "timer {x}");
+    }
+}
