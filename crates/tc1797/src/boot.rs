@@ -51,9 +51,9 @@ mod tests {
         };
         put(&mut img, 0x4040, MAGIC[0]);
         put(&mut img, 0x4044, MAGIC[1]);
-        put(&mut img, 0x4010, 0x8000_4208);
-        put(&mut img, 0x4208, 0x8000_4398);
-        assert_eq!(bosch_entry(&img), Some(0x8000_4398));
+        put(&mut img, 0x4010, 0x8000_4100);
+        put(&mut img, 0x4100, 0x8000_4200);
+        assert_eq!(bosch_entry(&img), Some(0x8000_4200));
         put(&mut img, 0x4040, 0);
         assert_eq!(bosch_entry(&img), None, "no magic, no guess");
     }
