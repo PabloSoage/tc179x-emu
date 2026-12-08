@@ -40,6 +40,55 @@ impl Hasher for AddrHasher {
 /// A hash map keyed by address.
 pub type AddrMap<V> = HashMap<u32, V, BuildHasherDefault<AddrHasher>>;
 
+/// The byte latch behind the peripheral registers: a flat array over the busy part of
+/// the peripheral space, a map elsewhere. Unwritten bytes read 0.
+#[derive(Debug)]
+pub struct Latch {
+    flat: Vec<u8>,
+    rest: AddrMap<u8>,
+}
+
+impl Latch {
+    /// Start of the flat part (STM, GPTA, MultiCAN, PCP, SSC, … live here).
+    const BASE: u32 = 0xF000_0000;
+    /// Size of the flat part.
+    const SIZE: usize = 0x20_0000;
+
+    /// Byte `a` (0 if never written).
+    #[inline]
+    #[must_use]
+    pub fn get(&self, a: u32) -> u8 {
+        match self.flat.get(a.wrapping_sub(Self::BASE) as usize) {
+            Some(&b) => b,
+            None => self.rest.get(&a).copied().unwrap_or(0),
+        }
+    }
+
+    /// Set byte `a`.
+    #[inline]
+    pub fn insert(&mut self, a: u32, v: u8) {
+        *self.slot(a) = v;
+    }
+
+    /// Byte `a` for update in place.
+    #[inline]
+    pub fn slot(&mut self, a: u32) -> &mut u8 {
+        match self.flat.get_mut(a.wrapping_sub(Self::BASE) as usize) {
+            Some(b) => b,
+            None => self.rest.entry(a).or_insert(0),
+        }
+    }
+}
+
+impl Default for Latch {
+    fn default() -> Self {
+        Self {
+            flat: vec![0; Self::SIZE],
+            rest: AddrMap::default(),
+        }
+    }
+}
+
 /// A module identification register: its address and fixed value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdReg {
@@ -503,7 +552,7 @@ fn unpack(v: u64) -> Option<Request> {
 /// behaviour needs.
 #[derive(Debug, Default)]
 pub struct Regs {
-    pub(crate) latch: AddrMap<u8>,
+    pub(crate) latch: Latch,
     /// MultiCAN state beyond plain registers.
     pub(crate) can: crate::can::MultiCan,
     /// Data flash (EEPROM emulation) and its command state.
@@ -553,7 +602,7 @@ impl Regs {
     /// Set or clear SRR (bit 13) of the node at `src`.
     pub fn set_srr(&mut self, src: u32, on: bool) {
         self.arb_fresh = false;
-        let b = self.latch.entry(src + 1).or_insert(0);
+        let b = self.latch.slot(src + 1);
         if on {
             if *b & 0x20 == 0 {
                 // A new request starts a new arbitration round.
@@ -877,7 +926,7 @@ impl Regs {
     fn msc_write(&mut self, a: u32, value: u8) -> bool {
         for (i, &b) in MSC_BASES.iter().enumerate() {
             if a == b + msc::ISC {
-                let isr = self.latch.entry(b + msc::ISR).or_insert(0);
+                let isr = self.latch.slot(b + msc::ISR);
                 *isr &= !(value & 0x0f);
                 if value & 1 != 0 {
                     self.msc_data_due[i] = self.now + self.timing.msc_frame;
@@ -885,7 +934,7 @@ impl Regs {
                 return true;
             }
             if a == b + msc::ISC + 2 {
-                *self.latch.entry(b + msc::ISR).or_insert(0) |= value & 0x0f;
+                *self.latch.slot(b + msc::ISR) |= value & 0x0f;
                 return true;
             }
             if (b + msc::ISC..b + msc::ISC + 4).contains(&a) {
@@ -893,14 +942,14 @@ impl Regs {
             }
             if a == b + msc::DC {
                 self.msc_cmd_due[i] = self.now + self.timing.msc_frame;
-                *self.latch.entry(b + msc::ISR).or_insert(0) |= 2; // DECI when it ends
+                *self.latch.slot(b + msc::ISR) |= 2; // DECI when it ends
             }
         }
         false
     }
 
     pub(crate) fn byte(&self, a: u32) -> u8 {
-        self.latch.get(&a).copied().unwrap_or(0)
+        self.latch.get(a)
     }
 
     /// Software writes `value` to byte `a`.
@@ -988,7 +1037,7 @@ impl Regs {
                 } else {
                     self.ssc_rx_pending[i] += 1;
                 }
-                *self.latch.entry(b + ssc::STAT + 1).or_insert(0) &= !0x10;
+                *self.latch.slot(b + ssc::STAT + 1) &= !0x10;
             }
         }
     }
