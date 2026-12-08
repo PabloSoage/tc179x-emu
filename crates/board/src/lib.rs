@@ -4,9 +4,11 @@
 //! the external EEPROM, the output-stage chips, and the map from MCU pins to the
 //! Cayenne's sensors and actuators.
 //!
-//! **Status:** the injector power-stage IC on SSC0 ([`psic`]) as a register file. The
+//! **Status:** the injector power-stage IC on SSC0 ([`psic`]) as a register file and the
+//! monitoring module on SSC1 ([`mm`]) as far as the firmware has needed it. The
 //! EEPROM and the pin map are still to come.
 
+pub mod mm;
 pub mod psic;
 
 /// Which engine the board is wired for. The first target is the Porsche Cayenne (92A

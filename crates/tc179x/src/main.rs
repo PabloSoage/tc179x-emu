@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -130,6 +130,10 @@ struct Opts {
     ssc_trace: usize,
     /// Attach the injector power-stage IC model to SSC0.
     psic: bool,
+    /// Attach the monitoring module model to SSC1.
+    mm: bool,
+    /// Extra replies for the monitoring module: (command, low bits).
+    mm_reply: Vec<(u8, u16)>,
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
@@ -172,6 +176,8 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         pcp_profile: false,
         ssc_trace: 0,
         psic: false,
+        mm: false,
+        mm_reply: Vec::new(),
         ssc_reply: Vec::new(),
         watch: None,
         history: 24,
@@ -207,6 +213,15 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--profile" => o.profile = true,
             "--pcp-profile" => o.pcp_profile = true,
             "--psic" => o.psic = true,
+            "--mm" => o.mm = true,
+            "--mm-reply" => {
+                let v = it.next().ok_or("--mm-reply needs CMD=LOW")?;
+                let (c, l) = v.split_once('=').ok_or("--mm-reply takes CMD=LOW")?;
+                let c =
+                    u8::try_from(parse_u32(c)?).map_err(|e| format!("--mm-reply {v:?}: {e}"))?;
+                o.mm_reply.push((c, parse_u32(l)? as u16));
+                o.mm = true;
+            }
             "--ssc-reply" => {
                 // M=WORD or M/SSOC=WORD
                 let v = it.next().ok_or("--ssc-reply needs M[/SSOC]=WORD")?;
@@ -432,6 +447,8 @@ fn scan(args: &[String]) -> Result<(), String> {
 /// Build the machine the options describe; returns it with the image path and length.
 /// Slave select of the power-stage IC on SSC0 (`SSOC` as the firmware sets it for it).
 const PSIC_SELECT: u16 = 0x0100;
+/// Slave select of the monitoring module on SSC1.
+const MM_SELECT: u16 = 0x4000;
 
 fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     let path = o
@@ -481,6 +498,13 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     }
     if o.psic {
         m.attach_ssc(0, Box::new(board::psic::PowerStageIc::new(PSIC_SELECT)));
+    }
+    if o.mm {
+        let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
+        for &(c, l) in &o.mm_reply {
+            mm.set_reply(c, l);
+        }
+        m.attach_ssc(1, Box::new(mm));
     }
     for &(k, ssoc, word) in &o.ssc_reply {
         m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
