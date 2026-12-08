@@ -288,8 +288,9 @@ impl std::fmt::Debug for SscPorts {
     }
 }
 
-/// How many SSC frames the trace keeps (the first ones: initialisation).
-pub const SSC_TRACE: usize = 512;
+/// How many SSC frames the trace keeps (the first ones: initialisation and start-up
+/// tests).
+pub const SSC_TRACE: usize = 8192;
 
 /// STM base address. `[CIT]` §14 STM register table (PDF p. 1132).
 pub const STM_BASE: u32 = 0xF000_0200;
@@ -1003,7 +1004,10 @@ impl Regs {
 
     /// What the hardware does by itself once byte `a` has been written.
     ///
-    /// SSC: writing the low byte of TB starts a frame; the model finishes it at once. RB
+    /// SSC: writing the high byte of TB starts a frame (`[SUP]`: the bus hands a 16- or
+    /// 32-bit write over byte by byte, low byte first, and the frame must see the whole
+    /// word; starting on the low byte sent the previous frame's command byte). The model
+    /// finishes the frame at once. RB
     /// gets what the (absent) slave shifted back (`[SUP]`: 0, no device attached yet),
     /// the transmit request is raised (TB is free again) and so is the receive request —
     /// or, if software has not yet cleared the previous one, it is queued, as the
@@ -1011,7 +1015,7 @@ impl Regs {
     /// reads clear.
     fn after_write(&mut self, a: u32) {
         for (i, &b) in SSC_BASES.iter().enumerate() {
-            if a == b + ssc::TB {
+            if a == b + ssc::TB + 1 {
                 let tx = u16::from_le_bytes([self.byte(b + ssc::TB), self.byte(b + ssc::TB + 1)]);
                 let ssoc =
                     u16::from_le_bytes([self.byte(b + ssc::SSOC), self.byte(b + ssc::SSOC + 1)]);

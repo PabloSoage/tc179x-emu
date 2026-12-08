@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -134,6 +134,8 @@ struct Opts {
     mm: bool,
     /// Extra replies for the monitoring module: (command, low bits).
     mm_reply: Vec<(u8, u16)>,
+    /// The monitoring module's answer table (16 words), from a file.
+    mm_answers: Option<[u32; 16]>,
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
@@ -178,6 +180,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         psic: false,
         mm: false,
         mm_reply: Vec::new(),
+        mm_answers: None,
         ssc_reply: Vec::new(),
         watch: None,
         history: 24,
@@ -214,6 +217,11 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--pcp-profile" => o.pcp_profile = true,
             "--psic" => o.psic = true,
             "--mm" => o.mm = true,
+            "--mm-answers" => {
+                let f = it.next().ok_or("--mm-answers needs FILE")?;
+                o.mm_answers = Some(read_answers(f)?);
+                o.mm = true;
+            }
             "--mm-reply" => {
                 let v = it.next().ok_or("--mm-reply needs CMD=LOW")?;
                 let (c, l) = v.split_once('=').ok_or("--mm-reply takes CMD=LOW")?;
@@ -445,6 +453,21 @@ fn scan(args: &[String]) -> Result<(), String> {
 }
 
 /// Build the machine the options describe; returns it with the image path and length.
+/// The monitoring module's answer table: 16 words (`0x…` for hexadecimal), one per question in
+/// order, separated by white space; `#` starts a comment.
+fn read_answers(path: &str) -> Result<[u32; 16], String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let words = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .flat_map(str::split_whitespace)
+        .map(parse_u32)
+        .collect::<Result<Vec<_>, _>>()?;
+    words
+        .try_into()
+        .map_err(|w: Vec<u32>| format!("{path}: {} words, want 16", w.len()))
+}
+
 /// Slave select of the power-stage IC on SSC0 (`SSOC` as the firmware sets it for it).
 const PSIC_SELECT: u16 = 0x0100;
 /// Slave select of the monitoring module on SSC1.
@@ -503,6 +526,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
         let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
         for &(c, l) in &o.mm_reply {
             mm.set_reply(c, l);
+        }
+        if let Some(t) = o.mm_answers {
+            mm.set_answers(t);
         }
         m.attach_ssc(1, Box::new(mm));
     }

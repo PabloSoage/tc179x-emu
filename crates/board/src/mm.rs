@@ -1,49 +1,50 @@
 //! The external monitoring module ("Überwachungsmodul") on SSC1, as far as it is known.
 //!
 //! In the level-3 monitoring concept the function computer (the TC1797) and a separate
-//! monitoring chip watch each other: the chip asks questions and keeps an error counter,
-//! and it owns the line that cuts injection (WDA) and takes part in the shut-off path
-//! test the firmware runs before it lets the injectors fire. Its datasheet is not public;
-//! everything here is read off the firmware's traffic and the checks it makes, so it is
-//! all `[SUP]` and only as deep as the firmware has needed so far:
+//! monitoring chip watch each other: the chip asks questions, checks the answers and
+//! keeps an error counter; it owns the line that cuts injection (WDA) and takes part in
+//! the shut-off path test the firmware runs before it lets the injectors fire. Its
+//! datasheet is not public; everything here is read off the firmware's traffic and the
+//! checks it makes, so it is all `[SUP]` and only as deep as the firmware has needed:
 //!
 //! - A frame is 16 bits: a 7-bit command in bits 9..16 and 9 bits of data. The reply
-//!   comes in the same frame.
+//!   to a frame comes back in the next one, as usual on SPI; transfers end with a spare
+//!   frame (`CC00`) to clock out the last reply.
 //! - Every reply carries `10101` in bits 9..14 ([`STATUS_OK`]); the firmware rejects the
 //!   whole transfer otherwise. The low bits are the answer.
-//! - The periodic status transfer is `0x66` `0x6A` `0x75` `0x74` (`CCxx D400 EA00
-//!   E800`). The reply to `0x6A` is the module's status byte: the firmware wants bits
-//!   7..6 set and bits 1..0 clear ([`STATUS_BYTE`]). The reply to `0x75` carries the
-//!   module's error counter in bits 4..6. The reply to `0x74` is the response time in
-//!   units of 1600 in bits 0..6; the firmware wants 1 and counts an error otherwise.
-//! - The error counter starts high after power-up ([`ERR_CNT_START`]) and drops as the
-//!   function computer answers the module's questions; the shut-off path test first
-//!   waits to see it at 5 or more and then waits for it to fall below 4. The firmware's
-//!   question/answer exchange is not running in the emulator yet, so the model stands in
-//!   for a function computer that answers every question right: the counter drops by
-//!   one every [`ERR_CNT_DECAY`] reads of it.
-//! - Any other command answers [`IDLE`] (status OK, low nibble set) unless a reply is
-//!   set for it with [`MonitoringModule::set_reply`], which is how the rest of the
-//!   protocol is being explored.
+//! - The periodic status transfer is `0x6A` `0x75` `0x74` and a spare frame (`D4xx EA00
+//!   E800 CC00`). Unless a command reads something else, the reply is the module's
+//!   status byte: the firmware wants bits 7..6 set and bits 1..0 clear
+//!   ([`STATUS_BYTE`]). The reply to `0x75` carries the current question in bits 0..3
+//!   and the error counter in bits 4..6; the reply to `0x74` is the response time in
+//!   units of 1600 in bits 0..6, and the firmware wants 1.
+//! - The function computer answers with four frames of command `0x78` (`F0xx`), one
+//!   answer byte each, most significant first. A right answer lowers the error counter
+//!   by one and brings a new question; a wrong one raises the counter. The firmware
+//!   answers wrong on purpose to raise the counter for its shut-off path test (which
+//!   first waits for the counter at 5 or more, then for it below 4).
+//! - The right answers are a table of 16 words inside the chip. The model gets it from
+//!   outside ([`MonitoringModule::set_answers`]); without one it takes every answer as
+//!   right.
+//! - [`MonitoringModule::set_reply`] overrides the reply to a command, for exploring the
+//!   rest of the protocol.
 
 use tc1797::periph::SscDevice;
 
 /// Status bits of a healthy reply (`10101` in bits 9..14).
 pub const STATUS_OK: u16 = 0x2A00;
-/// Reply to a command the model has nothing for.
-pub const IDLE: u16 = STATUS_OK | 0x0F;
-
-/// Command whose reply is the module's status byte.
-pub const STATUS: u8 = 0x6A;
 /// The status byte of a healthy module.
 pub const STATUS_BYTE: u16 = 0xC0;
-/// Command whose reply carries the error counter (bits 4..6).
-pub const ERR_CNT: u8 = 0x75;
+/// Reply to a command that reads nothing in particular: the status byte.
+pub const IDLE: u16 = STATUS_OK | STATUS_BYTE;
+/// Command whose reply carries the question (bits 0..3) and error counter (bits 4..6).
+pub const QUESTION: u8 = 0x75;
+/// Command carrying one answer byte.
+pub const ANSWER: u8 = 0x78;
 /// Error counter after power-up.
 pub const ERR_CNT_START: u8 = 5;
-/// Reads of the error counter per step down (stand-in for right answers; about 35 ms
-/// at the firmware's 2.2 ms status period).
-pub const ERR_CNT_DECAY: u32 = 16;
+/// Highest error counter.
+pub const ERR_CNT_MAX: u8 = 7;
 /// Command whose reply carries the response time.
 pub const RESP_TIME: u8 = 0x74;
 /// The response time the firmware expects, in units of 1600.
@@ -55,9 +56,18 @@ pub struct MonitoringModule {
     /// Slave select state (`SSOC`) under which it is addressed.
     pub select: u16,
     replies: [Option<u16>; 128],
-    /// The error counter (0..7).
+    answers: Option<[u32; 16]>,
+    /// The error counter (0..=7).
     pub err_cnt: u8,
-    reads: u32,
+    /// The current question (0..16).
+    pub question: u8,
+    answer: u32,
+    answer_bytes: u8,
+    reply: u16,
+    /// Answers taken as right.
+    pub right: u64,
+    /// Answers taken as wrong.
+    pub wrong: u64,
     /// Frames it took.
     pub frames: u64,
 }
@@ -69,11 +79,16 @@ impl MonitoringModule {
         let mut m = Self {
             select,
             replies: [None; 128],
+            answers: None,
             err_cnt: ERR_CNT_START,
-            reads: 0,
+            question: 0,
+            answer: 0,
+            answer_bytes: 0,
+            reply: IDLE,
+            right: 0,
+            wrong: 0,
             frames: 0,
         };
-        m.set_reply(STATUS, STATUS_BYTE);
         m.set_reply(RESP_TIME, RESP_TIME_VALUE);
         m
     }
@@ -82,6 +97,34 @@ impl MonitoringModule {
     pub fn set_reply(&mut self, cmd: u8, low: u16) {
         self.replies[usize::from(cmd & 0x7f)] = Some(STATUS_OK | (low & 0x1ff));
     }
+
+    /// The chip's table of right answers, by question.
+    pub fn set_answers(&mut self, table: [u32; 16]) {
+        self.answers = Some(table);
+    }
+
+    /// A complete answer to the current question.
+    fn judge(&mut self, answer: u32) {
+        let right = self
+            .answers
+            .is_none_or(|t| t[usize::from(self.question)] == answer);
+        if right {
+            self.right += 1;
+            self.err_cnt = self.err_cnt.saturating_sub(1);
+            self.question = next_question(self.question);
+        } else {
+            self.wrong += 1;
+            self.err_cnt = (self.err_cnt + 1).min(ERR_CNT_MAX);
+        }
+    }
+}
+
+/// The question after `q`: a 4-bit maximal-length sequence (`[SUP]`: the real order is
+/// not known; the firmware answers whatever it is asked).
+fn next_question(q: u8) -> u8 {
+    let q = if q == 0 { 1 } else { q };
+    let bit = ((q >> 3) ^ (q >> 2)) & 1;
+    ((q << 1) | bit) & 0x0f
 }
 
 impl SscDevice for MonitoringModule {
@@ -91,18 +134,24 @@ impl SscDevice for MonitoringModule {
         }
         self.frames += 1;
         let cmd = (tx >> 9) as u8;
-        if let Some(r) = self.replies[usize::from(cmd)] {
-            return r;
-        }
-        if cmd == ERR_CNT {
-            let r = STATUS_OK | u16::from(self.err_cnt) << 4;
-            self.reads += 1;
-            if self.reads % ERR_CNT_DECAY == 0 {
-                self.err_cnt = self.err_cnt.saturating_sub(1);
+        if cmd == ANSWER {
+            self.answer = self.answer << 8 | u32::from(tx & 0xff);
+            self.answer_bytes += 1;
+            if self.answer_bytes == 4 {
+                self.answer_bytes = 0;
+                let a = self.answer;
+                self.judge(a);
             }
-            return r;
+        } else {
+            // Anything else between answer bytes starts the next answer afresh.
+            self.answer_bytes = 0;
         }
-        IDLE
+        let next = match (self.replies[usize::from(cmd)], cmd) {
+            (Some(r), _) => r,
+            (None, QUESTION) => STATUS_OK | u16::from(self.err_cnt) << 4 | u16::from(self.question),
+            (None, _) => IDLE,
+        };
+        std::mem::replace(&mut self.reply, next)
     }
 }
 
@@ -110,29 +159,73 @@ impl SscDevice for MonitoringModule {
 mod tests {
     use super::*;
 
-    #[test]
-    fn status_transfer_replies() {
-        let mut m = MonitoringModule::new(0x4000);
-        assert_eq!(m.exchange(0x4000, 0xD400), STATUS_OK | STATUS_BYTE);
-        assert_eq!(m.exchange(0x4000, 0xEA00), STATUS_OK | 5 << 4);
-        assert_eq!(m.exchange(0x4000, 0xE800), STATUS_OK | RESP_TIME_VALUE);
-        assert_eq!(m.exchange(0x4000, 0xC000), IDLE);
-        m.set_reply(0x60, 0xC0);
-        assert_eq!(m.exchange(0x4000, 0xC000), 0x2AC0);
+    fn answer(m: &mut MonitoringModule, a: u32) {
+        for b in a.to_be_bytes() {
+            m.exchange(0x4000, 0xF000 | u16::from(b));
+        }
     }
 
     #[test]
-    fn error_counter_steps_down_with_reads() {
+    fn status_transfer_replies_one_frame_late() {
         let mut m = MonitoringModule::new(0x4000);
-        let first: Vec<u16> = (0..ERR_CNT_DECAY)
-            .map(|_| m.exchange(0x4000, 0xEA00))
+        let rx: Vec<u16> = [0xD401, 0xEA00, 0xE800, 0xCC00]
+            .iter()
+            .map(|&t| m.exchange(0x4000, t))
             .collect();
-        assert!(first.iter().all(|&r| r == STATUS_OK | 5 << 4));
-        assert_eq!(m.exchange(0x4000, 0xEA00), STATUS_OK | 4 << 4);
-        for _ in 0..10 * ERR_CNT_DECAY {
-            m.exchange(0x4000, 0xEA00);
+        assert_eq!(
+            rx,
+            [IDLE, IDLE, STATUS_OK | 5 << 4, STATUS_OK | RESP_TIME_VALUE]
+        );
+        m.set_reply(0x60, 0x1F);
+        m.exchange(0x4000, 0xC000);
+        assert_eq!(m.exchange(0x4000, 0xCC00), STATUS_OK | 0x1F);
+    }
+
+    #[test]
+    fn right_answers_lower_the_counter_wrong_ones_raise_it() {
+        let mut m = MonitoringModule::new(0x4000);
+        let mut table = [0; 16];
+        for (q, t) in table.iter_mut().enumerate() {
+            *t = 0x1111_1111 * q as u32;
         }
-        assert_eq!(m.err_cnt, 0, "saturates at 0");
+        m.set_answers(table);
+        assert_eq!(m.question, 0);
+        answer(&mut m, 0);
+        assert_eq!((m.err_cnt, m.right), (4, 1));
+        let q = m.question;
+        assert_ne!(q, 0, "a right answer brings a new question");
+        answer(&mut m, 0xDEAD_BEEF);
+        assert_eq!(
+            (m.err_cnt, m.wrong, m.question),
+            (5, 1, q),
+            "same question again"
+        );
+        answer(&mut m, 0x1111_1111 * u32::from(q));
+        assert_eq!(m.err_cnt, 4);
+        m.exchange(0x4000, 0xEA00);
+        let r = m.exchange(0x4000, 0xCC00);
+        assert_eq!(r, STATUS_OK | 4 << 4 | u16::from(m.question));
+    }
+
+    #[test]
+    fn without_a_table_every_answer_is_right() {
+        let mut m = MonitoringModule::new(0x4000);
+        for _ in 0..10 {
+            answer(&mut m, 0x1234_5678);
+        }
+        assert_eq!((m.err_cnt, m.wrong), (0, 0));
+    }
+
+    #[test]
+    fn questions_cycle_through_all_fifteen_nonzero_values() {
+        let mut q = 1;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..15 {
+            seen.insert(q);
+            q = next_question(q);
+        }
+        assert_eq!(seen.len(), 15);
+        assert_eq!(q, 1);
     }
 
     #[test]

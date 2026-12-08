@@ -9,11 +9,13 @@
 //!   the command is 1 for a write; bits 1..8 are the register number. (Writes go out
 //!   with odd command bytes, `E1`, `E3`, …, and the read-back with even ones, `E0`, `E2`,
 //!   …, over the same registers.)
-//! - The reply comes back in the same frame: while the command byte shifts in, the chip
-//!   shifts out its status byte (`0xA8` when healthy), and then the register addressed
-//!   (after a write, the value written). The firmware takes the reply to its identity
-//!   read (`0x0200`, register 1) only when it is exactly `0xA8FF`, and treats bits 8..10
-//!   of any reply as error flags and bits 11..15 other than `10101` as a framing fault.
+//! - The reply to a frame comes back in the next one, as usual on SPI: the status byte
+//!   (`0xA8` when healthy) and, for a read, the register addressed; a write is answered
+//!   with the status byte alone (the firmware checks for a zero data byte after its
+//!   configuration writes). The firmware takes the reply to its identity read (`0x0200`, register 1)
+//!   only when it is exactly `0xA8FF`, and treats bits 8..10 of any reply as error flags
+//!   and bits 11..15 other than `10101` as a framing fault. It sends the identity read
+//!   as `0000 0200` and retries, so the reply lands in the next attempt's first frame.
 
 use tc1797::periph::SscDevice;
 
@@ -32,6 +34,7 @@ pub struct PowerStageIc {
     /// same SSC go to other chips and leave this one untouched.
     pub select: u16,
     regs: [u8; 128],
+    reply: u16,
     /// Frames this chip took.
     pub frames: u64,
 }
@@ -45,6 +48,7 @@ impl PowerStageIc {
         Self {
             select,
             regs,
+            reply: REPLY_OK,
             frames: 0,
         }
     }
@@ -64,10 +68,13 @@ impl SscDevice for PowerStageIc {
         self.frames += 1;
         let cmd = (tx >> 8) as u8;
         let n = usize::from(cmd >> 1);
-        if cmd & 1 != 0 {
+        let next = if cmd & 1 != 0 {
             self.regs[n] = tx as u8;
-        }
-        REPLY_OK | u16::from(self.regs[n])
+            REPLY_OK
+        } else {
+            REPLY_OK | u16::from(self.regs[n])
+        };
+        std::mem::replace(&mut self.reply, next)
     }
 }
 
@@ -76,19 +83,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_read_answers_in_the_same_frame() {
+    fn identity_read_answers_in_the_next_frame() {
         let mut c = PowerStageIc::new(0x0100);
-        assert_eq!(c.exchange(0x0100, 0x0200), 0xA8FF, "register 1 = 0xFF");
-        assert_eq!(c.exchange(0x0100, 0x0000), REPLY_OK, "register 0");
+        assert_eq!(c.exchange(0x0100, 0x0000), REPLY_OK, "nothing asked yet");
+        assert_eq!(c.exchange(0x0100, 0x0200), REPLY_OK, "register 0");
+        assert_eq!(c.exchange(0x0100, 0x0000), 0xA8FF, "register 1 = 0xFF");
     }
 
     #[test]
     fn written_registers_read_back() {
         let mut c = PowerStageIc::new(0x0100);
-        assert_eq!(c.exchange(0x0100, 0xE119), 0xA819, "write 0x70 = 0x19");
-        c.exchange(0x0100, 0xE305); // write register 0x71 = 0x05
-        assert_eq!(c.exchange(0x0100, 0xE000), 0xA819);
-        assert_eq!(c.exchange(0x0100, 0xE200), 0xA805);
+        c.exchange(0x0100, 0xE119); // write register 0x70 = 0x19
+        assert_eq!(
+            c.exchange(0x0100, 0xE305),
+            REPLY_OK,
+            "a write answers status only"
+        );
+        assert_eq!(c.exchange(0x0100, 0xE000), REPLY_OK);
+        assert_eq!(c.exchange(0x0100, 0xE200), 0xA819, "register 0x70");
+        assert_eq!(c.exchange(0x0100, 0x0000), 0xA805, "register 0x71");
         assert_eq!(c.reg(0x71), 0x05);
     }
 
