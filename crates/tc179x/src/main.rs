@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -136,6 +136,8 @@ struct Opts {
     mm_reply: Vec<(u8, u16)>,
     /// The monitoring module's answer table (16 words), from a file.
     mm_answers: Option<[u32; 16]>,
+    /// Terminal 15 as the monitoring module reads it (`--t15 off` for key off).
+    t15: bool,
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
@@ -181,6 +183,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         mm: false,
         mm_reply: Vec::new(),
         mm_answers: None,
+        t15: true,
         ssc_reply: Vec::new(),
         watch: None,
         history: 24,
@@ -220,6 +223,14 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--mm-answers" => {
                 let f = it.next().ok_or("--mm-answers needs FILE")?;
                 o.mm_answers = Some(read_answers(f)?);
+                o.mm = true;
+            }
+            "--t15" => {
+                o.t15 = match it.next().map(String::as_str) {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err("--t15 takes on or off".into()),
+                };
                 o.mm = true;
             }
             "--mm-reply" => {
@@ -524,6 +535,7 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     }
     if o.mm {
         let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
+        mm.t15 = o.t15;
         for &(c, l) in &o.mm_reply {
             mm.set_reply(c, l);
         }
@@ -632,11 +644,16 @@ fn boot(args: &[String]) -> Result<(), String> {
     };
     let t = if window > 0 {
         let mut done = 0;
+        // Per-PC counts summed over every window, not just the last one.
+        let mut prof: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
         loop {
             apply_hold(&mut m);
             let chunk = window.min(o.steps - done);
             let t = run(&mut m, chunk);
             done += t.steps;
+            for &(pc, n) in &t.profile {
+                *prof.entry(pc).or_default() += n;
+            }
             if sampling {
                 let vals: Vec<String> = shown
                     .iter()
@@ -645,7 +662,13 @@ fn boot(args: &[String]) -> Result<(), String> {
                 println!("  @{done:>11}  {}", vals.join("  "));
             }
             if done >= o.steps || !matches!(t.stop, session::Stop::Budget) {
-                break session::BootTrace { steps: done, ..t };
+                let mut profile: Vec<(u32, u64)> = prof.into_iter().collect();
+                profile.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                break session::BootTrace {
+                    steps: done,
+                    profile,
+                    ..t
+                };
             }
         }
     } else {

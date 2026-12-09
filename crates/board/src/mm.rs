@@ -26,6 +26,12 @@
 //! - The right answers are a table of 16 words inside the chip. The model gets it from
 //!   outside ([`MonitoringModule::set_answers`]); without one it takes every answer as
 //!   right.
+//! - The module also reads terminal 15 (ignition on) for the function computer. The
+//!   firmware takes it from bit 0 of the first reply of the transfer that starts with
+//!   `C800`; one frame late, that is the reply to the frame before it, the last frame of
+//!   the transfer ahead (`3000`, command `0x18`). With the bit clear the system control
+//!   reads the key as off and runs the power-down path of its pre-drive phase instead of
+//!   going to drive ([`T15`], [`MonitoringModule::t15`]).
 //! - [`MonitoringModule::set_reply`] overrides the reply to a command, for exploring the
 //!   rest of the protocol.
 
@@ -50,6 +56,10 @@ pub const RESP_TIME: u8 = 0x74;
 /// The response time the firmware expects, in units of 1600.
 pub const RESP_TIME_VALUE: u16 = 1;
 
+/// Command whose reply carries terminal 15 in bit 0 (`[SUP]`: inferred from where the
+/// firmware reads it, see the module notes).
+pub const T15: u8 = 0x18;
+
 /// The monitoring module.
 #[derive(Debug, Clone)]
 pub struct MonitoringModule {
@@ -61,6 +71,8 @@ pub struct MonitoringModule {
     pub err_cnt: u8,
     /// The current question (0..16).
     pub question: u8,
+    /// Terminal 15 (ignition) as the module sees it; on after power-up.
+    pub t15: bool,
     answer: u32,
     answer_bytes: u8,
     reply: u16,
@@ -82,6 +94,7 @@ impl MonitoringModule {
             answers: None,
             err_cnt: ERR_CNT_START,
             question: 0,
+            t15: true,
             answer: 0,
             answer_bytes: 0,
             reply: IDLE,
@@ -149,6 +162,7 @@ impl SscDevice for MonitoringModule {
         let next = match (self.replies[usize::from(cmd)], cmd) {
             (Some(r), _) => r,
             (None, QUESTION) => STATUS_OK | u16::from(self.err_cnt) << 4 | u16::from(self.question),
+            (None, T15) => IDLE | u16::from(self.t15),
             (None, _) => IDLE,
         };
         std::mem::replace(&mut self.reply, next)
@@ -226,6 +240,16 @@ mod tests {
         }
         assert_eq!(seen.len(), 15);
         assert_eq!(q, 1);
+    }
+
+    #[test]
+    fn terminal_15_comes_with_the_reply_to_its_command() {
+        let mut m = MonitoringModule::new(0x4000);
+        m.exchange(0x4000, 0x3000);
+        assert_eq!(m.exchange(0x4000, 0xC800), IDLE | 1);
+        m.t15 = false;
+        m.exchange(0x4000, 0x3000);
+        assert_eq!(m.exchange(0x4000, 0xC800), IDLE);
     }
 
     #[test]
