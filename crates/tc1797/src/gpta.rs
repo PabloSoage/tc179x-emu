@@ -19,9 +19,8 @@
 //!
 //! `[SUP]`: only clock-bus inputs drive timers (port, GTC and PDL inputs are not modelled
 //! yet, so such timers stand still); capture cells listen to IN lines and GTC outputs
-//! only (edge mode, no output-mode lines upwards); GTCs, global
-//! timers, DCM, FPC and PLL are, in `gpta_io`); output-mode (M) lines propagate only from a timer to the compare
-//! cells it feeds; a disabled compare cell passes its upper neighbour's event down like an
+//! only, in edge mode; GTCs, global timers, DCM, FPC and PLL live in `gpta_io`;
+//! output-mode (M) lines propagate only from a timer to the compare cells it feeds; a disabled compare cell passes its upper neighbour's event down like an
 //! inactive one; the ADC trigger lines `TRIGxx` are those of GPTA0. LTCA2 counts the
 //! GPTA0 clock bus through its own 24-word multiplexer array (LIMCR only, §22.5.2.3,
 //! p. 2110; its output multiplexer is not decoded).
