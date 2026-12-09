@@ -84,6 +84,8 @@ pub struct Machine {
     pub pcp_faults: Vec<pcp::Step>,
     /// Word address to watch for writes, if any.
     pub watch: Option<u32>,
+    /// RAM reads to record ([`Machine::trace_reads`]): canonical byte addresses read.
+    pub read_trace: Option<std::collections::BTreeMap<u32, u8>>,
     /// Writes seen to the watched word: (pc, byte address, value), the last 1024.
     pub watch_hits: Vec<(u32, u32, u8)>,
     /// PC of the instruction being executed (for the watchpoint).
@@ -107,6 +109,9 @@ pub struct Machine {
     /// `rams[i]`. Every region starts on a page boundary or shares its page with nothing
     /// else, so one lookup plus a bounds check decodes any flash or RAM access.
     pages: Box<[u8; 1 << 16]>,
+    /// The page table the inlined fast accesses use: `pages`, with RAM pages made slow
+    /// while reads are traced so that they reach `read8_slow`.
+    fast_pages: Box<[u8; 1 << 16]>,
 }
 
 /// What [`Machine::run_n`] did.
@@ -183,6 +188,7 @@ impl Machine {
             irq_log: Vec::new(),
             pcp_sources: BTreeMap::new(),
             watch: None,
+            read_trace: None,
             watch_hits: Vec::new(),
             cur_pc: 0,
             since_enable: u8::MAX,
@@ -192,6 +198,7 @@ impl Machine {
             pcp_faults: Vec::new(),
             cpu: Box::new(Cpu::reset(entry)),
             spare: Some(Box::default()),
+            fast_pages: pages.clone(),
             pages,
         }
     }
@@ -249,6 +256,21 @@ impl Machine {
     fn slot(&self, addr: u32) -> Option<(u8, usize)> {
         let a = map::canonical(addr);
         match self.pages[(a >> 16) as usize] {
+            PAGE_SLOW => None,
+            PAGE_FLASH => Some((PAGE_FLASH, (a - map::PFLASH.start) as usize)),
+            k => {
+                let r = &self.rams[usize::from(k - 2)];
+                let off = a.wrapping_sub(r.region.start) as usize;
+                (off < r.bytes.len()).then_some((k, off))
+            }
+        }
+    }
+
+    /// [`Machine::slot`] through the fast accesses' page table.
+    #[inline]
+    fn fast_slot(&self, addr: u32) -> Option<(u8, usize)> {
+        let a = map::canonical(addr);
+        match self.fast_pages[(a >> 16) as usize] {
             PAGE_SLOW => None,
             PAGE_FLASH => Some((PAGE_FLASH, (a - map::PFLASH.start) as usize)),
             k => {
@@ -329,6 +351,23 @@ impl Machine {
     /// Pulses measured since the last call: (probe, CPU cycle it ended, width in cycles).
     pub fn take_pulses(&mut self) -> Vec<(usize, u64, u64)> {
         self.regs.take_pulses()
+    }
+
+    /// Start recording the RAM data reads of the CPU and the PCP (`true`), or stop and
+    /// return them (`false`): every byte address read (canonical), with 1. While on, RAM
+    /// reads take the slow path; when off they cost nothing.
+    pub fn trace_reads(&mut self, on: bool) -> std::collections::BTreeMap<u32, u8> {
+        let t = self.read_trace.take().unwrap_or_default();
+        self.fast_pages = self.pages.clone();
+        if on {
+            self.read_trace = Some(std::collections::BTreeMap::new());
+            for p in self.fast_pages.iter_mut() {
+                if *p >= 2 {
+                    *p = PAGE_SLOW;
+                }
+            }
+        }
+        t
     }
 
     /// CPU clock cycles run so far.
@@ -700,7 +739,7 @@ impl Machine {
     /// so flash is checked first. `None` falls back to the byte-wise path.
     #[inline]
     fn plain<const N: usize>(&self, addr: u32) -> Option<[u8; N]> {
-        let (k, off) = self.slot(addr)?;
+        let (k, off) = self.fast_slot(addr)?;
         let s: &[u8] = if k == PAGE_FLASH {
             &self.flash
         } else {
@@ -744,6 +783,9 @@ impl Machine {
             return self.flash[off];
         }
         if let Some((i, off)) = self.ram_slot(addr) {
+            if let Some(t) = &mut self.read_trace {
+                t.entry(map::canonical(addr)).or_insert(1);
+            }
             return self.rams[i].bytes[off];
         }
         let a = map::canonical(addr);

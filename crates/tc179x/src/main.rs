@@ -44,12 +44,12 @@ fn main() -> ExitCode {
   tc179x scan --flash <image>
   tc179x hex2bin --flash <image> --out <file>
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
-              [--erase START..END] [--dump START..END FILE] [--watch ADDR]
+              [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ...]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -121,7 +121,9 @@ struct Opts {
     poke: Vec<(u32, u8)>,
     hold: Vec<(u32, u8)>,
     count: Vec<u32>,
-    dump: Option<(u32, u32, String)>,
+    dump: Vec<(u32, u32, String)>,
+    /// File for the RAM addresses each `--req` read while it was answered.
+    req_reads: Option<String>,
     break_at: Option<u32>,
     stop_leaving_flash: bool,
     profile: bool,
@@ -184,7 +186,8 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         poke: Vec::new(),
         hold: Vec::new(),
         count: Vec::new(),
-        dump: None,
+        dump: Vec::new(),
+        req_reads: None,
         break_at: None,
         stop_leaving_flash: false,
         profile: false,
@@ -402,11 +405,14 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .map_err(|e| format!("--history: {e}"))?;
             }
             "--watch" => o.watch = Some(parse_u32(it.next().ok_or("--watch needs ADDR")?)?),
+            "--req-reads" => {
+                o.req_reads = Some(it.next().ok_or("--req-reads needs FILE")?.clone());
+            }
             "--dump" => {
                 let v = it.next().ok_or("--dump needs START..END FILE")?;
                 let (a, b) = v.split_once("..").ok_or("--dump takes START..END FILE")?;
                 let file = it.next().ok_or("--dump needs START..END FILE")?.clone();
-                o.dump = Some((parse_u32(a)?, parse_u32(b)?, file));
+                o.dump.push((parse_u32(a)?, parse_u32(b)?, file));
             }
             "--count" => {
                 o.count
@@ -654,7 +660,7 @@ fn uds(args: &[String]) -> Result<(), String> {
     if t.stop != session::Stop::Budget {
         return Err(format!("boot stopped early: {:?}", t.stop));
     }
-    send_requests(&mut m, &o.reqs)
+    send_requests(&mut m, &o.reqs, o.req_reads.as_deref())
 }
 
 /// CPU clock of the TC1797, Hz (the emulator counts one cycle per `now`).
@@ -681,14 +687,19 @@ fn step_engine(m: &mut Machine, e: &mut engine::Engine, at: &mut u64) {
 }
 
 /// Send each UDS request to the engine ECU on the CAN bus and print the replies.
-fn send_requests(m: &mut Machine, reqs: &[Vec<u8>]) -> Result<(), String> {
+fn send_requests(m: &mut Machine, reqs: &[Vec<u8>], reads: Option<&str>) -> Result<(), String> {
     use bridge::{IsoTp, Uds};
+    use std::fmt::Write as _;
     let uds = Uds {
         tp: IsoTp::engine(),
     };
+    let mut log = String::new();
     let mut port = session::Port::new(m);
     for req in reqs {
         let before = port.steps;
+        if reads.is_some() {
+            port.m.trace_reads(true);
+        }
         let hex = |b: &[u8]| {
             b.iter()
                 .map(|x| format!("{x:02X}"))
@@ -710,9 +721,19 @@ fn send_requests(m: &mut Machine, reqs: &[Vec<u8>]) -> Result<(), String> {
                 port.steps - before
             ),
         }
+        if reads.is_some() {
+            let t = port.m.trace_reads(false);
+            let req_hex: Vec<String> = req.iter().map(|x| format!("{x:02X}")).collect();
+            let v: Vec<String> = t.iter().map(|(a, n)| format!("{a:08X}:{n}")).collect();
+            let _ = writeln!(log, "{}\t{}", req_hex.join(" "), v.join(" "));
+        }
         if let Some(e) = port.stopped {
             return Err(format!("core stopped: {e:?}"));
         }
+    }
+    if let Some(f) = reads {
+        std::fs::write(f, log).map_err(|e| format!("{f}: {e}"))?;
+        println!("  request reads -> {f}");
     }
     Ok(())
 }
@@ -805,6 +826,9 @@ fn boot(args: &[String]) -> Result<(), String> {
         run(&mut m, o.steps)
     };
     println!("boot: {} instruction(s); stopped: {:?}", t.steps, t.stop);
+    // Requests go before the report, so that what it shows and dumps is the state the
+    // answers came from.
+    send_requests(&mut m, &o.reqs, o.req_reads.as_deref())?;
     if let Some((e, _)) = &eng {
         println!(
             "  engine: {:.0} rpm, {} injection(s), {:.1} mg of fuel ({:.2} mg each), friction {:.1} N·m",
@@ -898,7 +922,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             );
         }
     }
-    if let Some((a, b, file)) = &o.dump {
+    for (a, b, file) in &o.dump {
         use tricore::Bus;
         let bytes: Vec<u8> = (*a..*b).map(|x| m.read8(x)).collect();
         std::fs::write(file, &bytes).map_err(|e| format!("{file}: {e}"))?;
@@ -1105,7 +1129,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("    {p:#010x}+64K  {n:>6} addr  r{r:<8} w{w}");
         }
     }
-    send_requests(&mut m, &o.reqs)
+    Ok(())
 }
 
 /// `U.IN[,U.IN]@RPM`: crank line, optional cam line, speed.

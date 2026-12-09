@@ -78,6 +78,7 @@ impl Regs {
             }
             IOCR0..=0x1f => {
                 self.latch.insert(a, value);
+                self.gpta.pin_map = None;
             }
             _ => return false,
         }
@@ -120,20 +121,31 @@ impl Regs {
         if u > 1 {
             return;
         }
-        for line in 0..56u8 {
-            if self.gpta.units[u].out_cell(usize::from(line)) != Some(c) {
-                continue;
-            }
-            let Some((port, bit)) = pin_of(line) else {
-                continue;
-            };
-            let pc = self.pin_control(port, bit);
-            if pc & 0b1000 == 0 || usize::from(pc & 0b11) != u + 1 {
-                continue;
-            }
+        if self.gpta.pin_map.is_none() {
+            self.gpta.pin_map = Some([self.pin_list(0), self.pin_list(1)]);
+        }
+        let Some(map) = &self.gpta.pin_map else {
+            return;
+        };
+        let lines: Vec<u8> = map[u].iter().filter(|e| e.1 == c).map(|e| e.0).collect();
+        for line in lines {
             self.gpta_input(0, line, level);
             self.gpta_input(1, line, level);
         }
+    }
+
+    /// The input lines whose pin is on unit `u`'s alternate output, with their cell.
+    fn pin_list(&self, u: usize) -> Vec<(u8, Cell)> {
+        (0..56u8)
+            .filter_map(|line| {
+                let (port, bit) = pin_of(line)?;
+                let pc = self.pin_control(port, bit);
+                if pc & 0b1000 == 0 || usize::from(pc & 0b11) != u + 1 {
+                    return None;
+                }
+                Some((line, self.gpta.units[u].out_cell(usize::from(line))?))
+            })
+            .collect()
     }
 }
 

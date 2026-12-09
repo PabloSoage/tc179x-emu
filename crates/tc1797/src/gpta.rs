@@ -448,6 +448,9 @@ pub struct Gpta {
     pub(crate) probes: Vec<crate::gpta_io::Probe>,
     /// Measured pulses not yet taken: (probe index, cycle the pulse ended, width in cycles).
     pub(crate) pulses: Vec<(usize, u64, u64)>,
+    /// Per unit (0, 1): the input lines whose pin is on that unit's alternate output, with
+    /// the cell OMCR puts on it. `None` after OMCR or a port's IOCR changed.
+    pub(crate) pin_map: Option<[Vec<(u8, Cell)>; 2]>,
     /// The last [`Gpta::ltc_trace_cap`] LTC output changes: (CPU cycle, unit, cell, level).
     pub ltc_trace: std::collections::VecDeque<(u64, u8, u8, bool)>,
     /// How many output changes [`Gpta::ltc_trace`] keeps (0: no trace).
@@ -469,6 +472,7 @@ impl Default for Gpta {
             echo_pending: Vec::new(),
             probes: Vec::new(),
             pulses: Vec::new(),
+            pin_map: None,
             ltc_trace: std::collections::VecDeque::new(),
             ltc_trace_cap: 0,
             ltc_trace_only: Vec::new(),
@@ -779,6 +783,7 @@ impl Regs {
                     unit.mra[MRA_WORDS - 1] = w;
                     unit.mra_fill += 1;
                 }
+                self.gpta.pin_map = None;
             }
             return true;
         }
