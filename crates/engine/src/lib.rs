@@ -38,6 +38,26 @@ pub struct Params {
     pub mg_per_us: f64,
     /// Indicated work per mg of fuel, J/mg (lower heating value × efficiency).
     pub j_per_mg: f64,
+    /// Ambient temperature, °C.
+    pub ambient_c: f64,
+    /// Ambient pressure, hPa.
+    pub ambient_hpa: f64,
+    /// Coolant temperature at the start, °C (warm start: about 90).
+    pub start_c: f64,
+    /// Share of the fuel's heat (43 J/mg) that goes into the coolant.
+    pub heat_frac: f64,
+    /// Heat capacity of coolant and block, J/K.
+    pub heat_cap: f64,
+    /// Heat lost to the air with the thermostat shut, W/K.
+    pub loss_w_k: f64,
+    /// Heat taken by the radiator per kelvin above the thermostat, W/K.
+    pub radiator_w_k: f64,
+    /// Thermostat opening temperature, °C.
+    pub thermostat_c: f64,
+    /// Boost above ambient per mg/s of fuel, hPa.
+    pub boost_hpa_per_mgs: f64,
+    /// Exhaust temperature above 120 °C per mg/s of fuel, K.
+    pub exhaust_k_per_mgs: f64,
 }
 
 impl Default for Params {
@@ -53,13 +73,24 @@ impl Default for Params {
             mg_per_us: 3.69 * 0.832 / (413.0 - 150.0),
             // 43 J/mg × 0.40.
             j_per_mg: 17.2,
+            ambient_c: 20.0,
+            ambient_hpa: 1013.0,
+            start_c: 20.0,
+            heat_frac: 0.30,
+            heat_cap: 60_000.0,
+            loss_w_k: 15.0,
+            radiator_w_k: 2_000.0,
+            thermostat_c: 88.0,
+            boost_hpa_per_mgs: 0.15,
+            exhaust_k_per_mgs: 0.30,
         }
     }
 }
 
 impl Params {
     /// Set one figure from `key=value`: `inertia`, `load`, `dead`, `mgus`, `jmg`,
-    /// `fmep0`, `fmep1`, `fmep2`, `displacement`.
+    /// `fmep0`, `fmep1`, `fmep2`, `displacement`, `ambient`, `pambient`, `start`,
+    /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `exhaust`.
     ///
     /// # Errors
     /// An unknown key or a value that is not a number.
@@ -81,6 +112,16 @@ impl Params {
             "fmep1" => self.fmep[1] = v,
             "fmep2" => self.fmep[2] = v,
             "displacement" => self.displacement = v,
+            "ambient" => self.ambient_c = v,
+            "pambient" => self.ambient_hpa = v,
+            "start" => self.start_c = v,
+            "heat" => self.heat_frac = v,
+            "cap" => self.heat_cap = v,
+            "loss" => self.loss_w_k = v,
+            "radiator" => self.radiator_w_k = v,
+            "thermostat" => self.thermostat_c = v,
+            "boost" => self.boost_hpa_per_mgs = v,
+            "exhaust" => self.exhaust_k_per_mgs = v,
             other => return Err(format!("unknown engine key {other:?}")),
         }
         Ok(())
@@ -98,6 +139,13 @@ pub struct Engine {
     pub fuel_mg: f64,
     /// Injections so far.
     pub injections: u64,
+    /// Coolant temperature, °C.
+    coolant_c: f64,
+    /// Oil temperature, °C (follows the coolant with a lag).
+    oil_c: f64,
+    /// Fuel burnt since the last [`Engine::run`], mg, and the fuel flow, mg/s (filtered).
+    fuel_pending: f64,
+    flow_mgs: f64,
 }
 
 impl Engine {
@@ -109,8 +157,57 @@ impl Engine {
             omega: rpm_to_omega(rpm),
             fuel_mg: 0.0,
             injections: 0,
+            coolant_c: p.start_c,
+            oil_c: p.start_c,
+            fuel_pending: 0.0,
+            flow_mgs: 0.0,
         }
     }
+
+    /// A physical quantity of the engine for its sensors: `rpm`, `coolant_c`, `oil_c`,
+    /// `head_c`, `charge_air_c`, `fuel_c`, `exhaust_c`, `boost_hpa`, `ambient_hpa`,
+    /// `ambient_c`, `fuel_mgs`, `battery_v` (the alternator charges above 400 rpm).
+    #[must_use]
+    pub fn quantity(&self, name: &str) -> Option<f64> {
+        let p = &self.p;
+        Some(match name {
+            "rpm" => self.rpm(),
+            "coolant_c" => self.coolant_c,
+            "oil_c" => self.oil_c,
+            "head_c" => self.coolant_c + 5.0,
+            "charge_air_c" => p.ambient_c + 10.0 + 0.02 * self.flow_mgs,
+            "fuel_c" => p.ambient_c + 0.25 * (self.coolant_c - p.ambient_c),
+            "exhaust_c" => 120.0 + p.exhaust_k_per_mgs * self.flow_mgs,
+            "boost_hpa" => p.ambient_hpa + p.boost_hpa_per_mgs * self.flow_mgs,
+            "ambient_hpa" => p.ambient_hpa,
+            "ambient_c" => p.ambient_c,
+            "fuel_mgs" => self.flow_mgs,
+            "battery_v" => {
+                if self.rpm() > 400.0 {
+                    14.0
+                } else {
+                    12.6
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The names [`Engine::quantity`] knows.
+    pub const QUANTITIES: [&'static str; 12] = [
+        "rpm",
+        "coolant_c",
+        "oil_c",
+        "head_c",
+        "charge_air_c",
+        "fuel_c",
+        "exhaust_c",
+        "boost_hpa",
+        "ambient_hpa",
+        "ambient_c",
+        "fuel_mgs",
+        "battery_v",
+    ];
 
     /// Speed, rpm.
     #[must_use]
@@ -138,18 +235,35 @@ impl Engine {
     pub fn inject(&mut self, energizing_us: f64) {
         let mg = self.fuel_of(energizing_us);
         self.fuel_mg += mg;
+        self.fuel_pending += mg;
         self.injections += 1;
         let e = 0.5 * self.p.inertia * self.omega * self.omega + mg * self.p.j_per_mg;
         self.omega = (2.0 * e / self.p.inertia).sqrt();
     }
 
-    /// Let `dt` seconds pass under friction and load (the engine stops at 0).
+    /// Let `dt` seconds pass under friction and load (the engine stops at 0), and the
+    /// heat of the fuel burnt since the last call warm the coolant.
     pub fn run(&mut self, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        let p = self.p;
+        // Fuel flow, filtered over 0.5 s.
+        let k = (dt / 0.5).min(1.0);
+        self.flow_mgs += (self.fuel_pending / dt - self.flow_mgs) * k;
+        let heat_w = self.fuel_pending / dt * 43.0 * p.heat_frac;
+        self.fuel_pending = 0.0;
+        let mut loss = p.loss_w_k * (self.coolant_c - p.ambient_c);
+        if self.coolant_c > p.thermostat_c {
+            loss += p.radiator_w_k * (self.coolant_c - p.thermostat_c);
+        }
+        self.coolant_c += (heat_w - loss) / p.heat_cap * dt;
+        self.oil_c += (self.coolant_c - self.oil_c) * (dt / 120.0).min(1.0);
         if self.omega <= 0.0 {
             return;
         }
-        let t = self.friction_nm() + self.p.load_nm;
-        self.omega = (self.omega - t / self.p.inertia * dt).max(0.0);
+        let t = self.friction_nm() + p.load_nm;
+        self.omega = (self.omega - t / p.inertia * dt).max(0.0);
     }
 }
 
@@ -200,6 +314,29 @@ mod tests {
             }
         }
         assert!((e.rpm() - 800.0).abs() < 15.0, "{} rpm", e.rpm());
+    }
+
+    /// The coolant warms with the fuel burnt and the thermostat holds it near its
+    /// opening temperature; boost sits near ambient at idle.
+    #[test]
+    fn coolant_warms_up_and_the_thermostat_holds_it() {
+        let p = Params::default();
+        let mut e = Engine::new(p, 800.0);
+        // Idle: about 210 mg/s of fuel (2.7 kW into the coolant) for an hour.
+        for _ in 0..36_000 {
+            e.inject(p.dead_us + 21.0 / p.mg_per_us);
+            e.run(0.1);
+        }
+        let t = e.quantity("coolant_c").unwrap();
+        assert!(
+            (p.thermostat_c..p.thermostat_c + 3.0).contains(&t),
+            "{t} °C"
+        );
+        let b = e.quantity("boost_hpa").unwrap();
+        assert!(
+            (p.ambient_hpa..p.ambient_hpa + 40.0).contains(&b),
+            "{b} hPa"
+        );
     }
 
     #[test]

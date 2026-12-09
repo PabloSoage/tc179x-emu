@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -163,6 +163,8 @@ struct Opts {
     engine: Vec<(usize, u8)>,
     /// The engine model's figures.
     engine_params: engine::Params,
+    /// Engine quantities wired to ADC inputs through a sensor curve.
+    engine_sensors: Vec<EngineSensor>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -215,6 +217,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         echoes: Vec::new(),
         engine: Vec::new(),
         engine_params: engine::Params::default(),
+        engine_sensors: Vec::new(),
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
@@ -354,6 +357,12 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     }
                     o.engine.push((u, k));
                 }
+            }
+            "--engine-sensor" => {
+                let v = it
+                    .next()
+                    .ok_or("--engine-sensor needs QUANTITY=K.CH@PHYS:VOLTS,...")?;
+                o.engine_sensors.push(parse_engine_sensor(v)?);
             }
             "--engine-param" => {
                 let v = it.next().ok_or("--engine-param needs key=value")?;
@@ -663,12 +672,82 @@ fn uds(args: &[String]) -> Result<(), String> {
     send_requests(&mut m, &o.reqs, o.req_reads.as_deref())
 }
 
+/// An engine quantity on an ADC input: the sensor's curve as (physical, volts) points.
+#[derive(Clone, Debug)]
+struct EngineSensor {
+    quantity: String,
+    kernel: usize,
+    channel: usize,
+    curve: Vec<(f64, f64)>,
+}
+
+impl EngineSensor {
+    /// The sensor's voltage for physical value `x`: linear between the points, held at
+    /// the end ones.
+    fn volts(&self, x: f64) -> f64 {
+        let c = &self.curve;
+        if x <= c[0].0 {
+            return c[0].1;
+        }
+        for w in c.windows(2) {
+            let ((x0, v0), (x1, v1)) = (w[0], w[1]);
+            if x <= x1 {
+                return v0 + (v1 - v0) * (x - x0) / (x1 - x0);
+            }
+        }
+        c[c.len() - 1].1
+    }
+}
+
+/// `QUANTITY=K.CH@PHYS:VOLTS,PHYS:VOLTS,...` (at least two points).
+fn parse_engine_sensor(v: &str) -> Result<EngineSensor, String> {
+    let bad = || {
+        format!(
+            "--engine-sensor {v:?}: expected QUANTITY=K.CH@PHYS:VOLTS,..., e.g. coolant_c=1.1@20:3.0,90:1.0"
+        )
+    };
+    let (q, rest) = v.split_once('=').ok_or_else(bad)?;
+    if !engine::Engine::QUANTITIES.contains(&q) {
+        return Err(format!(
+            "--engine-sensor: unknown quantity {q:?}; known: {}",
+            engine::Engine::QUANTITIES.join(", ")
+        ));
+    }
+    let (kc, pts) = rest.split_once('@').ok_or_else(bad)?;
+    let (k, ch) = kc.split_once('.').ok_or_else(bad)?;
+    let (kernel, channel): (usize, usize) = (
+        k.parse().map_err(|_| bad())?,
+        ch.parse().map_err(|_| bad())?,
+    );
+    if kernel > 2 || channel > 15 {
+        return Err(bad());
+    }
+    let mut curve = Vec::new();
+    for p in pts.split(',') {
+        let (x, y) = p.split_once(':').ok_or_else(bad)?;
+        curve.push((
+            x.parse::<f64>().map_err(|_| bad())?,
+            y.parse::<f64>().map_err(|_| bad())?,
+        ));
+    }
+    if curve.len() < 2 {
+        return Err(bad());
+    }
+    curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(EngineSensor {
+        quantity: q.to_string(),
+        kernel,
+        channel,
+        curve,
+    })
+}
+
 /// CPU clock of the TC1797, Hz (the emulator counts one cycle per `now`).
 const F_CPU: f64 = 180.0e6;
 
 /// Bring the engine model up to the machine's clock: friction and load between the
 /// injections, each injection's work when its pulse ended; then set the wheel's speed.
-fn step_engine(m: &mut Machine, e: &mut engine::Engine, at: &mut u64) {
+fn step_engine(m: &mut Machine, e: &mut engine::Engine, at: &mut u64, sensors: &[EngineSensor]) {
     let mut pulses = m.take_pulses();
     pulses.sort_by_key(|p| p.1);
     for (_, end, width) in pulses {
@@ -684,6 +763,11 @@ fn step_engine(m: &mut Machine, e: &mut engine::Engine, at: &mut u64) {
         *at = now;
     }
     m.set_rpm(e.rpm());
+    for s in sensors {
+        if let Some(x) = e.quantity(&s.quantity) {
+            m.adc_mut().set_input(s.kernel, s.channel, s.volts(x));
+        }
+    }
 }
 
 /// Send each UDS request to the engine ECU on the CAN bus and print the replies.
@@ -796,7 +880,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             let t = run(&mut m, chunk);
             done += t.steps;
             if let Some((e, at)) = &mut eng {
-                step_engine(&mut m, e, at);
+                step_engine(&mut m, e, at, &o.engine_sensors);
             }
             for &(pc, n) in &t.profile {
                 *prof.entry(pc).or_default() += n;
@@ -838,6 +922,11 @@ fn boot(args: &[String]) -> Result<(), String> {
             e.fuel_mg / e.injections.max(1) as f64,
             e.friction_nm()
         );
+        let q: Vec<String> = engine::Engine::QUANTITIES
+            .iter()
+            .filter_map(|n| e.quantity(n).map(|v| format!("{n}={v:.1}")))
+            .collect();
+        println!("  engine quantities: {}", q.join(" "));
     }
     if !shown.is_empty() {
         println!("  a2l variables:");
