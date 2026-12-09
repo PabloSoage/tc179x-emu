@@ -834,6 +834,17 @@ fn boot(args: &[String]) -> Result<(), String> {
             );
         }
     }
+    for (u, rises) in m.gpta_rises().iter().enumerate() {
+        let v: Vec<String> = rises
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(k, n)| format!("ltc{k:02}:{n}"))
+            .collect();
+        if !v.is_empty() {
+            println!("  gpta{u} output rises: {}", v.join(" "));
+        }
+    }
     if !m.interrupts.is_empty() {
         let v: Vec<String> = m
             .interrupts

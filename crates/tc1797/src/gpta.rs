@@ -18,8 +18,9 @@
 //! yet, so such timers stand still); capture mode, GTCs, global timers, DCM, FPC and PLL
 //! are not modelled; output-mode (M) lines propagate only from a timer to the compare
 //! cells it feeds; a disabled compare cell passes its upper neighbour's event down like an
-//! inactive one; the ADC trigger lines `TRIGxx` are those of GPTA0; LTCA2's own
-//! multiplexer array is not decoded (its cells have no clock).
+//! inactive one; the ADC trigger lines `TRIGxx` are those of GPTA0. LTCA2 counts the
+//! GPTA0 clock bus through its own 24-word multiplexer array (LIMCR only, §22.5.2.3,
+//! p. 2110; its output multiplexer is not decoded).
 
 use crate::periph::Regs;
 
@@ -35,6 +36,8 @@ const MRADOUT: u32 = 0x40;
 const CKBCTR: u32 = 0xD8;
 /// Words in a GPTA multiplexer register array.
 const MRA_WORDS: usize = 54;
+/// Words in LTCA2's multiplexer register array (Figure 22-90).
+const LTCA_MRA_WORDS: usize = 24;
 
 /// One local timer cell's hardware-owned state (the control bits software writes stay in
 /// the register latch).
@@ -78,8 +81,12 @@ pub struct Unit {
     pub sqt: u64,
     /// Events seen (for reports).
     pub events: u64,
+    /// Rising edges of each LTC's output (for reports).
+    pub rises: [u64; CELLS],
     /// Input side: FPC, DCM, PLL, GT, GTC and service request flags.
     pub io: crate::gpta_io::Io,
+    /// LTCA2: 32 cells and a 24-word multiplexer array of its own layout.
+    ltca: bool,
 }
 
 impl Default for Unit {
@@ -92,7 +99,9 @@ impl Default for Unit {
             mra_fill: 0,
             sqt: 0,
             events: 0,
+            rises: [0; CELLS],
             io: crate::gpta_io::Io::default(),
+            ltca: false,
         }
     }
 }
@@ -114,6 +123,9 @@ impl Unit {
             3 => true,
             _ => old,
         };
+        if self.ltc[k].out && !old {
+            self.rises[k] += 1;
+        }
         (self.ltc[k].out != old).then_some(self.ltc[k].out)
     }
 
@@ -251,9 +263,18 @@ impl Unit {
         if ilm && ctr & 0x10 != 0 {
             return ltcpre; // prescaler mode
         }
-        // LIMCRL/H g: FIFO words 31 + 2(7-g) (L) and 30 + 2(7-g) (H).
+        // The last word written sits at the top (MRA_WORDS - 1). GPTA: LIMCRL/H g are
+        // FIFO words 31 + 2(7-g) (L) and 30 + 2(7-g) (H). LTCA2 writes LIMCRH3, LIMCRL3
+        // ... LIMCRH0, LIMCRL0 last (p. 2110), so LIMCRL0 is on top.
         let (g, n) = (j / 8, j % 8);
-        let idx = if n < 4 { 31 } else { 30 } + 2 * (7 - g);
+        let idx = if self.ltca {
+            if g > 3 {
+                return 0;
+            }
+            MRA_WORDS - 1 - 2 * g - usize::from(n >= 4)
+        } else {
+            (if n < 4 { 31 } else { 30 }) + 2 * (7 - g)
+        };
         let byte = (self.mra.get(idx).copied().unwrap_or(0) >> (8 * (n % 4))) & 0xff;
         if byte & 0x80 == 0 || (byte >> 4) & 7 != 3 {
             return 0; // not a clock bus line
@@ -308,7 +329,7 @@ pub(crate) fn clock_line_div(line: u32, ckbctr: u32) -> u64 {
 }
 
 /// The GPTA units and their shared clock.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Gpta {
     /// GPTA0, GPTA1, LTCA2.
     pub units: [Unit; 3],
@@ -318,6 +339,19 @@ pub struct Gpta {
     pub(crate) pending: Vec<(u64, usize, u8, bool)>,
     /// The crank/cam generator, if one is attached.
     pub(crate) wheel: Option<crate::gpta_io::Wheel>,
+}
+
+impl Default for Gpta {
+    fn default() -> Self {
+        let mut units: [Unit; 3] = Default::default();
+        units[2].ltca = true;
+        Self {
+            units,
+            due: 0,
+            pending: Vec::new(),
+            wheel: None,
+        }
+    }
 }
 
 impl Regs {
@@ -472,7 +506,8 @@ impl Regs {
             unit.mra[MRA_WORDS - 1]
         } else if r == MRACTL {
             let w = self.word_u32(a & !3) & 1;
-            w | u32::from(unit.mra_fill >= MRA_WORDS) << 2 | (unit.mra_fill as u32) << 8
+            let cap = if unit.ltca { LTCA_MRA_WORDS } else { MRA_WORDS };
+            w | u32::from(unit.mra_fill >= cap) << 2 | (unit.mra_fill as u32) << 8
         } else {
             return None;
         };
@@ -510,7 +545,7 @@ impl Regs {
             if byte == 3 {
                 let w = self.word_u32(BASES[u] + MRADIN);
                 let unit = &mut self.gpta.units[u];
-                let cap = if u == 2 { 24 } else { MRA_WORDS };
+                let cap = if u == 2 { LTCA_MRA_WORDS } else { MRA_WORDS };
                 if unit.mra_fill < cap {
                     // Each write shifts the FIFO up one place.
                     unit.mra.rotate_left(1);
@@ -614,6 +649,25 @@ impl Regs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LTCA2's LIMCRL0 is the last word of its 24-word FIFO, LIMCRH0 the one before.
+    #[test]
+    fn ltca2_takes_its_clock_from_its_own_limcr() {
+        let gpta = Gpta::default();
+        let mut u = gpta.units[2].clone();
+        u.ctr[0] = 2; // free-running timer, edge counting
+        u.ctr[4] = 2;
+        u.mra[MRA_WORDS - 1] = 0xB6; // LIMCRL0: LTC00 <- CLK6
+        u.mra[MRA_WORDS - 2] = 0xB7; // LIMCRH0: LTC04 <- CLK7
+        let ck = 3 << 8 | 5 << 12; // CLK6 = f/8, CLK7 = f/32
+        assert_eq!(u.input_div(0, ck, 1), 8);
+        assert_eq!(u.input_div(4, ck, 1), 32);
+        // The same words mean something else to a GPTA.
+        let mut g = gpta.units[0].clone();
+        g.ctr[0] = 2;
+        g.mra[MRA_WORDS - 1] = 0xB6;
+        assert_eq!(g.input_div(0, ck, 1), 0);
+    }
 
     fn w32(r: &mut Regs, a: u32, v: u32) {
         for (i, b) in v.to_le_bytes().into_iter().enumerate() {

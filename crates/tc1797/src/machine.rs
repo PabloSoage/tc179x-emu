@@ -302,6 +302,12 @@ impl Machine {
             .map(|u| (u.events, u.io.captures, u.io.srs))
     }
 
+    /// Rising edges of each LTC output, per unit (GPTA0, GPTA1, LTCA2).
+    #[must_use]
+    pub fn gpta_rises(&self) -> [&[u64]; 3] {
+        self.regs.gpta.units.each_ref().map(|u| &u.rises[..])
+    }
+
     /// The watchdog's statistics, brought up to date.
     pub fn wdt_report(&mut self) -> &crate::wdt::Wdt {
         self.regs.wdt_settle();
