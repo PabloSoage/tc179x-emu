@@ -401,6 +401,8 @@ pub struct Gpta {
     pub ltc_trace: std::collections::VecDeque<(u64, u8, u8, bool)>,
     /// How many output changes [`Gpta::ltc_trace`] keeps (0: no trace).
     pub ltc_trace_cap: usize,
+    /// Cells (unit, cell) the trace keeps; empty keeps them all.
+    pub ltc_trace_only: Vec<(u8, u8)>,
 }
 
 impl Default for Gpta {
@@ -414,6 +416,7 @@ impl Default for Gpta {
             wheel: None,
             ltc_trace: std::collections::VecDeque::new(),
             ltc_trace_cap: 0,
+            ltc_trace_only: Vec::new(),
         }
     }
 }
@@ -596,7 +599,8 @@ impl Regs {
 
     /// An LTC output changed: drive the trigger lines it feeds.
     fn gpta_output(&mut self, u: usize, k: usize, level: bool) {
-        if self.gpta.ltc_trace_cap > 0 {
+        let only = &self.gpta.ltc_trace_only;
+        if self.gpta.ltc_trace_cap > 0 && (only.is_empty() || only.contains(&(u as u8, k as u8))) {
             if self.gpta.ltc_trace.len() == self.gpta.ltc_trace_cap {
                 self.gpta.ltc_trace.pop_front();
             }

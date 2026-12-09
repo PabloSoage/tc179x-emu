@@ -548,7 +548,7 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
         m.pcp_profile = Some(std::collections::HashMap::new());
     }
     if o.ltc_trace > 0 {
-        m.set_ltc_trace(o.ltc_trace);
+        m.set_ltc_trace(o.ltc_trace, &o.ltc_trace_only);
     }
     if o.psic {
         m.attach_ssc(0, Box::new(board::psic::PowerStageIc::new(PSIC_SELECT)));
@@ -724,6 +724,27 @@ fn boot(args: &[String]) -> Result<(), String> {
                 *n as f64 * 100.0 / total.max(1) as f64
             );
         }
+        // The code each channel ran, as runs of consecutive PCs.
+        let mut pcs: std::collections::BTreeMap<u8, Vec<u16>> = std::collections::BTreeMap::new();
+        for &(ch, pc) in prof.keys() {
+            pcs.entry(ch).or_default().push(pc);
+        }
+        println!("  pcp code by channel:");
+        for (ch, mut v) in pcs {
+            v.sort_unstable();
+            let mut runs: Vec<(u16, u16)> = Vec::new();
+            for pc in v {
+                match runs.last_mut() {
+                    Some(r) if pc <= r.1 + 2 => r.1 = pc,
+                    _ => runs.push((pc, pc)),
+                }
+            }
+            let s: Vec<String> = runs
+                .iter()
+                .map(|(a, b)| format!("{a:#06x}-{b:#06x}"))
+                .collect();
+            println!("    ch {ch:>2}: {}", s.join(" "));
+        }
         let mut v: Vec<_> = prof.iter().collect();
         v.sort_by_key(|a| std::cmp::Reverse(*a.1));
         println!("  hottest pcp pcs:");
@@ -867,9 +888,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             o.ltc_trace
         );
         for &(at, u, k, v) in m.ltc_trace() {
-            if o.ltc_trace_only.is_empty() || o.ltc_trace_only.contains(&(u, k)) {
-                println!("    {at:>12} {u}.{k:02} {}", u8::from(v));
-            }
+            println!("    {at:>12} {u}.{k:02} {}", u8::from(v));
         }
     }
     for (u, rises) in m.gpta_rises().iter().enumerate() {

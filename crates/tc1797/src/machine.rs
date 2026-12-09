@@ -309,9 +309,11 @@ impl Machine {
         self.regs.gpta_timers()
     }
 
-    /// Keep the last `cap` LTC output changes ([`Machine::ltc_trace`]).
-    pub fn set_ltc_trace(&mut self, cap: usize) {
+    /// Keep the last `cap` LTC output changes ([`Machine::ltc_trace`]) of the cells in
+    /// `only` (unit, cell), or of every cell if it is empty.
+    pub fn set_ltc_trace(&mut self, cap: usize, only: &[(u8, u8)]) {
         self.regs.gpta.ltc_trace_cap = cap;
+        self.regs.gpta.ltc_trace_only = only.to_vec();
     }
 
     /// The kept LTC output changes: (CPU cycle, unit, cell, level), oldest first.
