@@ -32,6 +32,9 @@ pub const ERASED: u8 = 0x00;
 /// the channel in bits 23:16 and the PCP program counter in bits 15:0.
 pub const PCP_PC_TAG: u32 = 0xFC00_0000;
 
+/// Entries [`Machine::irq_log`] keeps (the first ones).
+const IRQ_LOG_MAX: usize = 100_000;
+
 /// Instructions after interrupts are re-enabled during which no request is taken. `[SUP]`
 /// for the hardware rule; `[MED]` for what the firmware needs: in EDC17CP44 code the
 /// sequence `enable; rslcx; nop; ret` must not be interrupted at the boundary before the
@@ -69,6 +72,10 @@ pub struct Machine {
     pcp_stall: u64,
     /// PCP channel starts, by channel number.
     pub pcp_channels: BTreeMap<u8, u64>,
+    /// Interrupts and PCP channel starts to log ([`Machine::irq_log`]): (PCP, priority).
+    pub irq_trace: Vec<(bool, u8)>,
+    /// Logged interrupts and PCP channel starts: (cycle, PCP, priority, node).
+    pub irq_log: Vec<(u64, bool, u8, u32)>,
     /// The service request node that last started each PCP channel.
     pub pcp_sources: BTreeMap<u8, u32>,
     /// PCP channels that stopped on an error (first 32 kept).
@@ -165,6 +172,8 @@ impl Machine {
             pcp_profile: None,
             pcp_stall: 0,
             pcp_channels: BTreeMap::new(),
+            irq_trace: Vec::new(),
+            irq_log: Vec::new(),
             pcp_sources: BTreeMap::new(),
             watch: None,
             watch_hits: Vec::new(),
@@ -287,6 +296,11 @@ impl Machine {
         self.regs.set_wheel(w);
     }
 
+    /// Attach a board part that answers an LTC output on a GPTA input line.
+    pub fn add_echo(&mut self, e: crate::gpta_io::Echo) {
+        self.regs.add_echo(e);
+    }
+
     /// Change the wheel generator's speed.
     pub fn set_rpm(&mut self, rpm: f64) {
         self.regs.set_rpm(rpm);
@@ -407,6 +421,9 @@ impl Machine {
                     return Ok(Event::Trap(t));
                 }
                 *self.interrupts.entry(req.srpn).or_default() += 1;
+                if self.irq_trace.contains(&(false, req.srpn)) && self.irq_log.len() < IRQ_LOG_MAX {
+                    self.irq_log.push((self.regs.now, false, req.srpn, req.src));
+                }
             }
         }
         let ie_before = cpu.icr & tricore::ICR_IE != 0;
@@ -534,6 +551,9 @@ impl Machine {
             self.regs.arbitrate_pcp().and_then(|req| {
                 self.regs.set_srr(req.src, false);
                 *self.pcp_channels.entry(req.srpn).or_default() += 1;
+                if self.irq_trace.contains(&(true, req.srpn)) && self.irq_log.len() < IRQ_LOG_MAX {
+                    self.irq_log.push((self.regs.now, true, req.srpn, req.src));
+                }
                 self.pcp_sources.insert(req.srpn, req.src);
                 p.start(self, req.srpn, cfg)
             })

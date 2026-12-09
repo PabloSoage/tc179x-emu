@@ -83,8 +83,12 @@ pub struct Unit {
     chains: Vec<Chain>,
     pub(crate) mra: Vec<u32>,
     mra_fill: usize,
-    /// Service request flags SQT of the LTCs (set on an event with REN).
+    /// Service request flags SQT of the LTCs, set on every event whether or not the cell
+    /// enables its request (UM §22.3.5, p. 1988).
     pub sqt: u64,
+    /// Events of cells with REN set since the last [`Unit::pulse`] caller looked: they
+    /// raise the cell's service request group.
+    req: u64,
     /// Events seen (for reports).
     pub events: u64,
     /// Rising edges of each LTC's output (for reports).
@@ -104,6 +108,7 @@ impl Default for Unit {
             mra: vec![0; MRA_WORDS],
             mra_fill: 0,
             sqt: 0,
+            req: 0,
             events: 0,
             rises: [0; CELLS],
             io: crate::gpta_io::Io::default(),
@@ -120,6 +125,11 @@ fn is_timer(ctr: u32) -> bool {
 }
 
 impl Unit {
+    /// LTC `k`'s output line now.
+    pub(crate) fn ltc_out(&self, k: usize) -> bool {
+        self.ltc[k].out
+    }
+
     /// Act on the output control mode `m` (OCM[1:0]): hold, toggle, clear, set.
     fn set_out(&mut self, k: usize, m: u32) -> Option<bool> {
         let old = self.ltc[k].out;
@@ -191,8 +201,9 @@ impl Unit {
                 }
                 m_out = if byp { m_in } else { ocm & 3 };
                 self.events += 1;
+                self.sqt |= 1 << k;
                 if ctr & 8 != 0 {
-                    self.sqt |= 1 << k;
+                    self.req |= 1 << k;
                 }
                 if ctr & 4 != 0 {
                     self.ltc[k].cen = false; // one-shot
@@ -397,6 +408,10 @@ pub struct Gpta {
     pub(crate) pending: Vec<(u64, usize, u8, bool)>,
     /// The crank/cam generator, if one is attached.
     pub(crate) wheel: Option<crate::gpta_io::Wheel>,
+    /// Board parts answering an LTC output on an input line ([`crate::gpta_io::Echo`]).
+    pub(crate) echoes: Vec<crate::gpta_io::Echo>,
+    /// Input line changes the echoes have scheduled: (cycle, unit, line, level).
+    pub(crate) echo_pending: Vec<(u64, usize, u8, bool)>,
     /// The last [`Gpta::ltc_trace_cap`] LTC output changes: (CPU cycle, unit, cell, level).
     pub ltc_trace: std::collections::VecDeque<(u64, u8, u8, bool)>,
     /// How many output changes [`Gpta::ltc_trace`] keeps (0: no trace).
@@ -414,6 +429,8 @@ impl Default for Gpta {
             due: 0,
             pending: Vec::new(),
             wheel: None,
+            echoes: Vec::new(),
+            echo_pending: Vec::new(),
             ltc_trace: std::collections::VecDeque::new(),
             ltc_trace_cap: 0,
             ltc_trace_only: Vec::new(),
@@ -515,8 +532,8 @@ impl Regs {
                 unit.ltc[k].cen = false;
             }
             let change = unit.set_out(k, (ctr >> 11) & 3);
+            unit.sqt |= 1 << k;
             if ctr & 8 != 0 {
-                unit.sqt |= 1 << k;
                 self.set_srr(BASES[u] + 0x7FC - 4 * (22 + k as u32 / 4), true);
             }
             if let Some(v) = change {
@@ -581,9 +598,8 @@ impl Regs {
                         t.x = t.x.wrapping_add((d - 1) as u16);
                     }
                     c.pulses += d;
-                    let sqt = self.gpta.units[u].sqt;
                     let changes = self.gpta.units[u].pulse(c);
-                    let new = self.gpta.units[u].sqt & !sqt;
+                    let new = std::mem::take(&mut self.gpta.units[u].req);
                     for k in (0..CELLS).filter(|k| new >> k & 1 != 0) {
                         self.set_srr(BASES[u] + 0x7FC - 4 * (22 + k as u32 / 4), true);
                     }
@@ -608,6 +624,7 @@ impl Regs {
                 .ltc_trace
                 .push_back((self.now, u as u8, k as u8, level));
         }
+        self.echo_output(u, k, level);
         if u != 0 || self.word_u32(BASES[0] + MRACTL) & 1 == 0 {
             return; // trigger lines are GPTA0's; MAEN off holds them low
         }
@@ -947,5 +964,20 @@ mod tests {
         assert!(r.gpta_x(0, 0) > 4_000, "half way through a period");
         let x = r.gpta_x(0, 0);
         assert!(x < 10_000, "timer {x}");
+    }
+
+    /// A compare event sets the cell's request flag even without REN, but raises its
+    /// service request group only with REN.
+    #[test]
+    fn request_flag_is_set_without_the_request_enable() {
+        let mut r = setup();
+        let per = 10_000 * 2048 / 228;
+        for _ in 0..per + per / 2 {
+            r.now += 1;
+            r.tick();
+        }
+        assert_ne!(r.gpta.units[0].sqt & 2, 0, "SQT01 set by the compare");
+        let src22 = BASES[0] + 0x7FC - 4 * 22;
+        assert_eq!(r.word_u32(src22) & 0x2000, 0, "no request without REN");
     }
 }

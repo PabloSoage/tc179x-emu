@@ -13,6 +13,8 @@
 //! `[SUP]`: FPC filters delay an edge by CMP clocks (delayed modes) or not at all
 //! (immediate modes) and do not reject glitches; prescaler modes pass edges through; the
 //! PDL is taken to feed through; GT compares and GT overflow requests are not modelled.
+//! Echoes stand in for board parts answering on an input line with fixed delays; port
+//! pins driven as GPIO outputs do not reach the input lines yet.
 //!
 //! PLL (pp. 1894–1897): the delta register adds STP (a negative step) every f_GPTA clock
 //! and REV whenever it went negative, emitting one microtick each time, so the PLL emits
@@ -26,6 +28,101 @@
 
 use crate::gpta::BASES;
 use crate::periph::Regs;
+
+/// CPU cycles per microsecond (180 MHz core clock, as the wheel).
+const CYCLES_PER_US: f64 = 180.0;
+
+/// A board part that answers an LTC output on a GPTA input line, as a power stage
+/// reporting back on a diagnostic line. A later change does not cancel an earlier one
+/// still in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Echo {
+    /// Unit and LTC whose output is watched.
+    pub from: (usize, u8),
+    /// Unit and input line driven.
+    pub to: (usize, u8),
+    /// The input's level is inverted.
+    pub invert: bool,
+    /// How the input answers.
+    pub kind: EchoKind,
+}
+
+/// How an [`Echo`]'s input line answers its output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EchoKind {
+    /// The input follows the output.
+    Follow {
+        /// CPU cycles from the output change to the input's rising edge.
+        rise: u64,
+        /// CPU cycles from the output change to the input's falling edge.
+        fall: u64,
+    },
+    /// The input rests high and dips low after each output change (one acknowledge per
+    /// switching action).
+    Pulse {
+        /// CPU cycles from the output change to the dip.
+        delay: u64,
+        /// CPU cycles the dip lasts.
+        width: u64,
+    },
+}
+
+/// CPU cycles in `us` microseconds.
+fn us_cycles(us: f64) -> u64 {
+    (us.max(0.0) * CYCLES_PER_US).round() as u64
+}
+
+impl Echo {
+    /// An input that follows the output, its edges `rise_us`/`fall_us` microseconds late.
+    #[must_use]
+    pub fn follow(
+        from: (usize, u8),
+        to: (usize, u8),
+        invert: bool,
+        rise_us: f64,
+        fall_us: f64,
+    ) -> Self {
+        let kind = EchoKind::Follow {
+            rise: us_cycles(rise_us),
+            fall: us_cycles(fall_us),
+        };
+        Self {
+            from,
+            to,
+            invert,
+            kind,
+        }
+    }
+
+    /// An input that dips for `width_us` microseconds, `delay_us` after each output change.
+    #[must_use]
+    pub fn pulse(
+        from: (usize, u8),
+        to: (usize, u8),
+        invert: bool,
+        delay_us: f64,
+        width_us: f64,
+    ) -> Self {
+        let kind = EchoKind::Pulse {
+            delay: us_cycles(delay_us),
+            width: us_cycles(width_us),
+        };
+        Self {
+            from,
+            to,
+            invert,
+            kind,
+        }
+    }
+
+    /// The input's level while nothing is in flight, given the output's.
+    fn rest(&self, out: bool) -> bool {
+        match self.kind {
+            EchoKind::Follow { .. } => out != self.invert,
+            EchoKind::Pulse { .. } => !self.invert,
+        }
+    }
+}
 
 const SRSC0: u32 = 0x10;
 const FPCCTR0: u32 = 0x48;
@@ -338,8 +435,53 @@ impl Regs {
         }
     }
 
+    /// LTC `k` of unit `u` drove its output to `level`: schedule the echoes it causes.
+    pub(crate) fn echo_output(&mut self, u: usize, k: usize, level: bool) {
+        for i in 0..self.gpta.echoes.len() {
+            let e = self.gpta.echoes[i];
+            if e.from != (u, k as u8) {
+                continue;
+            }
+            let (u2, line) = e.to;
+            let mut push = |at: u64, v: bool| {
+                self.gpta.echo_pending.push((at, u2, line, v));
+                self.gpta.due = self.gpta.due.min(at);
+            };
+            match e.kind {
+                EchoKind::Follow { rise, fall } => {
+                    let v = level != e.invert;
+                    push(self.now + if v { rise } else { fall }, v);
+                }
+                EchoKind::Pulse { delay, width } => {
+                    let at = self.now + delay;
+                    push(at, e.invert);
+                    push(at + width.max(1), !e.invert);
+                }
+            }
+        }
+    }
+
+    /// Attach an echo; its input line takes the level the output has now.
+    pub fn add_echo(&mut self, e: Echo) {
+        let out = self.gpta.units[e.from.0].ltc_out(usize::from(e.from.1));
+        self.gpta.echoes.push(e);
+        self.gpta_input(e.to.0, e.to.1, e.rest(out));
+    }
+
     /// FPC output changes that have come due.
     pub(crate) fn gpta_io_tick(&mut self) {
+        // Echoed input changes, oldest first.
+        while let Some((i, _)) = self
+            .gpta
+            .echo_pending
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.0 <= self.now)
+            .min_by_key(|(_, p)| p.0)
+        {
+            let (_, u, line, level) = self.gpta.echo_pending.remove(i);
+            self.gpta_input(u, line, level);
+        }
         while let Some(i) = self
             .gpta
             .pending
@@ -390,7 +532,13 @@ impl Regs {
 
     /// Earliest cycle at which the input side has work.
     pub(crate) fn gpta_io_due(&self) -> u64 {
-        let p = self.gpta.pending.iter().map(|&(at, ..)| at).min();
+        let p = self
+            .gpta
+            .pending
+            .iter()
+            .chain(&self.gpta.echo_pending)
+            .map(|&(at, ..)| at)
+            .min();
         let w = self.gpta.wheel.map(|w| w.next.min(w.cam_next));
         let c = (0..2).filter_map(|u| self.gtc_next_compare(u)).min();
         p.into_iter().chain(w).chain(c).min().unwrap_or(u64::MAX)
@@ -831,5 +979,37 @@ mod tests {
         assert_eq!(r.pll_emitted(0, 2600 + 13), 609);
         r.pll_trigger(0, 2600 + 26, true);
         assert_eq!(r.pll_emitted(0, 2600 + 26), 709);
+    }
+
+    /// A pulsing echo dips its input once per output change, after its delay.
+    #[test]
+    fn pulse_echo_dips_once_per_output_change() {
+        let mut r = Regs::default();
+        let ctr01 = BASES[0] + 0x208;
+        r.add_echo(Echo::pulse((0, 1), (0, 5), false, 1.0, 2.0));
+        assert!(bit(r.gpta.units[0].io.inputs, 5), "rests high");
+        let mut dips = 0;
+        let mut last = true;
+        let mut first_low = None;
+        for n in 0..4000u64 {
+            if n == 100 || n == 2000 {
+                // LTC01 compare mode, OCM toggle, OIA: the output changes now.
+                for (i, b) in 0x4801u32.to_le_bytes().into_iter().enumerate() {
+                    r.write(ctr01 + i as u32, b);
+                }
+            }
+            r.now += 1;
+            r.tick();
+            let v = bit(r.gpta.units[0].io.inputs, 5);
+            if last && !v {
+                dips += 1;
+                first_low.get_or_insert(n);
+            }
+            last = v;
+        }
+        assert_eq!(dips, 2);
+        let at = first_low.unwrap();
+        assert!((279..=280).contains(&at), "first dip at cycle {at}");
+        assert!(last, "back high");
     }
 }

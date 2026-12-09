@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ...]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -131,6 +131,8 @@ struct Opts {
     /// LTC output changes to keep and print (the last ones), with a unit.cell filter.
     ltc_trace: usize,
     ltc_trace_only: Vec<(u8, u8)>,
+    /// Interrupt priorities (false) and PCP channels (true) to log with their cycle.
+    irq_trace: Vec<(bool, u8)>,
     /// Attach the injector power-stage IC model to SSC0.
     psic: bool,
     /// Attach the monitoring module model to SSC1.
@@ -153,6 +155,8 @@ struct Opts {
     show: Vec<String>,
     sample: u64,
     wheel: Option<tc1797::gpta_io::Wheel>,
+    /// LTC outputs echoed onto input lines by a board part.
+    echoes: Vec<tc1797::gpta_io::Echo>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -184,6 +188,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         ssc_trace: 0,
         ltc_trace: 0,
         ltc_trace_only: Vec::new(),
+        irq_trace: Vec::new(),
         psic: false,
         mm: false,
         mm_reply: Vec::new(),
@@ -200,6 +205,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         show: Vec::new(),
         sample: 0,
         wheel: None,
+        echoes: Vec::new(),
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
@@ -223,6 +229,17 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
             "--pcp-profile" => o.pcp_profile = true,
+            "--irq-trace" => {
+                let v = it.next().ok_or("--irq-trace needs P[,pcpC,...]")?;
+                for s in v.split(',') {
+                    let (pcp, n) = match s.strip_prefix("pcp") {
+                        Some(n) => (true, n),
+                        None => (false, s),
+                    };
+                    let n = n.parse().map_err(|e| format!("--irq-trace {s:?}: {e}"))?;
+                    o.irq_trace.push((pcp, n));
+                }
+            }
             "--psic" => o.psic = true,
             "--mm" => o.mm = true,
             "--mm-answers" => {
@@ -310,6 +327,18 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let v = it.next().ok_or("--wheel needs U.IN[,U.IN]@RPM")?;
                 o.wheel = Some(parse_wheel(v)?);
             }
+            "--echo" => {
+                let v = it
+                    .next()
+                    .ok_or("--echo needs U.K>[~]U.IN@RISE_US,FALL_US")?;
+                o.echoes.push(parse_echo(v, false)?);
+            }
+            "--echo-pulse" => {
+                let v = it
+                    .next()
+                    .ok_or("--echo-pulse needs U.K>[~]U.IN@DELAY_US,WIDTH_US")?;
+                o.echoes.push(parse_echo(v, true)?);
+            }
             "--cam-invert" => o.cam_invert = true,
             "--cam-toggle" => o.cam_toggle = true,
             "--cam-low" => {
@@ -334,9 +363,10 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--req" => {
                 let v = it
                     .next()
-                    .ok_or("--req needs hex bytes, e.g. \"22 F1 90\"")?;
+                    .ok_or("--req needs hex bytes, e.g. \"22 F1 90\" or 22,F1,90")?;
                 let bytes: Result<Vec<u8>, _> = v
-                    .split_whitespace()
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|b| !b.is_empty())
                     .map(|b| u8::from_str_radix(b, 16))
                     .collect();
                 o.reqs.push(bytes.map_err(|e| format!("--req {v:?}: {e}"))?);
@@ -540,6 +570,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
         }
     }
     m.set_wheel(wheel);
+    for &e in &o.echoes {
+        m.add_echo(e);
+    }
     for &(k, c, v) in &o.adc {
         m.adc_mut().set_input(k, c, v);
     }
@@ -547,6 +580,7 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     if o.pcp_profile {
         m.pcp_profile = Some(std::collections::HashMap::new());
     }
+    m.irq_trace.clone_from(&o.irq_trace);
     if o.ltc_trace > 0 {
         m.set_ltc_trace(o.ltc_trace, &o.ltc_trace_only);
     }
@@ -576,7 +610,6 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
 /// Boot the firmware for `--steps`, then send each `--req` as a UDS request on the
 /// engine diagnostic identifiers and print the answers.
 fn uds(args: &[String]) -> Result<(), String> {
-    use bridge::{IsoTp, Uds};
     let o = opts(args)?;
     let (mut m, path, _, entry) = machine(&o)?;
     println!(
@@ -595,11 +628,17 @@ fn uds(args: &[String]) -> Result<(), String> {
     if t.stop != session::Stop::Budget {
         return Err(format!("boot stopped early: {:?}", t.stop));
     }
+    send_requests(&mut m, &o.reqs)
+}
+
+/// Send each UDS request to the engine ECU on the CAN bus and print the replies.
+fn send_requests(m: &mut Machine, reqs: &[Vec<u8>]) -> Result<(), String> {
+    use bridge::{IsoTp, Uds};
     let uds = Uds {
         tp: IsoTp::engine(),
     };
-    let mut port = session::Port::new(&mut m);
-    for req in &o.reqs {
+    let mut port = session::Port::new(m);
+    for req in reqs {
         let before = port.steps;
         let hex = |b: &[u8]| {
             b.iter()
@@ -902,6 +941,16 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("  gpta{u} output rises: {}", v.join(" "));
         }
     }
+    if !o.irq_trace.is_empty() {
+        println!(
+            "  irq log (cycle, cpu prio / pcp channel, node), first {}:",
+            m.irq_log.len()
+        );
+        for &(at, pcp, n, src) in &m.irq_log {
+            let who = if pcp { "pcp ch" } else { "cpu prio" };
+            println!("    {at:>12} {who} {n:>2} {src:#010x}");
+        }
+    }
     if !m.interrupts.is_empty() {
         let v: Vec<String> = m
             .interrupts
@@ -951,7 +1000,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("    {p:#010x}+64K  {n:>6} addr  r{r:<8} w{w}");
         }
     }
-    Ok(())
+    send_requests(&mut m, &o.reqs)
 }
 
 /// `U.IN[,U.IN]@RPM`: crank line, optional cam line, speed.
@@ -977,6 +1026,35 @@ fn parse_wheel(v: &str) -> Result<tc1797::gpta_io::Wheel, String> {
     let mut w = tc1797::gpta_io::Wheel::new(crank, cam, rpm);
     w.pulse = pulse_us.map(|us| (us * 180.0) as u64);
     Ok(w)
+}
+
+/// `U.K>[~]U.IN@A_US,B_US`: LTC K of unit U echoed onto input line IN (inverted with `~`).
+/// Following (`pulse` false), its rising edges come A and falling edges B microseconds
+/// late; pulsing, it dips for B microseconds A after each output change.
+fn parse_echo(v: &str, pulse: bool) -> Result<tc1797::gpta_io::Echo, String> {
+    let bad = || format!("{v:?}: expected U.K>[~]U.IN@US,US, e.g. 0.5>0.12@100,5");
+    let pair = |s: &str| -> Result<(usize, u8), String> {
+        let (u, n) = s.split_once('.').ok_or_else(bad)?;
+        let (u, n): (usize, u8) = (u.parse().map_err(|_| bad())?, n.parse().map_err(|_| bad())?);
+        if u > 2 || n > 63 {
+            return Err(bad());
+        }
+        Ok((u, n))
+    };
+    let (from, rest) = v.split_once('>').ok_or_else(bad)?;
+    let (to, delays) = rest.split_once('@').ok_or_else(bad)?;
+    let (invert, to) = match to.strip_prefix('~') {
+        Some(t) => (true, t),
+        None => (false, to),
+    };
+    let (rise, fall) = delays.split_once(',').ok_or_else(bad)?;
+    let us = |s: &str| s.parse::<f64>().map_err(|_| bad());
+    let (from, to, a, b) = (pair(from)?, pair(to)?, us(rise)?, us(fall)?);
+    Ok(if pulse {
+        tc1797::gpta_io::Echo::pulse(from, to, invert, a, b)
+    } else {
+        tc1797::gpta_io::Echo::follow(from, to, invert, a, b)
+    })
 }
 
 fn load_a2l(o: &Opts) -> Result<Option<a2l::A2l>, String> {
