@@ -55,6 +55,7 @@ dependencies = [
  "a2l",
  "board",
  "bridge",
+ "engine",
  "session",
  "tc1797",
  "tricore",

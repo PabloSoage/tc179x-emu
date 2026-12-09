@@ -310,9 +310,31 @@ impl Machine {
         self.regs.add_echo(e);
     }
 
-    /// Change the wheel generator's speed.
+    /// Change the wheel generator's speed, from its next crank edge on.
     pub fn set_rpm(&mut self, rpm: f64) {
         self.regs.set_rpm(rpm);
+    }
+
+    /// The wheel generator's speed now, if one is attached.
+    #[must_use]
+    pub fn wheel_rpm(&self) -> Option<f64> {
+        self.regs.wheel_rpm()
+    }
+
+    /// Measure the pulses of an LTC output; returns the probe's index.
+    pub fn add_probe(&mut self, p: crate::gpta_io::Probe) -> usize {
+        self.regs.add_probe(p)
+    }
+
+    /// Pulses measured since the last call: (probe, CPU cycle it ended, width in cycles).
+    pub fn take_pulses(&mut self) -> Vec<(usize, u64, u64)> {
+        self.regs.take_pulses()
+    }
+
+    /// CPU clock cycles run so far.
+    #[must_use]
+    pub fn cycles(&self) -> u64 {
+        self.regs.now
     }
 
     /// GPTA activity per unit: (LTC events, GTC captures, GPTA service request flags).

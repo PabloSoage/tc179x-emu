@@ -47,6 +47,33 @@ pub struct Echo {
     pub kind: EchoKind,
 }
 
+/// Measures the pulses of an LTC output, as a load on the board that only sees how long
+/// it is driven (an injector stage: energizing time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Probe {
+    /// Unit and LTC whose output is watched.
+    pub from: (usize, u8),
+    /// The output is active low (the pulse is its low phase).
+    pub active_low: bool,
+    /// Cycle the pulse in progress began.
+    start: Option<u64>,
+}
+
+impl Probe {
+    /// A probe on LTC `from`, its pulses being the low phases if `active_low`.
+    #[must_use]
+    pub fn new(from: (usize, u8), active_low: bool) -> Self {
+        Self {
+            from,
+            active_low,
+            start: None,
+        }
+    }
+}
+
+/// Pulses kept for the host before the oldest are dropped.
+const PULSES_MAX: usize = 4096;
+
 /// How an [`Echo`]'s input line answers its output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EchoKind {
@@ -241,6 +268,8 @@ pub struct Wheel {
     t0: u64,
     /// Next cam edge, when the cam has its own edge list.
     cam_next: u64,
+    /// Speed to take at the next crank edge ([`Regs::set_rpm`]).
+    rpm_next: Option<f64>,
 }
 
 impl Wheel {
@@ -262,6 +291,7 @@ impl Wheel {
             next: 0,
             t0: 0,
             cam_next: u64::MAX,
+            rpm_next: None,
         }
     }
 
@@ -461,6 +491,34 @@ impl Regs {
         }
     }
 
+    /// LTC `k` of unit `u` drove its output to `level`: time the probes' pulses.
+    pub(crate) fn probe_output(&mut self, u: usize, k: usize, level: bool) {
+        let now = self.now;
+        for (i, p) in self.gpta.probes.iter_mut().enumerate() {
+            if p.from != (u, k as u8) {
+                continue;
+            }
+            if level != p.active_low {
+                p.start = Some(now);
+            } else if let Some(s) = p.start.take() {
+                if self.gpta.pulses.len() < PULSES_MAX {
+                    self.gpta.pulses.push((i, now, now - s));
+                }
+            }
+        }
+    }
+
+    /// Attach a probe; it returns its index in the pulses [`Regs::take_pulses`] gives.
+    pub fn add_probe(&mut self, p: Probe) -> usize {
+        self.gpta.probes.push(p);
+        self.gpta.probes.len() - 1
+    }
+
+    /// The pulses measured since the last call: (probe, cycle it ended, width in cycles).
+    pub fn take_pulses(&mut self) -> Vec<(usize, u64, u64)> {
+        std::mem::take(&mut self.gpta.pulses)
+    }
+
     /// Attach an echo; its input line takes the level the output has now.
     pub fn add_echo(&mut self, e: Echo) {
         let out = self.gpta.units[e.from.0].ltc_out(usize::from(e.from.1));
@@ -504,6 +562,16 @@ impl Regs {
                     w.pos = (w.pos + 1) % (4 * w.teeth);
                     if w.pos == 0 {
                         w.t0 = at;
+                        if own_cam {
+                            w.cam_next = w.next_cam_edge(at);
+                        }
+                    }
+                    if let Some(r) = w.rpm_next.take() {
+                        // New speed from this edge on: keep the angle, move the cycle start
+                        // so that angle and time agree at the new speed.
+                        w.rpm = r;
+                        let angle = f64::from(w.pos) * 360.0 / f64::from(2 * w.teeth);
+                        w.t0 = at.saturating_sub((angle * w.cycles_per_degree()) as u64);
                         if own_cam {
                             w.cam_next = w.next_cam_edge(at);
                         }
@@ -920,17 +988,56 @@ impl Regs {
         self.gpta.due = self.now;
     }
 
-    /// Change the wheel's speed.
+    /// Change the wheel's speed, from its next crank edge on (angle kept).
     pub fn set_rpm(&mut self, rpm: f64) {
         if let Some(w) = &mut self.gpta.wheel {
-            w.rpm = rpm;
+            w.rpm_next = Some(rpm);
         }
+    }
+
+    /// The wheel's speed now (rpm), if one is attached.
+    #[must_use]
+    pub fn wheel_rpm(&self) -> Option<f64> {
+        self.gpta.wheel.map(|w| w.rpm)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A speed change takes effect at the next crank edge, the teeth then come at the new
+    /// rate, and the own-edge cam keeps its angle (its next edge is where the new speed
+    /// puts it, not where the old one would have).
+    #[test]
+    fn wheel_changes_speed_at_a_crank_edge_keeping_the_angle() {
+        let mut r = Regs::default();
+        let mut w = Wheel::new((0, 8), Some((0, 2)), 1000.0);
+        let mut e = [0.0; 16];
+        e[0] = 90.0;
+        w.cam_edges = Some((e, 1));
+        r.set_wheel(Some(w));
+        // Run 10 half teeth at 1000 rpm (90 000 cycles each).
+        while r.gpta.wheel.unwrap().pos < 10 {
+            r.now = r.gpta.wheel.unwrap().next;
+            r.gpta_io_tick();
+        }
+        r.set_rpm(2000.0);
+        let at = r.gpta.wheel.unwrap().next;
+        r.now = at;
+        r.gpta_io_tick();
+        let w = r.gpta.wheel.unwrap();
+        assert_eq!(w.rpm, 2000.0);
+        assert_eq!(w.next - at, 45_000, "half tooth at 2000 rpm");
+        // Edge 11 is at 33°; the cam edge at 90° is 57° on, at 2000 rpm.
+        let cpd = w.cycles_per_degree();
+        let expect = at + (57.0 * cpd).round() as u64;
+        assert!(
+            w.cam_next.abs_diff(expect) <= 1,
+            "{} vs {expect}",
+            w.cam_next
+        );
+    }
 
     #[test]
     fn wheel_has_58_teeth_and_a_gap_per_revolution() {

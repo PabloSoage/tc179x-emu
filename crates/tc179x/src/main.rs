@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ...]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ...]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -157,6 +157,10 @@ struct Opts {
     wheel: Option<tc1797::gpta_io::Wheel>,
     /// LTC outputs echoed onto input lines by a board part.
     echoes: Vec<tc1797::gpta_io::Echo>,
+    /// Injector outputs (unit, LTC; active low) driving the closed-loop engine model.
+    engine: Vec<(usize, u8)>,
+    /// The engine model's figures.
+    engine_params: engine::Params,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -206,6 +210,8 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         sample: 0,
         wheel: None,
         echoes: Vec::new(),
+        engine: Vec::new(),
+        engine_params: engine::Params::default(),
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
@@ -332,6 +338,23 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .next()
                     .ok_or("--echo needs U.K>[~]U.IN@RISE_US,FALL_US")?;
                 o.echoes.push(parse_echo(v, false)?);
+            }
+            "--engine" => {
+                let v = it.next().ok_or("--engine needs U.K[,U.K...]")?;
+                for s in v.split(',') {
+                    let bad = || format!("--engine {s:?}: expected U.K, e.g. 0.5");
+                    let (u, k) = s.split_once('.').ok_or_else(bad)?;
+                    let (u, k): (usize, u8) =
+                        (u.parse().map_err(|_| bad())?, k.parse().map_err(|_| bad())?);
+                    if u > 2 || k > 63 {
+                        return Err(bad());
+                    }
+                    o.engine.push((u, k));
+                }
+            }
+            "--engine-param" => {
+                let v = it.next().ok_or("--engine-param needs key=value")?;
+                o.engine_params.set(v)?;
             }
             "--echo-pulse" => {
                 let v = it
@@ -634,6 +657,29 @@ fn uds(args: &[String]) -> Result<(), String> {
     send_requests(&mut m, &o.reqs)
 }
 
+/// CPU clock of the TC1797, Hz (the emulator counts one cycle per `now`).
+const F_CPU: f64 = 180.0e6;
+
+/// Bring the engine model up to the machine's clock: friction and load between the
+/// injections, each injection's work when its pulse ended; then set the wheel's speed.
+fn step_engine(m: &mut Machine, e: &mut engine::Engine, at: &mut u64) {
+    let mut pulses = m.take_pulses();
+    pulses.sort_by_key(|p| p.1);
+    for (_, end, width) in pulses {
+        if end > *at {
+            e.run((end - *at) as f64 / F_CPU);
+            *at = end;
+        }
+        e.inject(width as f64 * 1e6 / F_CPU);
+    }
+    let now = m.cycles();
+    if now > *at {
+        e.run((now - *at) as f64 / F_CPU);
+        *at = now;
+    }
+    m.set_rpm(e.rpm());
+}
+
 /// Send each UDS request to the engine ECU on the CAN bus and print the replies.
 fn send_requests(m: &mut Machine, reqs: &[Vec<u8>]) -> Result<(), String> {
     use bridge::{IsoTp, Uds};
@@ -698,11 +744,22 @@ fn boot(args: &[String]) -> Result<(), String> {
     let sampling = o.sample > 0 && !shown.is_empty();
     // Hold needs the bytes re-pinned periodically, sampling needs the run cut at each
     // sample: the window is the shorter of the two, and samples print when they come due.
-    let window = match (sampling, o.hold.is_empty()) {
-        (true, true) => o.sample,
-        (true, false) => o.sample.min(HOLD_WINDOW),
-        (false, false) => HOLD_WINDOW,
-        (false, true) => 0,
+    // The engine model also needs the run cut regularly, to follow the injections.
+    let windowed = !o.hold.is_empty() || !o.engine.is_empty();
+    let window = match (sampling, windowed) {
+        (true, false) => o.sample,
+        (true, true) => o.sample.min(HOLD_WINDOW),
+        (false, true) => HOLD_WINDOW,
+        (false, false) => 0,
+    };
+    let mut eng = if o.engine.is_empty() {
+        None
+    } else {
+        for &(u, k) in &o.engine {
+            m.add_probe(tc1797::gpta_io::Probe::new((u, k), true));
+        }
+        let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
+        Some((engine::Engine::new(o.engine_params, rpm), m.cycles()))
     };
     let mut next_sample = o.sample;
     let t = if window > 0 {
@@ -717,15 +774,21 @@ fn boot(args: &[String]) -> Result<(), String> {
             }
             let t = run(&mut m, chunk);
             done += t.steps;
+            if let Some((e, at)) = &mut eng {
+                step_engine(&mut m, e, at);
+            }
             for &(pc, n) in &t.profile {
                 *prof.entry(pc).or_default() += n;
             }
             if sampling && done >= next_sample {
                 next_sample += o.sample;
-                let vals: Vec<String> = shown
+                let mut vals: Vec<String> = shown
                     .iter()
                     .map(|v| format!("{}={}", v.name, show_value(&m, a2l.as_ref(), v)))
                     .collect();
+                if let Some((e, _)) = &eng {
+                    vals.insert(0, format!("rpm={:.0}", e.rpm()));
+                }
                 println!("  @{done:>11}  {}", vals.join("  "));
             }
             if done >= o.steps || !matches!(t.stop, session::Stop::Budget) {
@@ -742,6 +805,16 @@ fn boot(args: &[String]) -> Result<(), String> {
         run(&mut m, o.steps)
     };
     println!("boot: {} instruction(s); stopped: {:?}", t.steps, t.stop);
+    if let Some((e, _)) = &eng {
+        println!(
+            "  engine: {:.0} rpm, {} injection(s), {:.1} mg of fuel ({:.2} mg each), friction {:.1} N·m",
+            e.rpm(),
+            e.injections,
+            e.fuel_mg,
+            e.fuel_mg / e.injections.max(1) as f64,
+            e.friction_nm()
+        );
+    }
     if !shown.is_empty() {
         println!("  a2l variables:");
         for v in &shown {

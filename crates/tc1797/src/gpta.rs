@@ -412,6 +412,10 @@ pub struct Gpta {
     pub(crate) echoes: Vec<crate::gpta_io::Echo>,
     /// Input line changes the echoes have scheduled: (cycle, unit, line, level).
     pub(crate) echo_pending: Vec<(u64, usize, u8, bool)>,
+    /// LTC outputs whose pulses are measured ([`crate::gpta_io::Probe`]).
+    pub(crate) probes: Vec<crate::gpta_io::Probe>,
+    /// Measured pulses not yet taken: (probe index, cycle the pulse ended, width in cycles).
+    pub(crate) pulses: Vec<(usize, u64, u64)>,
     /// The last [`Gpta::ltc_trace_cap`] LTC output changes: (CPU cycle, unit, cell, level).
     pub ltc_trace: std::collections::VecDeque<(u64, u8, u8, bool)>,
     /// How many output changes [`Gpta::ltc_trace`] keeps (0: no trace).
@@ -431,6 +435,8 @@ impl Default for Gpta {
             wheel: None,
             echoes: Vec::new(),
             echo_pending: Vec::new(),
+            probes: Vec::new(),
+            pulses: Vec::new(),
             ltc_trace: std::collections::VecDeque::new(),
             ltc_trace_cap: 0,
             ltc_trace_only: Vec::new(),
@@ -625,6 +631,7 @@ impl Regs {
                 .push_back((self.now, u as u8, k as u8, level));
         }
         self.echo_output(u, k, level);
+        self.probe_output(u, k, level);
         if u != 0 || self.word_u32(BASES[0] + MRACTL) & 1 == 0 {
             return; // trigger lines are GPTA0's; MAEN off holds them low
         }
