@@ -505,9 +505,10 @@ impl Regs {
         kn.results[res] = code | ((r.src as u32) << 20) | ((r.ch as u32) << 24);
         kn.vfr |= 1 << res;
         kn.conversions += 1;
-        // Result event.
+        // Result event: the flag is set on every new result; RCRx.IEN only gates the
+        // service request (Figure 23-18, p. 2277).
+        self.adc.kernels[k].evfr |= 1 << res;
         if self.adc_word(k, reg::RCR0 + 4 * res as u32) & (1 << 4) != 0 {
-            self.adc.kernels[k].evfr |= 1 << res;
             let np = self.adc_word(k, reg::REVNPR0 + 4 * (res as u32 / 8));
             let line = ((np >> (4 * (res % 8))) & 7) as u8;
             self.adc_sr(k, line);
@@ -606,5 +607,23 @@ mod tests {
         assert_eq!(r.adc.kernels[2].conversions, 1);
         // 10-bit default: the two LSBs of the 12-bit code are dropped.
         assert_eq!(r.adc.kernels[2].results[0] & 0xfff, 819 & 0xffc);
+    }
+
+    /// Every new result sets EVFR.FRx; RCRx.IEN only gates the service request. The
+    /// EDC17CP44 polls FR13 of ADC2 with IEN clear.
+    #[test]
+    fn result_flag_is_set_without_the_interrupt_enable() {
+        let mut r = Regs::default();
+        let b = ADC_BASES[2];
+        w32(&mut r, b + reg::GLOBCTR, 0x300);
+        w32(&mut r, b + reg::ASENR, 0x10); // slot 4
+        w32(&mut r, b + reg::CHCTR0 + 13 * 4, 0xd000); // CH13 → RESR13
+        w32(&mut r, b + 0xC0, 0x1); // QMR4: ENGT=01
+        w32(&mut r, b + 0xCC, 0x4d); // QINR4: CH13, ENSI
+        run(&mut r, CONV_CYCLES + 2);
+        assert_eq!(r.adc.kernels[2].conversions, 1);
+        assert_ne!(r32(&mut r, b + reg::EVFR) & (1 << 13), 0, "FR13");
+        w32(&mut r, b + reg::EVFCR, 1 << 13);
+        assert_eq!(r32(&mut r, b + reg::EVFR) & (1 << 13), 0, "cleared");
     }
 }
