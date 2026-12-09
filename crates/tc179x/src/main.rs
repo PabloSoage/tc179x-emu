@@ -860,7 +860,7 @@ fn boot(args: &[String]) -> Result<(), String> {
                 .iter()
                 .map(|(k, ctr, inp, div)| format!("{k:02}:ctr={ctr:04x},in={inp:02x},div={div}"))
                 .collect();
-            println!("  gpta{u} timers: {}", v.join(" "));
+            println!("  gpta{u} cells: {}", v.join(" "));
         }
         println!(
             "  ltc output changes (cycle unit.cell level, last {}):",

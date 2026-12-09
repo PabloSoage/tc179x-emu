@@ -18,7 +18,8 @@
 //! LTCA2's CLK1 is GPTA0's.
 //!
 //! `[SUP]`: only clock-bus inputs drive timers (port, GTC and PDL inputs are not modelled
-//! yet, so such timers stand still); LTC capture mode is not modelled (GTCs, global
+//! yet, so such timers stand still); capture cells listen to IN lines and GTC outputs
+//! only (edge mode, no output-mode lines upwards); GTCs, global
 //! timers, DCM, FPC and PLL are, in `gpta_io`); output-mode (M) lines propagate only from a timer to the compare
 //! cells it feeds; a disabled compare cell passes its upper neighbour's event down like an
 //! inactive one; the ADC trigger lines `TRIGxx` are those of GPTA0. LTCA2 counts the
@@ -279,18 +280,45 @@ impl Unit {
         (self.mra.get(idx).copied().unwrap_or(0) >> (8 * (n % 4))) & 0xff
     }
 
-    /// The timer cells: (cell, LTCCTR, LIMCR input byte, f_GPTA ticks per pulse or 0).
+    /// The signal on cell `k`'s input line (GPTA0/1; LTCA2's inputs are not decoded).
+    /// LIMG groups of LTC group g (Figure 22-77): 0 = IOG g (IN 8g..), 1 = IOG g+4
+    /// (IN 32+8g..), 2 = GTC group g, 3 = clock bus, 4 = PDL/INT. `[SUP]` LTC groups
+    /// 4..7 take GTC group g − 4 and I/O groups wrap modulo 8.
+    pub(crate) fn ltc_source(&self, k: usize) -> Option<crate::gpta_io::Source> {
+        use crate::gpta_io::Source;
+        if self.ltca {
+            return None;
+        }
+        let byte = self.input_byte(k);
+        if byte & 0x80 == 0 {
+            return None;
+        }
+        let (g, line) = ((k / 8) as u8, (byte & 7) as u8);
+        match (byte >> 4) & 7 {
+            0 => Some(Source::In((8 * g + line) % 64)),
+            1 => Some(Source::In((8 * ((g + 4) % 8) + line) % 64)),
+            2 => Some(Source::Gtc(8 * (g % 4) + line)),
+            _ => None,
+        }
+    }
+
+    /// The configured cells: (cell, LTCCTR, LIMCR input byte, f_GPTA ticks per pulse for
+    /// a timer, else 0).
     #[must_use]
     pub fn timers(&self, ckbctr: u32) -> Vec<(usize, u32, u32, u64)> {
         let ltcpre = 1u64 << ((ckbctr >> 18) & 7);
         (0..CELLS)
-            .filter(|&j| is_timer(self.ctr[j]))
+            .filter(|&j| self.ctr[j] != 0)
             .map(|j| {
                 (
                     j,
                     self.ctr[j],
                     self.input_byte(j),
-                    self.input_div(j, ckbctr, ltcpre),
+                    if is_timer(self.ctr[j]) {
+                        self.input_div(j, ckbctr, ltcpre)
+                    } else {
+                        0
+                    },
                 )
             })
             .collect()
@@ -450,6 +478,49 @@ impl Regs {
             _ => ticks.checked_div(div).unwrap_or(0),
         });
         self.gpta.due = self.now;
+    }
+
+    /// An edge of `level` on `src` in unit `u`: capture-mode LTCs listening to it copy
+    /// the value of the timer below them (their YI bus) into XR, flag the event, raise
+    /// SQT with REN, act on their output (OCM) and, with OSM, disable themselves
+    /// (§22.3.3.3, Capture Mode, p. 1934). Edge-sensitive input only (RED/FED); output-
+    /// mode lines to the cells above are not driven `[SUP]`.
+    pub(crate) fn ltc_capture_edge(&mut self, u: usize, src: crate::gpta_io::Source, level: bool) {
+        for k in 0..CELLS {
+            let ctr = self.gpta.units[u].ctr[k];
+            if mode(ctr) != 0 || ctr & 0x100 != 0 || !self.gpta.units[u].ltc[k].cen {
+                continue;
+            }
+            if ctr & if level { 0x10 } else { 0x20 } == 0 {
+                continue;
+            }
+            if self.gpta.units[u].ltc_source(k) != Some(src) {
+                continue;
+            }
+            let timer = self.gpta.units[u]
+                .chains
+                .iter()
+                .find(|c| c.timer < k && k < c.end)
+                .map(|c| c.timer);
+            let y = match timer {
+                Some(j) if k > 0 => self.gpta_x(u, j) as u16,
+                _ => 0,
+            };
+            let unit = &mut self.gpta.units[u];
+            unit.ltc[k].x = y;
+            unit.events += 1;
+            if ctr & 4 != 0 {
+                unit.ltc[k].cen = false;
+            }
+            let change = unit.set_out(k, (ctr >> 11) & 3);
+            if ctr & 8 != 0 {
+                unit.sqt |= 1 << k;
+                self.set_srr(BASES[u] + 0x7FC - 4 * (22 + k as u32 / 4), true);
+            }
+            if let Some(v) = change {
+                self.gpta_output(u, k, v);
+            }
+        }
     }
 
     /// The unit whose PLL drives clock bus line CLK1 of unit `u` (LTCA2 takes GPTA0's
@@ -788,6 +859,40 @@ mod tests {
         assert_eq!(u.mra[0], 0x1000);
         assert_eq!(u.trig_source(16), Some(1));
         assert_eq!(u.input_div(0, 0, 1), 1);
+    }
+
+    /// A capture cell copies the timer below it on the selected edge of its input, and
+    /// with OSM only once.
+    #[test]
+    fn capture_cell_latches_its_timer_on_the_input_edge() {
+        let mut r = Regs::default();
+        let b = BASES[0];
+        w32(&mut r, b + FDR, 0x80e4);
+        let mut mra = [0u32; MRA_WORDS];
+        mra[31 + 2 * 7] = 0x0000_81b0; // LIMCRL0: LTC00 <- CLK0, LTC01 <- IN1
+        w32(&mut r, b + MRACTL, 2);
+        for w in mra {
+            w32(&mut r, b + MRADIN, w);
+        }
+        w32(&mut r, b + MRACTL, 1);
+        w32(&mut r, b + LTC_CTR, 0x0102); // LTC00 free-running, level mode
+        w32(&mut r, b + LTC_CTR + 8, 0x001c); // LTC01 capture, rising, REN, OSM
+        for _ in 0..1000 {
+            r.now += 1;
+            r.tick();
+        }
+        r.gpta_input(0, 1, true);
+        let first = r.gpta_x(0, 1);
+        let t = r.gpta_x(0, 0);
+        assert!(first > 0 && first <= t, "captured {first}, timer {t}");
+        assert_ne!(r.gpta.units[0].sqt & 2, 0, "SQT01");
+        r.gpta_input(0, 1, false);
+        for _ in 0..1000 {
+            r.now += 1;
+            r.tick();
+        }
+        r.gpta_input(0, 1, true);
+        assert_eq!(r.gpta_x(0, 1), first, "one shot");
     }
 
     /// A timer on CLK1 counts the PLL's microticks: 3 every 13 f_GPTA clocks here.

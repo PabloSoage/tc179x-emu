@@ -42,11 +42,13 @@ const SRNR: u32 = 0x30;
 
 /// A signal source inside a unit that cells can listen to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
+pub(crate) enum Source {
     /// Input line INn.
     In(u8),
     /// Level output of FPCk.
     Fpc(u8),
+    /// Output of GTCk.
+    Gtc(u8),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -318,6 +320,8 @@ impl Regs {
                 self.gtc_capture(u, g, level);
             }
         }
+        // LTCs capturing it.
+        self.ltc_capture_edge(u, src, level);
         // DCMs fed by FPC0/2/3/5 (PDL in feed-through).
         if let Source::Fpc(k) = src {
             let pdl = self.gw(u, PDLCTR);
@@ -424,16 +428,21 @@ impl Regs {
         }
         let ocm = (ctr >> 11) & 3;
         let o = &mut io.gtc[g].out;
+        let old = *o;
         *o = match ocm {
             1 => !*o,
             2 => false,
             3 => true,
             _ => *o,
         };
+        let new = *o;
         if ctr & 8 != 0 {
             let redirect = g % 2 == 1 && self.gw(u, SRNR) >> (g / 2) & 1 != 0;
             let y = if redirect { 22 + g / 2 } else { 6 + g / 2 };
             self.gpta_sr(u, y);
+        }
+        if new != old {
+            self.gpta_edge(u, Source::Gtc(g as u8), new);
         }
     }
 
