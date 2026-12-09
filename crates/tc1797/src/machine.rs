@@ -139,6 +139,13 @@ pub enum QuietEnd {
 const PAGE_SLOW: u8 = 0;
 const PAGE_FLASH: u8 = 1;
 
+/// Whether the core went from `pc` to `next` other than by falling through to the next
+/// instruction in the same 64 KB page: only then can it have left fetchable memory.
+#[inline]
+fn left_line(pc: u32, next: u32) -> bool {
+    next.wrapping_sub(pc) > 4 || (next ^ pc) >> 16 != 0
+}
+
 fn build_pages(rams: &[Ram]) -> Box<[u8; 1 << 16]> {
     let mut p = Box::new([PAGE_SLOW; 1 << 16]);
     let mut mark = |start: u32, len: u32, k: u8| {
@@ -602,7 +609,7 @@ impl Machine {
                     n += 1;
                     let stop = match r {
                         Ok(Event::Ran) if cpu.pc == pc => Some(QuietEnd::SelfLoop(pc)),
-                        Ok(Event::Ran) if !self.is_fetchable(cpu.pc) => {
+                        Ok(Event::Ran) if left_line(pc, cpu.pc) && !self.is_fetchable(cpu.pc) => {
                             Some(QuietEnd::Wild(pc, cpu.pc))
                         }
                         Ok(Event::Ran) => None,
@@ -636,7 +643,7 @@ impl Machine {
                     if cpu.pc == pc {
                         break QuietEnd::SelfLoop(pc);
                     }
-                    if !self.is_fetchable(cpu.pc) {
+                    if left_line(pc, cpu.pc) && !self.is_fetchable(cpu.pc) {
                         break QuietEnd::Wild(pc, cpu.pc);
                     }
                 }
