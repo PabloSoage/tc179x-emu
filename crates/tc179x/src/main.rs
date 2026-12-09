@@ -1013,6 +1013,16 @@ fn boot(args: &[String]) -> Result<(), String> {
                 .collect();
             println!("  gpta{u} cells: {}", v.join(" "));
         }
+        for (u, outs) in m.gpta_outputs().iter().enumerate() {
+            let v: Vec<String> = outs
+                .iter()
+                .map(|(o, c)| match c {
+                    tc1797::gpta::Cell::Ltc(k) => format!("OUT{o}<-LTC{k}"),
+                    tc1797::gpta::Cell::Gtc(k) => format!("OUT{o}<-GTC{k}"),
+                })
+                .collect();
+            println!("  gpta{u} outputs: {}", v.join(" "));
+        }
         println!(
             "  ltc output changes (cycle unit.cell level, last {}):",
             o.ltc_trace

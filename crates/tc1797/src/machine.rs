@@ -354,6 +354,13 @@ impl Machine {
         self.regs.gpta_timers()
     }
 
+    /// The output lines of GPTA0 and GPTA1 that a cell drives (see
+    /// [`crate::periph::Regs::gpta_outputs`]).
+    #[must_use]
+    pub fn gpta_outputs(&self) -> [Vec<(usize, crate::gpta::Cell)>; 2] {
+        self.regs.gpta_outputs()
+    }
+
     /// Keep the last `cap` LTC output changes ([`Machine::ltc_trace`]) of the cells in
     /// `only` (unit, cell), or of every cell if it is empty.
     pub fn set_ltc_trace(&mut self, cap: usize, only: &[(u8, u8)]) {

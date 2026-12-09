@@ -357,16 +357,39 @@ impl Unit {
         d
     }
 
-    /// The LTC whose output drives GPTA output line `out` (0–31), through OMCR.
+    /// The LTC whose output drives GPTA output line `out`, through OMCR.
     fn out_source(&self, out: usize) -> Option<usize> {
+        match self.out_cell(out)? {
+            Cell::Ltc(k) => Some(k),
+            Cell::Gtc(_) => None,
+        }
+    }
+
+    /// The OMCR byte (OMGn, OMLn) of output line `out` (0–111).
+    fn out_byte(&self, out: usize) -> u32 {
         let g = out / 8;
         let idx = if out % 8 < 4 { 3 } else { 2 } + 2 * (13 - g);
-        let byte = (self.mra[idx] >> (8 * (out % 4))) & 0x7f;
+        self.mra
+            .get(idx)
+            .map_or(0, |w| (w >> (8 * (out % 4))) & 0x7f)
+    }
+
+    /// The cell driving output line `out` (0–111: IOG0–6 are OUT0–55, OG0–6 OUT56–111)
+    /// through OMCRLg/OMCRHg (UM Table 22-12, p. 1971, and p. 2075): OMG0 is GTC group
+    /// g mod 4, OMG1 LTC group g mod 4, OMG2 LTC group g mod 4 + 4; bit OMGn[2] is
+    /// ignored.
+    pub(crate) fn out_cell(&self, out: usize) -> Option<Cell> {
+        if out >= 112 || self.mra.len() < 30 {
+            return None;
+        }
+        let byte = self.out_byte(out);
         let line = (byte & 7) as usize;
-        match (byte >> 4) & 7 {
-            1 => Some(8 * g + line),
-            2 => Some(32 + 8 * g + line),
-            _ => None, // GTC group or reserved
+        let q = (out / 8) % 4;
+        match (byte >> 4) & 3 {
+            0 => Some(Cell::Gtc(8 * q + line)),
+            1 => Some(Cell::Ltc(8 * q + line)),
+            2 => Some(Cell::Ltc(32 + 8 * q + line)),
+            _ => None, // reserved: forced low
         }
     }
 
@@ -382,6 +405,15 @@ impl Unit {
         let sel = ((otm >> (4 * n)) & 7) as usize;
         self.out_source(OUTS[grp][sel])
     }
+}
+
+/// A timer cell, as a source of an output line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    /// Global timer cell k.
+    Gtc(usize),
+    /// Local timer cell k.
+    Ltc(usize),
 }
 
 /// f_GPTA ticks per pulse of clock bus line `line` (0: no pulses modelled).
@@ -445,6 +477,18 @@ impl Default for Gpta {
 }
 
 impl Regs {
+    /// The output lines of each GPTA unit (0, 1) driven by a cell: (OUT line, cell).
+    #[must_use]
+    pub fn gpta_outputs(&self) -> [Vec<(usize, Cell)>; 2] {
+        let f = |u: usize| {
+            (0..112)
+                .filter_map(|o| self.gpta.units[u].out_cell(o).map(|c| (o, c)))
+                .filter(|&(o, _)| self.gpta.units[u].out_byte(o) != 0) // unprogrammed
+                .collect()
+        };
+        [f(0), f(1)]
+    }
+
     /// Every unit's timer cells (see [`Unit::timers`]).
     #[must_use]
     pub fn gpta_timers(&self) -> [Vec<(usize, u32, u32, u64)>; 3] {
@@ -986,5 +1030,21 @@ mod tests {
         assert_ne!(r.gpta.units[0].sqt & 2, 0, "SQT01 set by the compare");
         let src22 = BASES[0] + 0x7FC - 4 * 22;
         assert_eq!(r.word_u32(src22) & 0x2000, 0, "no request without REN");
+    }
+
+    /// I/O groups 4–6 and the output groups take the same cell groups as group g mod 4
+    /// (OMG1: LTC group, OMG2: LTC group + 4, OMG0: GTC group); OMGn[2] is ignored.
+    #[test]
+    fn output_groups_above_three_wrap_onto_the_cell_groups() {
+        let mut u = Unit {
+            mra: vec![0; MRA_WORDS],
+            ..Unit::default()
+        };
+        // OMCRL4 (OUT32–35) is FIFO word 3 + 2·(13 − 4).
+        u.mra[3 + 2 * 9] = 0x0000_5525; // OUT32: OMG2 line 5; OUT33: OMG 101b line 5
+        u.mra[2 + 2 * 10] = 0x0300_0000; // OMCRH3: OUT31 ← OMG0 line 3
+        assert_eq!(u.out_cell(32), Some(Cell::Ltc(37)));
+        assert_eq!(u.out_cell(33), Some(Cell::Ltc(5)));
+        assert_eq!(u.out_cell(31), Some(Cell::Gtc(27)));
     }
 }
