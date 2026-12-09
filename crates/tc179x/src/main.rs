@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -166,6 +166,9 @@ struct Opts {
     /// Engine quantities wired to ADC inputs (or, as a frequency, to GPTA input lines)
     /// through a sensor curve.
     engine_sensors: Vec<EngineSensor>,
+    /// The EGR valve motor's two legs, as the GPTA input lines their pins are read back
+    /// on: (opening leg, closing leg).
+    engine_egr: Option<[(usize, u8); 2]>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -219,6 +222,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         engine: Vec::new(),
         engine_params: engine::Params::default(),
         engine_sensors: Vec::new(),
+        engine_egr: None,
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
@@ -364,6 +368,23 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .next()
                     .ok_or("--engine-sensor needs QUANTITY=K.CH@PHYS:VOLTS,...")?;
                 o.engine_sensors.push(parse_engine_sensor(v, false)?);
+            }
+            "--engine-egr" => {
+                let v = it.next().ok_or("--engine-egr needs U.IN,U.IN")?;
+                let bad = || format!("--engine-egr {v:?}: expected U.IN,U.IN, e.g. 0.45,0.46");
+                let mut legs = [(0usize, 0u8); 2];
+                let parts: Vec<&str> = v.split(',').collect();
+                if parts.len() != 2 {
+                    return Err(bad());
+                }
+                for (leg, p) in legs.iter_mut().zip(parts) {
+                    let (u, l) = p.split_once('.').ok_or_else(bad)?;
+                    *leg = (u.parse().map_err(|_| bad())?, l.parse().map_err(|_| bad())?);
+                    if leg.0 > 1 || leg.1 > 55 {
+                        return Err(bad());
+                    }
+                }
+                o.engine_egr = Some(legs);
             }
             "--engine-freq" => {
                 let v = it
@@ -767,7 +788,18 @@ const F_CPU: f64 = 180.0e6;
 
 /// Bring the engine model up to the machine's clock: friction and load between the
 /// injections, each injection's work when its pulse ended; then set the wheel's speed.
-fn step_engine(m: &mut Machine, e: &mut engine::Engine, at: &mut u64, sensors: &[EngineSensor]) {
+fn step_engine(
+    m: &mut Machine,
+    e: &mut engine::Engine,
+    at: &mut u64,
+    sensors: &[EngineSensor],
+    egr: Option<[usize; 2]>,
+) {
+    if let Some([open, close]) = egr {
+        if let (Some(a), Some(b)) = (m.take_duty(open), m.take_duty(close)) {
+            e.set_egr_drive(a - b);
+        }
+    }
     let mut pulses = m.take_pulses();
     pulses.sort_by_key(|p| p.1);
     for (_, end, width) in pulses {
@@ -890,6 +922,9 @@ fn boot(args: &[String]) -> Result<(), String> {
         let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
         Some((engine::Engine::new(o.engine_params, rpm), m.cycles()))
     };
+    let egr = o
+        .engine_egr
+        .map(|legs| legs.map(|(u, line)| m.add_meter(u, line)));
     let mut next_sample = o.sample;
     let t = if window > 0 {
         let mut done = 0;
@@ -904,7 +939,7 @@ fn boot(args: &[String]) -> Result<(), String> {
             let t = run(&mut m, chunk);
             done += t.steps;
             if let Some((e, at)) = &mut eng {
-                step_engine(&mut m, e, at, &o.engine_sensors);
+                step_engine(&mut m, e, at, &o.engine_sensors, egr);
             }
             for &(pc, n) in &t.profile {
                 *prof.entry(pc).or_default() += n;

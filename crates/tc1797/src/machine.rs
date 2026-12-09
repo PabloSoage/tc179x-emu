@@ -356,6 +356,17 @@ impl Machine {
         self.regs.wheel_rpm()
     }
 
+    /// Measure the share of time GPTA unit `u`'s input line `line` stays high; returns the
+    /// meter's index (see [`crate::gpta_io::Meter`]).
+    pub fn add_meter(&mut self, u: usize, line: u8) -> usize {
+        self.regs.add_meter(u, line)
+    }
+
+    /// Share of time high of meter `i` since the last call.
+    pub fn take_duty(&mut self, i: usize) -> Option<f64> {
+        self.regs.take_duty(i)
+    }
+
     /// Measure the pulses of an LTC output; returns the probe's index.
     pub fn add_probe(&mut self, p: crate::gpta_io::Probe) -> usize {
         self.regs.add_probe(p)

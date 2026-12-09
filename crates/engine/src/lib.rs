@@ -61,9 +61,17 @@ pub struct Params {
     /// Volumetric efficiency: charge drawn per cycle over the swept volume at intake
     /// pressure and temperature.
     pub vol_eff: f64,
-    /// Share of the charge that is recirculated exhaust (0–1); the rest is fresh air,
-    /// the flow the air mass meter sees.
+    /// Share of the charge that is recirculated exhaust (0–1) with the EGR valve shut;
+    /// the rest is fresh air, the flow the air mass meter sees.
     pub egr_rate: f64,
+    /// Further share of recirculated exhaust with the EGR valve fully open.
+    pub egr_max: f64,
+    /// EGR valve: share of full drive its spring takes before it moves.
+    pub egr_preload: f64,
+    /// EGR valve: drive beyond the preload that opens it fully.
+    pub egr_gain: f64,
+    /// EGR valve: time constant of its position, s.
+    pub egr_tau: f64,
 }
 
 impl Default for Params {
@@ -91,6 +99,10 @@ impl Default for Params {
             exhaust_k_per_mgs: 0.30,
             vol_eff: 0.90,
             egr_rate: 0.0,
+            egr_max: 0.6,
+            egr_preload: 0.10,
+            egr_gain: 0.60,
+            egr_tau: 0.03,
         }
     }
 }
@@ -99,7 +111,7 @@ impl Params {
     /// Set one figure from `key=value`: `inertia`, `load`, `dead`, `mgus`, `jmg`,
     /// `fmep0`, `fmep1`, `fmep2`, `displacement`, `ambient`, `pambient`, `start`,
     /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `exhaust`, `voleff`,
-    /// `egr`.
+    /// `egr`, `egrmax`, `egrpreload`, `egrgain`, `egrtau`.
     ///
     /// # Errors
     /// An unknown key or a value that is not a number.
@@ -133,6 +145,10 @@ impl Params {
             "exhaust" => self.exhaust_k_per_mgs = v,
             "voleff" => self.vol_eff = v,
             "egr" => self.egr_rate = v.clamp(0.0, 1.0),
+            "egrmax" => self.egr_max = v.clamp(0.0, 1.0),
+            "egrpreload" => self.egr_preload = v,
+            "egrgain" => self.egr_gain = v,
+            "egrtau" => self.egr_tau = v,
             other => return Err(format!("unknown engine key {other:?}")),
         }
         Ok(())
@@ -157,6 +173,10 @@ pub struct Engine {
     /// Fuel burnt since the last [`Engine::run`], mg, and the fuel flow, mg/s (filtered).
     fuel_pending: f64,
     flow_mgs: f64,
+    /// EGR valve position (0 shut – 1 open) and the drive on its motor (−1..1, positive
+    /// opening).
+    egr_pos: f64,
+    egr_drive: f64,
 }
 
 impl Engine {
@@ -172,6 +192,8 @@ impl Engine {
             oil_c: p.start_c,
             fuel_pending: 0.0,
             flow_mgs: 0.0,
+            egr_pos: 0.0,
+            egr_drive: 0.0,
         }
     }
 
@@ -194,6 +216,7 @@ impl Engine {
             "ambient_c" => p.ambient_c,
             "fuel_mgs" => self.flow_mgs,
             "air_kgh" => self.air_kgh(),
+            "egr_pos" => self.egr_pos * 100.0,
             "battery_v" => {
                 if self.rpm() > 400.0 {
                     14.0
@@ -206,7 +229,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 13] = [
+    pub const QUANTITIES: [&'static str; 14] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -220,7 +243,20 @@ impl Engine {
         "fuel_mgs",
         "battery_v",
         "air_kgh",
+        "egr_pos",
     ];
+
+    /// Set the drive on the EGR valve's motor: the mean voltage across it over the
+    /// supply, −1..1, positive opening.
+    pub fn set_egr_drive(&mut self, d: f64) {
+        self.egr_drive = d.clamp(-1.0, 1.0);
+    }
+
+    /// Share of the charge that is recirculated exhaust now.
+    #[must_use]
+    pub fn egr_share(&self) -> f64 {
+        (self.p.egr_rate + self.p.egr_max * self.egr_pos).clamp(0.0, 0.95)
+    }
 
     /// Fresh air drawn in, kg/h: the swept volume every second revolution at the
     /// intake's density (boost pressure, charge air temperature), times the volumetric
@@ -232,7 +268,7 @@ impl Engine {
         let t = self.quantity("charge_air_c").unwrap_or(p.ambient_c) + 273.15;
         let rho = pa / (287.05 * t);
         let m3s = p.displacement * self.rpm() / 120.0 * p.vol_eff;
-        m3s * rho * (1.0 - p.egr_rate) * 3600.0
+        m3s * rho * (1.0 - self.egr_share()) * 3600.0
     }
 
     /// Speed, rpm.
@@ -285,6 +321,10 @@ impl Engine {
         }
         self.coolant_c += (heat_w - loss) / p.heat_cap * dt;
         self.oil_c += (self.coolant_c - self.oil_c) * (dt / 120.0).min(1.0);
+        // EGR valve: a motor against a spring; drive beyond the preload sets where it
+        // settles, reached with a first-order lag.
+        let to = ((self.egr_drive - p.egr_preload) / p.egr_gain.max(1e-6)).clamp(0.0, 1.0);
+        self.egr_pos += (to - self.egr_pos) * (dt / p.egr_tau.max(1e-6)).min(1.0);
         if self.omega <= 0.0 {
             return;
         }
@@ -376,6 +416,31 @@ mod tests {
         p.egr_rate = 0.5;
         let half = Engine::new(p, 1000.0).air_kgh();
         assert!((half - a / 2.0).abs() < 0.01, "{half} kg/h");
+    }
+
+    /// The EGR valve stays shut below its spring's preload and against a closing drive,
+    /// settles part open in between, and opening it takes fresh air away.
+    #[test]
+    fn egr_valve_follows_its_drive_against_the_spring() {
+        let p = Params::default();
+        let mut e = Engine::new(p, 1000.0);
+        let shut = e.air_kgh();
+        e.set_egr_drive(-0.13);
+        e.run(1.0);
+        assert_eq!(e.quantity("egr_pos"), Some(0.0));
+        e.set_egr_drive(p.egr_preload + p.egr_gain / 2.0);
+        e.run(1.0);
+        let pos = e.quantity("egr_pos").unwrap();
+        assert!((pos - 50.0).abs() < 0.1, "{pos} %");
+        // Unfuelled, the engine ran down meanwhile: compare the shares, and the air of a
+        // fresh engine at the starting speed with that share.
+        let share = e.egr_share();
+        assert!((share - p.egr_max / 2.0).abs() < 0.001, "{share}");
+        let mut q = p;
+        q.egr_rate = share;
+        let a = Engine::new(q, 1000.0).air_kgh();
+        let want = shut * (1.0 - share);
+        assert!((a - want).abs() < 0.01, "{a} kg/h, want {want}");
     }
 
     #[test]

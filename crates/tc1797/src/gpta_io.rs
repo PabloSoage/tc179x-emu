@@ -248,6 +248,20 @@ pub struct Tone {
     pub level: bool,
 }
 
+/// The share of time an input line spends high: the mean voltage a load sees on an
+/// output pin (an H-bridge leg, a PWM-driven valve), read back on the line it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Meter {
+    /// Unit and input line.
+    pub on: (usize, u8),
+    /// CPU cycles spent high since `since`, up to `rose` when the line is high now.
+    high: u64,
+    /// Start of the measuring window.
+    since: u64,
+    /// When the line last went high (valid while it is high).
+    rose: u64,
+}
+
 /// A crank wheel with missing teeth and a cam signal, driven into GPTA input lines.
 #[derive(Clone, Copy, Debug)]
 pub struct Wheel {
@@ -429,7 +443,45 @@ impl Regs {
             return;
         }
         io.inputs ^= 1 << line;
+        let now = self.now;
+        for m in self.gpta.meters.iter_mut().filter(|m| m.on == (u, line)) {
+            if level {
+                m.rose = now;
+            } else {
+                m.high += now - m.rose.max(m.since);
+            }
+        }
         self.gpta_edge(u, Source::In(line), level);
+    }
+
+    /// Measure how long input line `line` of unit `u` stays high; returns the meter's
+    /// index for [`Regs::take_duty`].
+    pub fn add_meter(&mut self, u: usize, line: u8) -> usize {
+        let now = self.now;
+        self.gpta.meters.push(Meter {
+            on: (u, line),
+            high: 0,
+            since: now,
+            rose: now,
+        });
+        self.gpta.meters.len() - 1
+    }
+
+    /// Share of the time (0–1) meter `i`'s line was high since the last call (or since it
+    /// was added), and start a new window. `None` for an empty window or no such meter.
+    pub fn take_duty(&mut self, i: usize) -> Option<f64> {
+        let now = self.now;
+        let (u, line) = self.gpta.meters.get(i)?.on;
+        let high_now = bit(self.gpta.units[u].io.inputs, line);
+        let m = &mut self.gpta.meters[i];
+        let span = now - m.since;
+        let mut high = m.high;
+        if high_now {
+            high += now - m.rose.max(m.since);
+        }
+        m.high = 0;
+        m.since = now;
+        (span > 0).then(|| high as f64 / span as f64)
     }
 
     /// An edge on `src` of unit `u`: everything listening reacts.
@@ -1143,6 +1195,26 @@ mod tests {
         r.set_tone(1, 6, 0.0);
         assert!(!bit(r.gpta.units[1].io.inputs, 6));
         assert_eq!(r.gpta_io_due(), u64::MAX);
+    }
+
+    /// A meter reads the share of time high of a line, window by window.
+    #[test]
+    fn meter_reads_the_share_of_time_high() {
+        let mut r = Regs::default();
+        let i = r.add_meter(0, 45);
+        r.now = 100;
+        r.gpta_input(0, 45, true);
+        r.now = 400;
+        r.gpta_input(0, 45, false);
+        r.now = 1000;
+        assert_eq!(r.take_duty(i), Some(0.3));
+        r.now = 1200;
+        r.gpta_input(0, 45, true);
+        r.now = 2000;
+        assert_eq!(r.take_duty(i), Some(0.8), "high across the window's end");
+        r.now = 3000;
+        assert_eq!(r.take_duty(i), Some(1.0));
+        assert_eq!(r.take_duty(i), None, "empty window");
     }
 
     #[test]
