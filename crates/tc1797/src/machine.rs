@@ -302,6 +302,24 @@ impl Machine {
             .map(|u| (u.events, u.io.captures, u.io.srs))
     }
 
+    /// The GPTA timer cells per unit: (cell, LTCCTR, LIMCR input byte, f_GPTA ticks per
+    /// counting pulse or 0 when the model gives it no clock).
+    #[must_use]
+    pub fn gpta_timers(&self) -> [Vec<(usize, u32, u32, u64)>; 3] {
+        self.regs.gpta_timers()
+    }
+
+    /// Keep the last `cap` LTC output changes ([`Machine::ltc_trace`]).
+    pub fn set_ltc_trace(&mut self, cap: usize) {
+        self.regs.gpta.ltc_trace_cap = cap;
+    }
+
+    /// The kept LTC output changes: (CPU cycle, unit, cell, level), oldest first.
+    #[must_use]
+    pub fn ltc_trace(&self) -> &std::collections::VecDeque<(u64, u8, u8, bool)> {
+        &self.regs.gpta.ltc_trace
+    }
+
     /// Rising edges of each LTC output, per unit (GPTA0, GPTA1, LTCA2).
     #[must_use]
     pub fn gpta_rises(&self) -> [&[u64]; 3] {

@@ -510,7 +510,7 @@ impl Regs {
     }
 
     /// Microticks the PLL has emitted up to f_GPTA tick `t`.
-    fn pll_emitted(&self, u: usize, t: u64) -> u64 {
+    pub(crate) fn pll_emitted(&self, u: usize, t: u64) -> u64 {
         let p = self.gpta.units[u].io.pll;
         if !p.running || p.len == 0 {
             return p.before;
@@ -573,6 +573,20 @@ impl Regs {
         }
     }
 
+    /// The first f_GPTA tick at which the PLL of unit `u` has emitted `n` microticks
+    /// (`None` if it never will at its present rate).
+    pub(crate) fn pll_tick_of(&self, u: usize, n: u64) -> Option<u64> {
+        let p = self.gpta.units[u].io.pll;
+        if n <= p.before {
+            return Some(p.start);
+        }
+        if !p.running || p.len == 0 || p.step == 0 || (p.aen && n > p.edge_base + p.cnt) {
+            return None;
+        }
+        let need = ((n - p.before) * p.len).saturating_sub(p.frac);
+        Some(p.start + need.div_ceil(p.step))
+    }
+
     /// Re-base the PLL at `ticks` with the current STP/REV, keeping the delta-register
     /// phase. A trigger `edge` also reloads CNT from MTI and, with AEN = 1, first delivers
     /// the pulses still owed to the closing period.
@@ -609,6 +623,8 @@ impl Regs {
             cnt,
             aen,
         };
+        // Timers counting microticks (clock bus line CLK1) see a new rate.
+        self.gpta.due = self.now;
     }
 
     /// Raise service request group `y` of unit `u`.

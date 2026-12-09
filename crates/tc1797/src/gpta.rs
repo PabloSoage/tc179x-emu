@@ -14,9 +14,12 @@
 //! The model is event-driven: between pulses that can change anything (a compare match,
 //! an overflow, a pending reset) a timer is advanced in one step.
 //!
+//! A timer on clock bus line CLK1 counts the PLL's microticks (model in `gpta_io`);
+//! LTCA2's CLK1 is GPTA0's.
+//!
 //! `[SUP]`: only clock-bus inputs drive timers (port, GTC and PDL inputs are not modelled
-//! yet, so such timers stand still); capture mode, GTCs, global timers, DCM, FPC and PLL
-//! are not modelled; output-mode (M) lines propagate only from a timer to the compare
+//! yet, so such timers stand still); LTC capture mode is not modelled (GTCs, global
+//! timers, DCM, FPC and PLL are, in `gpta_io`); output-mode (M) lines propagate only from a timer to the compare
 //! cells it feeds; a disabled compare cell passes its upper neighbour's event down like an
 //! inactive one; the ADC trigger lines `TRIGxx` are those of GPTA0. LTCA2 counts the
 //! GPTA0 clock bus through its own 24-word multiplexer array (LIMCR only, §22.5.2.3,
@@ -36,6 +39,8 @@ const MRADOUT: u32 = 0x40;
 const CKBCTR: u32 = 0xD8;
 /// Words in a GPTA multiplexer register array.
 const MRA_WORDS: usize = 54;
+/// [`Chain::div`] of a timer counting clock bus line CLK1, the PLL microticks.
+const PLL_DIV: u64 = u64::MAX;
 /// Words in LTCA2's multiplexer register array (Figure 22-90).
 const LTCA_MRA_WORDS: usize = 24;
 
@@ -63,7 +68,8 @@ struct Chain {
     timer: usize,
     /// One past the last cell fed by this timer.
     end: usize,
-    /// f_GPTA ticks per counting pulse (0: the timer does not count).
+    /// f_GPTA ticks per counting pulse (0: the timer does not count; [`PLL_DIV`]: it
+    /// counts the PLL's microticks).
     div: u64,
     /// Pulses processed so far (absolute pulse index).
     pulses: u64,
@@ -256,13 +262,8 @@ impl Unit {
         self.chains = chains;
     }
 
-    /// f_GPTA ticks per counting pulse of timer cell `j` (0 if it does not count).
-    fn input_div(&self, j: usize, ckbctr: u32, ltcpre: u64) -> u64 {
-        let ctr = self.ctr[j];
-        let ilm = ctr & 0x100 != 0;
-        if ilm && ctr & 0x10 != 0 {
-            return ltcpre; // prescaler mode
-        }
+    /// The LIMCR byte that selects timer cell `j`'s input (0 when none is decoded).
+    fn input_byte(&self, j: usize) -> u32 {
         // The last word written sits at the top (MRA_WORDS - 1). GPTA: LIMCRL/H g are
         // FIFO words 31 + 2(7-g) (L) and 30 + 2(7-g) (H). LTCA2 writes LIMCRH3, LIMCRL3
         // ... LIMCRH0, LIMCRL0 last (p. 2110), so LIMCRL0 is on top.
@@ -275,11 +276,41 @@ impl Unit {
         } else {
             (if n < 4 { 31 } else { 30 }) + 2 * (7 - g)
         };
-        let byte = (self.mra.get(idx).copied().unwrap_or(0) >> (8 * (n % 4))) & 0xff;
+        (self.mra.get(idx).copied().unwrap_or(0) >> (8 * (n % 4))) & 0xff
+    }
+
+    /// The timer cells: (cell, LTCCTR, LIMCR input byte, f_GPTA ticks per pulse or 0).
+    #[must_use]
+    pub fn timers(&self, ckbctr: u32) -> Vec<(usize, u32, u32, u64)> {
+        let ltcpre = 1u64 << ((ckbctr >> 18) & 7);
+        (0..CELLS)
+            .filter(|&j| is_timer(self.ctr[j]))
+            .map(|j| {
+                (
+                    j,
+                    self.ctr[j],
+                    self.input_byte(j),
+                    self.input_div(j, ckbctr, ltcpre),
+                )
+            })
+            .collect()
+    }
+
+    /// f_GPTA ticks per counting pulse of timer cell `j` (0 if it does not count).
+    fn input_div(&self, j: usize, ckbctr: u32, ltcpre: u64) -> u64 {
+        let ctr = self.ctr[j];
+        let ilm = ctr & 0x100 != 0;
+        if ilm && ctr & 0x10 != 0 {
+            return ltcpre; // prescaler mode
+        }
+        let byte = self.input_byte(j);
         if byte & 0x80 == 0 || (byte >> 4) & 7 != 3 {
             return 0; // not a clock bus line
         }
         let line = byte & 7;
+        if line == 1 {
+            return PLL_DIV; // one pulse per microtick, level or edge counting alike
+        }
         let d = clock_line_div(line, ckbctr);
         // Edge-sensitive counting needs edges: the undivided module clock has none.
         if !ilm && d == 1 {
@@ -339,6 +370,10 @@ pub struct Gpta {
     pub(crate) pending: Vec<(u64, usize, u8, bool)>,
     /// The crank/cam generator, if one is attached.
     pub(crate) wheel: Option<crate::gpta_io::Wheel>,
+    /// The last [`Gpta::ltc_trace_cap`] LTC output changes: (CPU cycle, unit, cell, level).
+    pub ltc_trace: std::collections::VecDeque<(u64, u8, u8, bool)>,
+    /// How many output changes [`Gpta::ltc_trace`] keeps (0: no trace).
+    pub ltc_trace_cap: usize,
 }
 
 impl Default for Gpta {
@@ -350,11 +385,25 @@ impl Default for Gpta {
             due: 0,
             pending: Vec::new(),
             wheel: None,
+            ltc_trace: std::collections::VecDeque::new(),
+            ltc_trace_cap: 0,
         }
     }
 }
 
 impl Regs {
+    /// Every unit's timer cells (see [`Unit::timers`]).
+    #[must_use]
+    pub fn gpta_timers(&self) -> [Vec<(usize, u32, u32, u64)>; 3] {
+        let ck = self.word_u32(BASES[0] + CKBCTR);
+        let ck1 = self.word_u32(BASES[1] + CKBCTR);
+        [
+            self.gpta.units[0].timers(ck),
+            self.gpta.units[1].timers(ck1),
+            self.gpta.units[2].timers(ck),
+        ]
+    }
+
     pub(crate) fn is_gpta(a: u32) -> bool {
         (BASES[0]..BASES[2] + 0x800).contains(&a)
     }
@@ -395,8 +444,18 @@ impl Regs {
         let ck = self.word_u32(BASES[if u == 2 { 0 } else { u }] + CKBCTR);
         let ltcpre = 1u64 << ((ck >> 18) & 7);
         let ticks = self.gpta_ticks(self.now);
-        self.gpta.units[u].rebuild(ck, ltcpre, |div| ticks.checked_div(div).unwrap_or(0));
+        let micro = self.pll_emitted(Self::pll_unit(u), ticks);
+        self.gpta.units[u].rebuild(ck, ltcpre, |div| match div {
+            PLL_DIV => micro,
+            _ => ticks.checked_div(div).unwrap_or(0),
+        });
         self.gpta.due = self.now;
+    }
+
+    /// The unit whose PLL drives clock bus line CLK1 of unit `u` (LTCA2 takes GPTA0's
+    /// clock bus).
+    fn pll_unit(u: usize) -> usize {
+        if u == 2 { 0 } else { u }
     }
 
     /// Run every timer chain up to [`Regs::now`].
@@ -414,7 +473,12 @@ impl Regs {
                 if c.div == 0 {
                     continue;
                 }
-                let target = ticks / c.div;
+                let pll = c.div == PLL_DIV;
+                let target = if pll {
+                    self.pll_emitted(Self::pll_unit(u), ticks)
+                } else {
+                    ticks / c.div
+                };
                 if !self.gpta.units[u].ltc[c.timer].cen {
                     c.pulses = target;
                     self.gpta.units[u].chains[ci] = c;
@@ -429,7 +493,14 @@ impl Regs {
                             t.x = t.x.wrapping_add(skip as u16);
                         }
                         c.pulses = target;
-                        due = due.min(self.gpta_cycle_of_tick((c.pulses + d) * c.div));
+                        let next = if pll {
+                            self.pll_tick_of(Self::pll_unit(u), c.pulses + d)
+                        } else {
+                            Some((c.pulses + d) * c.div)
+                        };
+                        if let Some(t) = next {
+                            due = due.min(self.gpta_cycle_of_tick(t));
+                        }
                         break;
                     }
                     let t = &mut self.gpta.units[u].ltc[c.timer];
@@ -455,6 +526,14 @@ impl Regs {
 
     /// An LTC output changed: drive the trigger lines it feeds.
     fn gpta_output(&mut self, u: usize, k: usize, level: bool) {
+        if self.gpta.ltc_trace_cap > 0 {
+            if self.gpta.ltc_trace.len() == self.gpta.ltc_trace_cap {
+                self.gpta.ltc_trace.pop_front();
+            }
+            self.gpta
+                .ltc_trace
+                .push_back((self.now, u as u8, k as u8, level));
+        }
         if u != 0 || self.word_u32(BASES[0] + MRACTL) & 1 == 0 {
             return; // trigger lines are GPTA0's; MAEN off holds them low
         }
@@ -520,7 +599,12 @@ impl Regs {
         let mut x = unit.ltc[k].x;
         if let Some(c) = unit.chains.iter().find(|c| c.timer == k && c.div > 0) {
             if unit.ltc[k].cen && !unit.ltc[k].reset {
-                let p = self.gpta_ticks(self.now) / c.div;
+                let ticks = self.gpta_ticks(self.now);
+                let p = if c.div == PLL_DIV {
+                    self.pll_emitted(Self::pll_unit(u), ticks)
+                } else {
+                    ticks / c.div
+                };
                 x = x.wrapping_add(p.saturating_sub(c.pulses) as u16);
             }
         }
@@ -704,6 +788,36 @@ mod tests {
         assert_eq!(u.mra[0], 0x1000);
         assert_eq!(u.trig_source(16), Some(1));
         assert_eq!(u.input_div(0, 0, 1), 1);
+    }
+
+    /// A timer on CLK1 counts the PLL's microticks: 3 every 13 f_GPTA clocks here.
+    #[test]
+    fn timer_on_clk1_counts_pll_microticks() {
+        let mut r = Regs::default();
+        let b = BASES[0];
+        w32(&mut r, b + FDR, 0x80e4);
+        let mut mra = [0u32; MRA_WORDS];
+        mra[31] = 0xb1; // LIMCRL7: LTC56 <- CLK1
+        w32(&mut r, b + MRACTL, 2);
+        for w in mra {
+            w32(&mut r, b + MRADIN, w);
+        }
+        w32(&mut r, b + MRACTL, 1);
+        w32(&mut r, b + 0xD0, 10); // PLLREV
+        w32(&mut r, b + 0xCC, 0xFFFD); // PLLSTP = -3
+        w32(&mut r, b + 0xC8 - 4, 3); // PLLMTI
+        w32(&mut r, b + 0xC0, 3); // PLLCTR
+        w32(&mut r, b + LTC_CTR + 8 * 56 + 4, 0); // LTCXR56
+        w32(&mut r, b + LTC_CTR + 8 * 56, 0x0002); // free-running timer
+        assert_eq!(r.gpta.units[0].input_div(56, 0, 1), PLL_DIV);
+        let start = r.gpta_x(0, 56);
+        // 1300 f_GPTA clocks = 300 microticks; one clock every 2048/228 CPU cycles.
+        for _ in 0..1300 * 2048 / 228 {
+            r.now += 1;
+            r.tick();
+        }
+        let n = r.gpta_x(0, 56).wrapping_sub(start);
+        assert!((298..=301).contains(&n), "{n} microticks counted");
     }
 
     #[test]

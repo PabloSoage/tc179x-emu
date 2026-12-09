@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -128,6 +128,9 @@ struct Opts {
     pcp_profile: bool,
     /// SSC frames to list in the report.
     ssc_trace: usize,
+    /// LTC output changes to keep and print (the last ones), with a unit.cell filter.
+    ltc_trace: usize,
+    ltc_trace_only: Vec<(u8, u8)>,
     /// Attach the injector power-stage IC model to SSC0.
     psic: bool,
     /// Attach the monitoring module model to SSC1.
@@ -179,6 +182,8 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         profile: false,
         pcp_profile: false,
         ssc_trace: 0,
+        ltc_trace: 0,
+        ltc_trace_only: Vec::new(),
         psic: false,
         mm: false,
         mm_reply: Vec::new(),
@@ -224,6 +229,18 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let f = it.next().ok_or("--mm-answers needs FILE")?;
                 o.mm_answers = Some(read_answers(f)?);
                 o.mm = true;
+            }
+            "--ltc-trace" => {
+                // N or N:U.K,U.K,...
+                let v = it.next().ok_or("--ltc-trace needs N[:U.K,...]")?;
+                let (n, only) = v.split_once(':').unwrap_or((v, ""));
+                o.ltc_trace = n.parse().map_err(|e| format!("--ltc-trace {v:?}: {e}"))?;
+                for c in only.split(',').filter(|c| !c.is_empty()) {
+                    let (u, k) = c.split_once('.').ok_or("--ltc-trace cells are U.K")?;
+                    let u = u.parse().map_err(|e| format!("--ltc-trace {c:?}: {e}"))?;
+                    let k = k.parse().map_err(|e| format!("--ltc-trace {c:?}: {e}"))?;
+                    o.ltc_trace_only.push((u, k));
+                }
             }
             "--t15" => {
                 o.t15 = match it.next().map(String::as_str) {
@@ -530,6 +547,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     if o.pcp_profile {
         m.pcp_profile = Some(std::collections::HashMap::new());
     }
+    if o.ltc_trace > 0 {
+        m.set_ltc_trace(o.ltc_trace);
+    }
     if o.psic {
         m.attach_ssc(0, Box::new(board::psic::PowerStageIc::new(PSIC_SELECT)));
     }
@@ -832,6 +852,24 @@ fn boot(args: &[String]) -> Result<(), String> {
                 "  gpta{u}: {ev} ltc event(s), {cap} gtc capture(s), srs {:08x} {:08x}",
                 srs[0], srs[1]
             );
+        }
+    }
+    if o.ltc_trace > 0 {
+        for (u, ts) in m.gpta_timers().iter().enumerate() {
+            let v: Vec<String> = ts
+                .iter()
+                .map(|(k, ctr, inp, div)| format!("{k:02}:ctr={ctr:04x},in={inp:02x},div={div}"))
+                .collect();
+            println!("  gpta{u} timers: {}", v.join(" "));
+        }
+        println!(
+            "  ltc output changes (cycle unit.cell level, last {}):",
+            o.ltc_trace
+        );
+        for &(at, u, k, v) in m.ltc_trace() {
+            if o.ltc_trace_only.is_empty() || o.ltc_trace_only.contains(&(u, k)) {
+                println!("    {at:>12} {u}.{k:02} {}", u8::from(v));
+            }
         }
     }
     for (u, rises) in m.gpta_rises().iter().enumerate() {
