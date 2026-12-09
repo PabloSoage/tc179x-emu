@@ -659,7 +659,39 @@ impl Regs {
         }
         if new != old {
             self.gpta_edge(u, Source::Gtc(g as u8), new);
+            self.pin_follow(u, crate::gpta::Cell::Gtc(g), new);
         }
+    }
+
+    /// What each GTC of units 0 and 1 listens to, as text (`IN33`, `FPC2`, `GTC5`).
+    #[must_use]
+    pub fn gpta_gtc_inputs(&self) -> [Vec<(usize, String)>; 2] {
+        let f = |u: usize| {
+            (0..32)
+                .filter_map(|g| {
+                    self.gtc_source(u, g).map(|s| {
+                        let t = match s {
+                            Source::In(n) => format!("IN{n}"),
+                            Source::Fpc(n) => format!("FPC{n}"),
+                            Source::Gtc(n) => format!("GTC{n}"),
+                        };
+                        (g, t)
+                    })
+                })
+                .collect()
+        };
+        [f(0), f(1)]
+    }
+
+    /// GTC `g`'s output line in unit `u`.
+    pub(crate) fn gtc_out(&self, u: usize, g: usize) -> bool {
+        self.gpta.units[u].io.gtc[g].out
+    }
+
+    /// The level of input line `line` of unit `u`, as the cells see it.
+    #[must_use]
+    pub fn gpta_input_level(&self, u: usize, line: u8) -> bool {
+        bit(self.gpta.units[u].io.inputs, line)
     }
 
     /// When the next GTC compare of unit `u` will match (CPU cycle), if predictable.

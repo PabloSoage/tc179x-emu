@@ -291,9 +291,9 @@ impl Unit {
     }
 
     /// The signal on cell `k`'s input line (GPTA0/1; LTCA2's inputs are not decoded).
-    /// LIMG groups of LTC group g (Figure 22-77): 0 = IOG g (IN 8g..), 1 = IOG g+4
-    /// (IN 32+8g..), 2 = GTC group g, 3 = clock bus, 4 = PDL/INT. `[SUP]` LTC groups
-    /// 4..7 take GTC group g − 4 and I/O groups wrap modulo 8.
+    /// LIMG groups of LTC group g, with q = g mod 4 (Table 22-14, p. 1984): 0 = IOG q
+    /// (IN 8q..), 1 = IOG q+4 (IN 32+8q.., none for q = 3), 2 = GTC group q, 3 = clock
+    /// bus, 4 = PDL/INT.
     pub(crate) fn ltc_source(&self, k: usize) -> Option<crate::gpta_io::Source> {
         use crate::gpta_io::Source;
         if self.ltca {
@@ -303,11 +303,11 @@ impl Unit {
         if byte & 0x80 == 0 {
             return None;
         }
-        let (g, line) = ((k / 8) as u8, (byte & 7) as u8);
+        let (q, line) = ((k / 8 % 4) as u8, (byte & 7) as u8);
         match (byte >> 4) & 7 {
-            0 => Some(Source::In((8 * g + line) % 64)),
-            1 => Some(Source::In((8 * ((g + 4) % 8) + line) % 64)),
-            2 => Some(Source::Gtc(8 * (g % 4) + line)),
+            0 => Some(Source::In(8 * q + line)),
+            1 if q < 3 => Some(Source::In(32 + 8 * q + line)),
+            2 => Some(Source::Gtc(8 * q + line)),
             _ => None,
         }
     }
@@ -676,6 +676,7 @@ impl Regs {
         }
         self.echo_output(u, k, level);
         self.probe_output(u, k, level);
+        self.pin_follow(u, Cell::Ltc(k), level);
         if u != 0 || self.word_u32(BASES[0] + MRACTL) & 1 == 0 {
             return; // trigger lines are GPTA0's; MAEN off holds them low
         }
@@ -1046,5 +1047,30 @@ mod tests {
         assert_eq!(u.out_cell(32), Some(Cell::Ltc(37)));
         assert_eq!(u.out_cell(33), Some(Cell::Ltc(5)));
         assert_eq!(u.out_cell(31), Some(Cell::Gtc(27)));
+    }
+
+    /// LTC groups 4–7 select among the same I/O and GTC groups as group g − 4 (Table
+    /// 22-14): LTC34 on LIMG1 line 3 listens to IN35, on LIMG0 line 3 to IN3.
+    #[test]
+    fn ltc_groups_above_three_take_the_groups_of_g_mod_4() {
+        use crate::gpta_io::Source;
+        let mut u = Unit {
+            mra: vec![0; MRA_WORDS],
+            ..Unit::default()
+        };
+        let idx = (31..MRA_WORDS)
+            .find(|&i| {
+                u.mra[i] = 0x9393_9393;
+                let hit = u.input_byte(34) == 0x93;
+                u.mra[i] = 0;
+                hit
+            })
+            .expect("LIMCR word of LTC34");
+        u.mra[idx] = 0x9393_9393;
+        assert_eq!(u.ltc_source(34), Some(Source::In(35)));
+        u.mra[idx] = 0x8383_8383;
+        assert_eq!(u.ltc_source(34), Some(Source::In(3)));
+        u.mra[idx] = 0xa3a3_a3a3;
+        assert_eq!(u.ltc_source(34), Some(Source::Gtc(3)));
     }
 }

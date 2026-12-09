@@ -1009,6 +1009,9 @@ impl Regs {
         if self.msc_write(a, value) || self.stm_write(a, value) {
             return;
         }
+        if Self::is_port(a) && self.port_write(a, value) {
+            return;
+        }
         self.latch.insert(a, value & !self_clearing_byte_mask(a));
         if reg == PCP_REGS + pcp_reg::CS {
             self.pcp_cs = self.word_u32(reg);

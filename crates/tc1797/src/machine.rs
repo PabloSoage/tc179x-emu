@@ -354,6 +354,12 @@ impl Machine {
         self.regs.gpta_timers()
     }
 
+    /// What each GTC of GPTA0 and GPTA1 listens to.
+    #[must_use]
+    pub fn gpta_gtc_inputs(&self) -> [Vec<(usize, String)>; 2] {
+        self.regs.gpta_gtc_inputs()
+    }
+
     /// The output lines of GPTA0 and GPTA1 that a cell drives (see
     /// [`crate::periph::Regs::gpta_outputs`]).
     #[must_use]

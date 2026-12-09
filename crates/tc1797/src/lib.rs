@@ -19,6 +19,7 @@ mod machine;
 pub mod map;
 pub mod periph;
 pub mod pmu;
+mod ports;
 pub mod wdt;
 
 pub use machine::{Access, ERASED, Machine, PCP_PC_TAG, Quiet, QuietEnd};
