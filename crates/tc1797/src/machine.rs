@@ -339,6 +339,12 @@ impl Machine {
         self.regs.add_echo(e);
     }
 
+    /// Drive a square wave of `hz` on GPTA unit `u`'s input line `line` (see
+    /// [`crate::gpta_io::Regs::set_tone`]; 0 stops it).
+    pub fn set_tone(&mut self, u: usize, line: u8, hz: f64) {
+        self.regs.set_tone(u, line, hz);
+    }
+
     /// Change the wheel generator's speed, from its next crank edge on.
     pub fn set_rpm(&mut self, rpm: f64) {
         self.regs.set_rpm(rpm);
@@ -594,17 +600,20 @@ impl Machine {
                 self.touched = false;
                 let mut n = 0;
                 let start = self.regs.now;
+                // Only `step_with` reads it: kept in a register for the lane.
+                let mut since_enable = self.since_enable;
+                let mut h = *head;
                 let stop = loop {
                     let pc = cpu.pc;
-                    ring[*head & mask] = pc;
-                    *head = head.wrapping_add(1);
+                    ring[h & mask] = pc;
+                    h = h.wrapping_add(1);
                     self.regs.now += if one { 1 } else { self.instr_cycles() };
-                    self.since_enable = self.since_enable.saturating_add(1);
+                    since_enable = since_enable.saturating_add(1);
                     let ie_before = cpu.icr & tricore::ICR_IE != 0;
                     self.cur_pc = pc;
                     let r = cpu.step(self);
                     if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
-                        self.since_enable = 0;
+                        since_enable = 0;
                     }
                     n += 1;
                     let stop = match r {
@@ -619,6 +628,8 @@ impl Machine {
                         break stop;
                     }
                 };
+                self.since_enable = since_enable;
+                *head = h;
                 steps += n;
                 // The PCP's share of all but the last step was waiting (or nothing); the
                 // last one runs for real, as it may see what that instruction wrote.

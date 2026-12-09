@@ -440,6 +440,8 @@ pub struct Gpta {
     pub(crate) pending: Vec<(u64, usize, u8, bool)>,
     /// The crank/cam generator, if one is attached.
     pub(crate) wheel: Option<crate::gpta_io::Wheel>,
+    /// Square waves on input lines ([`crate::gpta_io::Tone`]).
+    pub(crate) tones: Vec<crate::gpta_io::Tone>,
     /// Board parts answering an LTC output on an input line ([`crate::gpta_io::Echo`]).
     pub(crate) echoes: Vec<crate::gpta_io::Echo>,
     /// Input line changes the echoes have scheduled: (cycle, unit, line, level).
@@ -468,6 +470,7 @@ impl Default for Gpta {
             due: 0,
             pending: Vec::new(),
             wheel: None,
+            tones: Vec::new(),
             echoes: Vec::new(),
             echo_pending: Vec::new(),
             probes: Vec::new(),

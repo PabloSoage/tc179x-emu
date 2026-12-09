@@ -233,6 +233,21 @@ pub struct Io {
     pub compares: u64,
 }
 
+/// A square wave on a GPTA input line: a frequency-output sensor (an air mass meter, a
+/// speed sensor). A new frequency takes effect at the next edge, so the wave never
+/// shows a period of neither the old nor the new length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tone {
+    /// Unit and input line.
+    pub to: (usize, u8),
+    /// Half period in CPU cycles; 0: stopped (line held low).
+    pub half: u64,
+    /// CPU cycle of the next edge.
+    pub next: u64,
+    /// Level the line has now.
+    pub level: bool,
+}
+
 /// A crank wheel with missing teeth and a cam signal, driven into GPTA input lines.
 #[derive(Clone, Copy, Debug)]
 pub struct Wheel {
@@ -554,6 +569,19 @@ impl Regs {
             }
         }
         self.gtc_compares();
+        for i in 0..self.gpta.tones.len() {
+            loop {
+                let t = self.gpta.tones[i];
+                if t.half == 0 || t.next > self.now {
+                    break;
+                }
+                let t = &mut self.gpta.tones[i];
+                t.level = !t.level;
+                t.next += t.half;
+                let (to, level) = (t.to, t.level);
+                self.gpta_input(to.0, to.1, level);
+            }
+        }
         if let Some(mut w) = self.gpta.wheel {
             let own_cam = w.cam_edges.is_some();
             loop {
@@ -609,7 +637,19 @@ impl Regs {
             .min();
         let w = self.gpta.wheel.map(|w| w.next.min(w.cam_next));
         let c = (0..2).filter_map(|u| self.gtc_next_compare(u)).min();
-        p.into_iter().chain(w).chain(c).min().unwrap_or(u64::MAX)
+        let t = self
+            .gpta
+            .tones
+            .iter()
+            .filter(|t| t.half > 0)
+            .map(|t| t.next)
+            .min();
+        p.into_iter()
+            .chain(w)
+            .chain(c)
+            .chain(t)
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     /// GTCs in compare mode whose timer has reached their X register since the last check.
@@ -1032,6 +1072,45 @@ impl Regs {
     pub fn wheel_rpm(&self) -> Option<f64> {
         self.gpta.wheel.map(|w| w.rpm)
     }
+
+    /// Drive a square wave of `hz` on input line `line` of unit `u` (0 or less: stop it,
+    /// the line held low). A running wave takes the new frequency at its next edge.
+    pub fn set_tone(&mut self, u: usize, line: u8, hz: f64) {
+        let half = if hz > 0.0 {
+            ((CYCLES_PER_US * 1e6 / hz / 2.0).round() as u64).max(1)
+        } else {
+            0
+        };
+        let now = self.now;
+        let i = match self.gpta.tones.iter().position(|t| t.to == (u, line)) {
+            Some(i) => i,
+            None => {
+                self.gpta.tones.push(Tone {
+                    to: (u, line),
+                    half: 0,
+                    next: now,
+                    level: false,
+                });
+                self.gpta.tones.len() - 1
+            }
+        };
+        let t = &mut self.gpta.tones[i];
+        if half == 0 {
+            t.half = 0;
+            t.level = false;
+            self.gpta_input(u, line, false);
+            return;
+        }
+        if t.half == 0 {
+            t.next = now + half;
+        } else {
+            // The edge already scheduled stays; the ones after it use the new length.
+            t.next = t.next.saturating_sub(t.half) + half;
+            t.next = t.next.max(now + 1);
+        }
+        t.half = half;
+        self.gpta.due = self.gpta.due.min(t.next);
+    }
 }
 
 #[cfg(test)]
@@ -1041,6 +1120,31 @@ mod tests {
     /// A speed change takes effect at the next crank edge, the teeth then come at the new
     /// rate, and the own-edge cam keeps its angle (its next edge is where the new speed
     /// puts it, not where the old one would have).
+    /// A tone toggles its line every half period and a new frequency applies from the
+    /// edge after the one already due.
+    #[test]
+    fn tone_toggles_its_line_every_half_period() {
+        let mut r = Regs::default();
+        r.set_tone(1, 6, 10_000.0); // 100 us period: 9000 cycles per half
+        let mut edges = Vec::new();
+        let mut last = false;
+        while r.now < 40_000 {
+            r.now += 1;
+            r.gpta_io_tick();
+            let l = bit(r.gpta.units[1].io.inputs, 6);
+            if l != last {
+                edges.push(r.now);
+                last = l;
+            }
+        }
+        assert_eq!(edges, [9000, 18000, 27000, 36000]);
+        r.set_tone(1, 6, 5_000.0);
+        assert_eq!(r.gpta.tones[0].next, 45_000 - 9000 + 18_000);
+        r.set_tone(1, 6, 0.0);
+        assert!(!bit(r.gpta.units[1].io.inputs, 6));
+        assert_eq!(r.gpta_io_due(), u64::MAX);
+    }
+
     #[test]
     fn wheel_changes_speed_at_a_crank_edge_keeping_the_angle() {
         let mut r = Regs::default();

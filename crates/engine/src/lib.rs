@@ -58,6 +58,12 @@ pub struct Params {
     pub boost_hpa_per_mgs: f64,
     /// Exhaust temperature above 120 °C per mg/s of fuel, K.
     pub exhaust_k_per_mgs: f64,
+    /// Volumetric efficiency: charge drawn per cycle over the swept volume at intake
+    /// pressure and temperature.
+    pub vol_eff: f64,
+    /// Share of the charge that is recirculated exhaust (0–1); the rest is fresh air,
+    /// the flow the air mass meter sees.
+    pub egr_rate: f64,
 }
 
 impl Default for Params {
@@ -83,6 +89,8 @@ impl Default for Params {
             thermostat_c: 88.0,
             boost_hpa_per_mgs: 0.15,
             exhaust_k_per_mgs: 0.30,
+            vol_eff: 0.90,
+            egr_rate: 0.0,
         }
     }
 }
@@ -90,7 +98,8 @@ impl Default for Params {
 impl Params {
     /// Set one figure from `key=value`: `inertia`, `load`, `dead`, `mgus`, `jmg`,
     /// `fmep0`, `fmep1`, `fmep2`, `displacement`, `ambient`, `pambient`, `start`,
-    /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `exhaust`.
+    /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `exhaust`, `voleff`,
+    /// `egr`.
     ///
     /// # Errors
     /// An unknown key or a value that is not a number.
@@ -122,6 +131,8 @@ impl Params {
             "thermostat" => self.thermostat_c = v,
             "boost" => self.boost_hpa_per_mgs = v,
             "exhaust" => self.exhaust_k_per_mgs = v,
+            "voleff" => self.vol_eff = v,
+            "egr" => self.egr_rate = v.clamp(0.0, 1.0),
             other => return Err(format!("unknown engine key {other:?}")),
         }
         Ok(())
@@ -182,6 +193,7 @@ impl Engine {
             "ambient_hpa" => p.ambient_hpa,
             "ambient_c" => p.ambient_c,
             "fuel_mgs" => self.flow_mgs,
+            "air_kgh" => self.air_kgh(),
             "battery_v" => {
                 if self.rpm() > 400.0 {
                     14.0
@@ -194,7 +206,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 12] = [
+    pub const QUANTITIES: [&'static str; 13] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -207,7 +219,21 @@ impl Engine {
         "ambient_c",
         "fuel_mgs",
         "battery_v",
+        "air_kgh",
     ];
+
+    /// Fresh air drawn in, kg/h: the swept volume every second revolution at the
+    /// intake's density (boost pressure, charge air temperature), times the volumetric
+    /// efficiency, less the recirculated share.
+    #[must_use]
+    pub fn air_kgh(&self) -> f64 {
+        let p = &self.p;
+        let pa = self.quantity("boost_hpa").unwrap_or(p.ambient_hpa) * 100.0;
+        let t = self.quantity("charge_air_c").unwrap_or(p.ambient_c) + 273.15;
+        let rho = pa / (287.05 * t);
+        let m3s = p.displacement * self.rpm() / 120.0 * p.vol_eff;
+        m3s * rho * (1.0 - p.egr_rate) * 3600.0
+    }
 
     /// Speed, rpm.
     #[must_use]
@@ -337,6 +363,19 @@ mod tests {
             (p.ambient_hpa..p.ambient_hpa + 40.0).contains(&b),
             "{b} hPa"
         );
+    }
+
+    /// At 1000 rpm unboosted the 3 L engine draws about 90 kg/h (some 500 mg per
+    /// cylinder and cycle); recirculated exhaust takes its share off the fresh air.
+    #[test]
+    fn fresh_air_follows_speed_density_and_egr() {
+        let mut p = Params::default();
+        let e = Engine::new(p, 1000.0);
+        let a = e.air_kgh();
+        assert!((80.0..100.0).contains(&a), "{a} kg/h");
+        p.egr_rate = 0.5;
+        let half = Engine::new(p, 1000.0).air_kgh();
+        assert!((half - a / 2.0).abs() < 0.01, "{half} kg/h");
     }
 
     #[test]

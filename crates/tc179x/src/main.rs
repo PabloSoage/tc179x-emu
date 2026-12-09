@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -163,7 +163,8 @@ struct Opts {
     engine: Vec<(usize, u8)>,
     /// The engine model's figures.
     engine_params: engine::Params,
-    /// Engine quantities wired to ADC inputs through a sensor curve.
+    /// Engine quantities wired to ADC inputs (or, as a frequency, to GPTA input lines)
+    /// through a sensor curve.
     engine_sensors: Vec<EngineSensor>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
@@ -362,7 +363,13 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let v = it
                     .next()
                     .ok_or("--engine-sensor needs QUANTITY=K.CH@PHYS:VOLTS,...")?;
-                o.engine_sensors.push(parse_engine_sensor(v)?);
+                o.engine_sensors.push(parse_engine_sensor(v, false)?);
+            }
+            "--engine-freq" => {
+                let v = it
+                    .next()
+                    .ok_or("--engine-freq needs QUANTITY=U.IN@PHYS:HZ,...")?;
+                o.engine_sensors.push(parse_engine_sensor(v, true)?);
             }
             "--engine-param" => {
                 let v = it.next().ok_or("--engine-param needs key=value")?;
@@ -672,19 +679,24 @@ fn uds(args: &[String]) -> Result<(), String> {
     send_requests(&mut m, &o.reqs, o.req_reads.as_deref())
 }
 
-/// An engine quantity on an ADC input: the sensor's curve as (physical, volts) points.
+/// An engine quantity on an ADC input, or as a square wave on a GPTA input line: the
+/// sensor's curve as (physical, volts or Hz) points.
 #[derive(Clone, Debug)]
 struct EngineSensor {
     quantity: String,
+    /// ADC kernel, or GPTA unit when `freq`.
     kernel: usize,
+    /// ADC channel, or GPTA input line when `freq`.
     channel: usize,
+    /// A frequency output (Hz on a GPTA line) instead of a voltage.
+    freq: bool,
     curve: Vec<(f64, f64)>,
 }
 
 impl EngineSensor {
-    /// The sensor's voltage for physical value `x`: linear between the points, held at
-    /// the end ones.
-    fn volts(&self, x: f64) -> f64 {
+    /// The sensor's output (volts or Hz) for physical value `x`: linear between the
+    /// points, held at the end ones.
+    fn value(&self, x: f64) -> f64 {
         let c = &self.curve;
         if x <= c[0].0 {
             return c[0].1;
@@ -699,12 +711,19 @@ impl EngineSensor {
     }
 }
 
-/// `QUANTITY=K.CH@PHYS:VOLTS,PHYS:VOLTS,...` (at least two points).
-fn parse_engine_sensor(v: &str) -> Result<EngineSensor, String> {
+/// `QUANTITY=K.CH@PHYS:VOLTS,PHYS:VOLTS,...` (at least two points); with `freq`,
+/// `QUANTITY=U.IN@PHYS:HZ,...`.
+fn parse_engine_sensor(v: &str, freq: bool) -> Result<EngineSensor, String> {
     let bad = || {
-        format!(
-            "--engine-sensor {v:?}: expected QUANTITY=K.CH@PHYS:VOLTS,..., e.g. coolant_c=1.1@20:3.0,90:1.0"
-        )
+        if freq {
+            format!(
+                "--engine-freq {v:?}: expected QUANTITY=U.IN@PHYS:HZ,..., e.g. air_kgh=1.18@15:1695,900:10040"
+            )
+        } else {
+            format!(
+                "--engine-sensor {v:?}: expected QUANTITY=K.CH@PHYS:VOLTS,..., e.g. coolant_c=1.1@20:3.0,90:1.0"
+            )
+        }
     };
     let (q, rest) = v.split_once('=').ok_or_else(bad)?;
     if !engine::Engine::QUANTITIES.contains(&q) {
@@ -719,7 +738,7 @@ fn parse_engine_sensor(v: &str) -> Result<EngineSensor, String> {
         k.parse().map_err(|_| bad())?,
         ch.parse().map_err(|_| bad())?,
     );
-    if kernel > 2 || channel > 15 {
+    if (freq && (kernel > 1 || channel > 55)) || (!freq && (kernel > 2 || channel > 15)) {
         return Err(bad());
     }
     let mut curve = Vec::new();
@@ -738,6 +757,7 @@ fn parse_engine_sensor(v: &str) -> Result<EngineSensor, String> {
         quantity: q.to_string(),
         kernel,
         channel,
+        freq,
         curve,
     })
 }
@@ -765,7 +785,11 @@ fn step_engine(m: &mut Machine, e: &mut engine::Engine, at: &mut u64, sensors: &
     m.set_rpm(e.rpm());
     for s in sensors {
         if let Some(x) = e.quantity(&s.quantity) {
-            m.adc_mut().set_input(s.kernel, s.channel, s.volts(x));
+            if s.freq {
+                m.set_tone(s.kernel, s.channel as u8, s.value(x));
+            } else {
+                m.adc_mut().set_input(s.kernel, s.channel, s.value(x));
+            }
         }
     }
 }
