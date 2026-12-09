@@ -46,7 +46,7 @@ fn main() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE] [--watch ADDR]
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
-              [--timing shadow|arb|msc|program|erase=N] [--periph START..END]
+              [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
               [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ...]
@@ -580,6 +580,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     if o.pcp_profile {
         m.pcp_profile = Some(std::collections::HashMap::new());
     }
+    if o.profile {
+        m.prio_profile = Some(Box::new([0; 256]));
+    }
     m.irq_trace.clone_from(&o.irq_trace);
     if o.ltc_trace > 0 {
         m.set_ltc_trace(o.ltc_trace, &o.ltc_trace_only);
@@ -693,27 +696,32 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     };
     let sampling = o.sample > 0 && !shown.is_empty();
-    // Hold needs the bytes re-pinned periodically; sampling already windows the run.
-    let window = if sampling {
-        o.sample
-    } else if o.hold.is_empty() {
-        0
-    } else {
-        HOLD_WINDOW
+    // Hold needs the bytes re-pinned periodically, sampling needs the run cut at each
+    // sample: the window is the shorter of the two, and samples print when they come due.
+    let window = match (sampling, o.hold.is_empty()) {
+        (true, true) => o.sample,
+        (true, false) => o.sample.min(HOLD_WINDOW),
+        (false, false) => HOLD_WINDOW,
+        (false, true) => 0,
     };
+    let mut next_sample = o.sample;
     let t = if window > 0 {
         let mut done = 0;
         // Per-PC counts summed over every window, not just the last one.
         let mut prof: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
         loop {
             apply_hold(&mut m);
-            let chunk = window.min(o.steps - done);
+            let mut chunk = window.min(o.steps - done);
+            if sampling {
+                chunk = chunk.min(next_sample - done);
+            }
             let t = run(&mut m, chunk);
             done += t.steps;
             for &(pc, n) in &t.profile {
                 *prof.entry(pc).or_default() += n;
             }
-            if sampling {
+            if sampling && done >= next_sample {
+                next_sample += o.sample;
                 let vals: Vec<String> = shown
                     .iter()
                     .map(|v| format!("{}={}", v.name, show_value(&m, a2l.as_ref(), v)))
@@ -790,6 +798,16 @@ fn boot(args: &[String]) -> Result<(), String> {
         for &(&(ch, pc), n) in v.iter().take(24) {
             println!("    ch {ch:>2} pc {pc:#06x}  {n:>12}");
         }
+    }
+    if let Some(h) = &m.prio_profile {
+        let total: u64 = h.iter().sum();
+        let v: Vec<String> = h
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n * 200 > total)
+            .map(|(p, n)| format!("{p}: {:.1}%", *n as f64 * 100.0 / total.max(1) as f64))
+            .collect();
+        println!("  instructions by cpu priority (>0.5%): {}", v.join(", "));
     }
     if o.profile && o.count.is_empty() {
         // Group by 64-byte block so loops show up as one line.

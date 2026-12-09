@@ -72,6 +72,8 @@ pub struct Machine {
     pcp_stall: u64,
     /// PCP channel starts, by channel number.
     pub pcp_channels: BTreeMap<u8, u64>,
+    /// Instructions run at each CPU priority (ICR.CCPN), when counting (`Some`).
+    pub prio_profile: Option<Box<[u64; 256]>>,
     /// Interrupts and PCP channel starts to log ([`Machine::irq_log`]): (PCP, priority).
     pub irq_trace: Vec<(bool, u8)>,
     /// Logged interrupts and PCP channel starts: (cycle, PCP, priority, node).
@@ -88,6 +90,10 @@ pub struct Machine {
     cur_pc: u32,
     /// Instructions run since the interrupt system was last enabled (saturating).
     since_enable: u8,
+    /// Thousandths of a cycle carried between instructions (see `Timing::cpi_milli`).
+    cycle_frac: u64,
+    /// Cycles the last instruction took, when that is not 1.
+    last_cycles: u64,
     /// Set by every slow bus access (peripherals, DFLASH, unmapped, watched writes):
     /// those are the only things an instruction does that can wake the peripherals.
     touched: bool,
@@ -172,6 +178,7 @@ impl Machine {
             pcp_profile: None,
             pcp_stall: 0,
             pcp_channels: BTreeMap::new(),
+            prio_profile: None,
             irq_trace: Vec::new(),
             irq_log: Vec::new(),
             pcp_sources: BTreeMap::new(),
@@ -179,6 +186,8 @@ impl Machine {
             watch_hits: Vec::new(),
             cur_pc: 0,
             since_enable: u8::MAX,
+            cycle_frac: 0,
+            last_cycles: 1,
             touched: false,
             pcp_faults: Vec::new(),
             cpu: Box::new(Cpu::reset(entry)),
@@ -407,7 +416,8 @@ impl Machine {
     /// One [`Machine::step`] with the core held outside `self`.
     #[inline]
     fn step_with(&mut self, cpu: &mut Cpu) -> Result<Event, StepError> {
-        self.regs.now += 1;
+        let cycles = self.instr_cycles();
+        self.regs.now += cycles;
         self.regs.tick();
         let k = self.since_enable;
         let shadow = k < 32 && self.regs.timing.irq_shadow_mask & (1u32 << k) != 0;
@@ -428,13 +438,49 @@ impl Machine {
         }
         let ie_before = cpu.icr & tricore::ICR_IE != 0;
         self.cur_pc = cpu.pc;
+        if let Some(h) = &mut self.prio_profile {
+            h[(cpu.icr & 0xff) as usize] += 1;
+        }
         let r = cpu.step(self);
         if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
             // See [`IRQ_SHADOW`].
             self.since_enable = 0;
         }
-        self.pcp_step();
+        self.pcp_advance(cycles);
         r
+    }
+
+    /// CPU cycles the next instruction takes ([`crate::periph::Timing::cpi_milli`]).
+    #[inline]
+    fn instr_cycles(&mut self) -> u64 {
+        let m = self.regs.timing.cpi_milli;
+        if m == 1000 {
+            return 1;
+        }
+        self.cycle_frac += m;
+        let c = self.cycle_frac / 1000;
+        self.cycle_frac %= 1000;
+        self.last_cycles = c;
+        c
+    }
+
+    /// Give the PCP `cycles` cycles: one instruction each, a waited-out countdown at once.
+    #[inline]
+    fn pcp_advance(&mut self, mut cycles: u64) {
+        if cycles == 1 {
+            self.pcp_step();
+            return;
+        }
+        while cycles > 0 {
+            if self.pcp_stall > 0 && self.regs.pcp_cs() & 1 != 0 {
+                let k = cycles.min(self.pcp_stall);
+                self.pcp_stall -= k;
+                cycles -= k;
+            } else {
+                self.pcp_step();
+                cycles -= 1;
+            }
+        }
     }
 
     /// Run up to `max` instructions: exactly `max` calls of [`Machine::step`], but with
@@ -454,15 +500,24 @@ impl Machine {
             // nothing to do but wait, a step is just the instruction (and the clock).
             // Leave it as soon as an instruction touches the slow bus. Same result as
             // `step_with`, step for step.
-            let lane = self.quiet_lane().min(max - steps);
+            // n steps take at most (n·cpi + 999)/1000 cycles, which must stay within quiet.
+            let quiet = self.quiet_lane();
+            let one = self.regs.timing.cpi_milli == 1000;
+            let lane = if one {
+                quiet
+            } else {
+                (quiet * 1000).saturating_sub(999) / self.regs.timing.cpi_milli
+            }
+            .min(max - steps);
             if lane > 1 {
                 self.touched = false;
                 let mut n = 0;
+                let start = self.regs.now;
                 let stop = loop {
                     let pc = cpu.pc;
                     ring[*head & mask] = pc;
                     *head = head.wrapping_add(1);
-                    self.regs.now += 1;
+                    self.regs.now += if one { 1 } else { self.instr_cycles() };
                     self.since_enable = self.since_enable.saturating_add(1);
                     let ie_before = cpu.icr & tricore::ICR_IE != 0;
                     self.cur_pc = pc;
@@ -486,10 +541,12 @@ impl Machine {
                 steps += n;
                 // The PCP's share of all but the last step was waiting (or nothing); the
                 // last one runs for real, as it may see what that instruction wrote.
+                let last = if one { 1 } else { self.last_cycles };
                 if self.pcp_stall > 0 && self.regs.pcp_cs() & 1 != 0 {
-                    self.pcp_stall -= n - 1;
+                    let cycles = self.regs.now - start;
+                    self.pcp_stall = self.pcp_stall.saturating_sub(cycles - last);
                 }
-                self.pcp_step();
+                self.pcp_advance(last);
                 if let Some(end) = stop {
                     break 'run end;
                 }
@@ -922,6 +979,43 @@ mod tests {
             (a.cpu.pc, a.cpu.icr, a.regs.now)
         );
         assert_eq!(head, 200, "every step recorded");
+    }
+
+    /// With 1.5 cycles per instruction 200 instructions take 300 cycles, and the quiet
+    /// lane still takes the STM interrupt on the same instruction as single steps.
+    #[test]
+    fn fractional_cpi_advances_the_clock_and_keeps_the_lane_exact() {
+        use crate::periph::{STM_BASE, stm};
+        let setup = || {
+            let mut m = Machine::new(&[0; 0x2000], 0xA000_0000);
+            m.timing_mut().set("cpi=1.5").unwrap();
+            m.ssw_handoff();
+            m.cpu.biv = 0xA000_1000;
+            m.cpu.icr = tricore::ICR_IE;
+            m.write32(STM_BASE + stm::CMCON, 0x1f);
+            m.write32(STM_BASE + stm::CMP0, 40);
+            m.write32(STM_BASE + stm::ICR, 1);
+            m.write32(STM_BASE + stm::SRC0, (1 << 12) | 5);
+            m
+        };
+        let mut a = setup();
+        let t0 = a.regs.now;
+        for _ in 0..200 {
+            a.step().unwrap();
+        }
+        assert_eq!(a.regs.now - t0, 300);
+        let mut b = setup();
+        let mut ring = vec![0; 256];
+        let mut head = 0;
+        let mut done = 0;
+        while done < 200 {
+            done += b.run_n(200 - done, &mut ring, &mut head).steps;
+        }
+        assert_eq!(b.interrupts, a.interrupts);
+        assert_eq!(
+            (b.cpu.pc, b.cpu.icr, b.regs.now),
+            (a.cpu.pc, a.cpu.icr, a.regs.now)
+        );
     }
 
     #[test]

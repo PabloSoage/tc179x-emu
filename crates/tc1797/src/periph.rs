@@ -411,6 +411,10 @@ pub struct Timing {
     pub dflash_program: u64,
     /// Cycles a DFLASH sector erase keeps the bank busy ([`crate::pmu::ERASE_CYCLES`]).
     pub dflash_erase: u64,
+    /// CPU clock cycles per instruction, in thousandths (1000: one instruction per
+    /// cycle; 1500: two instructions every three cycles). The PCP runs one instruction
+    /// per cycle whatever this is. `[SUP]` one figure for every instruction.
+    pub cpi_milli: u64,
 }
 
 impl Default for Timing {
@@ -421,6 +425,7 @@ impl Default for Timing {
             msc_frame: MSC_FRAME_CYCLES,
             dflash_program: crate::pmu::PROGRAM_CYCLES,
             dflash_erase: crate::pmu::ERASE_CYCLES,
+            cpi_milli: 1000,
         }
     }
 }
@@ -428,7 +433,8 @@ impl Default for Timing {
 impl Timing {
     /// Set one figure from `key=value`. Keys: `shadow` (block the first N boundaries
     /// after `ENABLE`), `shadowmask` (bit mask of blocked boundaries, `0b…` or decimal),
-    /// `arb`, `msc`, `program`, `erase`.
+    /// `arb`, `msc`, `program`, `erase`, `cpi` (cycles per CPU instruction, at least 1,
+    /// with up to three decimals).
     ///
     /// # Errors
     /// An unknown key or a value that is not a number.
@@ -437,6 +443,14 @@ impl Timing {
             .split_once('=')
             .ok_or_else(|| format!("timing {kv:?}: expected key=value"))?;
         let v = v.trim();
+        if k.trim() == "cpi" {
+            let c: f64 = v.parse().map_err(|e| format!("timing {kv:?}: {e}"))?;
+            if !(1.0..=1000.0).contains(&c) {
+                return Err(format!("timing {kv:?}: cpi goes from 1 to 1000"));
+            }
+            self.cpi_milli = (c * 1000.0).round() as u64;
+            return Ok(());
+        }
         let n = if let Some(b) = v.strip_prefix("0b") {
             u64::from_str_radix(b, 2)
         } else {
