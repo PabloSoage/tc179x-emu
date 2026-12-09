@@ -6,12 +6,14 @@
 //! a [`tricore::Bus`]. It is the TC1797 analogue of the sibling project's SH7059 crate.
 //!
 //! **Status:** program flash (raw or Intel HEX), the on-chip RAMs with their cached and
-//! non-cached views, and peripheral space as a recording latch. No peripheral has
-//! behaviour yet.
+//! non-cached views, and peripheral space as a recording latch, with behaviour for the
+//! interrupt system, STM, watchdog, PLL/clocks, data flash, MultiCAN, SSC, MSC, ADC, GPTA,
+//! ports (as far as they reach the GPTA), DMA and the PCP.
 
 pub mod adc;
 pub mod boot;
 pub mod can;
+pub mod dma;
 pub mod gpta;
 pub mod gpta_io;
 pub mod ihex;

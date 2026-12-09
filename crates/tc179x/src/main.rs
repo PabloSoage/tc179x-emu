@@ -1142,6 +1142,12 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     }
     println!("  adc conversions: {:?}", m.adc_conversions());
+    let (transfers, htre) = m.dma_stats();
+    if transfers > 0 || htre != 0 {
+        println!(
+            "  dma: {transfers} transfer(s); hardware requests enabled on channels {htre:#06x}"
+        );
+    }
     let (frames, count) = m.ssc_frames();
     if count.iter().any(|&n| n > 0) {
         println!(

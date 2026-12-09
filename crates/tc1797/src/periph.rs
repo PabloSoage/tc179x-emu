@@ -611,6 +611,8 @@ pub struct Regs {
     pub(crate) gpta: crate::gpta::Gpta,
     /// The watchdog timer.
     pub(crate) wdt: crate::wdt::Wdt,
+    /// The DMA controller's state.
+    pub dma: crate::dma::Dma,
 }
 
 impl Regs {
@@ -875,6 +877,11 @@ impl Regs {
                 return b;
             }
         }
+        if Self::is_dma(a) {
+            if let Some(b) = self.dma_read(a) {
+                return b;
+            }
+        }
         if a & !3 == crate::pmu::FSR {
             return (self.dflash.fsr(self.now) >> (8 * (a & 3))) as u8;
         }
@@ -1004,6 +1011,9 @@ impl Regs {
             return;
         }
         if Self::is_wdt(a) && self.wdt_write(a, value) {
+            return;
+        }
+        if Self::is_dma(a) && self.dma_write(a, value) {
             return;
         }
         if self.msc_write(a, value) || self.stm_write(a, value) {

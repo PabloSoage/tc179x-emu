@@ -99,6 +99,8 @@ pub struct Machine {
     /// Set by every slow bus access (peripherals, DFLASH, unmapped, watched writes):
     /// those are the only things an instruction does that can wake the peripherals.
     touched: bool,
+    /// The DMA is moving data (its own writes must not start it again).
+    in_dma: bool,
     /// The CPU core. Boxed so each step moves it out and back as a pointer (the core
     /// needs the machine as its bus while it runs) instead of copying the register file.
     pub cpu: Box<Cpu>,
@@ -202,6 +204,7 @@ impl Machine {
             cycle_frac: 0,
             last_cycles: 1,
             touched: false,
+            in_dma: false,
             pcp_faults: Vec::new(),
             cpu: Box::new(Cpu::reset(entry)),
             spare: Some(Box::default()),
@@ -472,6 +475,12 @@ impl Machine {
         self.regs.adc.kernels.each_ref().map(|k| k.conversions)
     }
 
+    /// DMA transfers done, and the channels with hardware requests enabled now.
+    #[must_use]
+    pub fn dma_stats(&self) -> (u64, u16) {
+        (self.regs.dma.transfers, self.regs.dma.htre)
+    }
+
     /// Timing figures the model uses (see [`crate::periph::Timing`]).
     pub fn timing_mut(&mut self) -> &mut crate::periph::Timing {
         &mut self.regs.timing
@@ -517,6 +526,9 @@ impl Machine {
         let cycles = self.instr_cycles();
         self.regs.now += cycles;
         self.regs.tick();
+        if !self.regs.dma.queue.is_empty() {
+            self.dma_service();
+        }
         let k = self.since_enable;
         let shadow = k < 32 && self.regs.timing.irq_shadow_mask & (1u32 << k) != 0;
         self.since_enable = k.saturating_add(1);
@@ -798,6 +810,48 @@ impl Machine {
     }
 }
 
+impl Machine {
+    /// Serve the DMA channels with a request: their moves go through the bus like the
+    /// core's (see [`crate::dma`]). Not re-entered from the moves' own writes.
+    fn dma_service(&mut self) {
+        if self.in_dma {
+            return;
+        }
+        self.in_dma = true;
+        let mut budget = 1 << 16;
+        while !self.regs.dma.queue.is_empty() && budget > 0 {
+            let ch = self.regs.dma.queue.remove(0);
+            while let Some(mv) = self.regs.dma_begin(ch) {
+                let base = crate::dma::channel_base(ch);
+                for _ in 0..mv.moves {
+                    let s = self.regs.word_u32(base + 0x10);
+                    let d = self.regs.word_u32(base + 0x14);
+                    match mv.width {
+                        1 => {
+                            let v = self.read8(s);
+                            self.write8(d, v);
+                        }
+                        2 => {
+                            let v = self.read16(s);
+                            self.write16(d, v);
+                        }
+                        _ => {
+                            let v = self.read32(s);
+                            self.write32(d, v);
+                        }
+                    }
+                    self.regs.dma_step_addresses(ch, mv.width);
+                }
+                budget -= 1;
+                if !self.regs.dma_transfer_done(ch) || budget == 0 {
+                    break;
+                }
+            }
+        }
+        self.in_dma = false;
+    }
+}
+
 /// The slow halves of the bus: anything that is not a plain flash or RAM access
 /// (DFLASH, peripherals, unmapped space, watched writes). Kept out of line so the fast
 /// halves inline into the core.
@@ -868,6 +922,9 @@ impl Machine {
         if map::is_peripheral(a) {
             self.peripherals.entry(a).or_default().writes += 1;
             self.regs.write(a, value);
+            if !self.regs.dma.queue.is_empty() {
+                self.dma_service();
+            }
             return;
         }
         if Self::flash_offset(addr).is_some() {
@@ -1007,6 +1064,66 @@ mod tests {
         assert!(m.poke_ram(0xD000_0100, 0xA5), "RAM accepts the hold");
         assert_eq!(m.peek(0xD000_0100), Some(0xA5));
         assert!(!m.poke_ram(0x8000_0000, 0xFF), "flash is not RAM");
+    }
+
+    /// A software-requested DMA transaction copies its block at once, counts down to 0,
+    /// raises its interrupt node and leaves no request pending.
+    #[test]
+    fn software_dma_transaction_copies_a_block_and_interrupts() {
+        use crate::dma::{DMA_BASE, channel_base};
+        let mut m = Machine::new(&[0; 0x100], 0xA000_0000);
+        for i in 0..4u32 {
+            m.write32(0xD000_0100 + 4 * i, 0x1111_1111 * (i + 1));
+        }
+        let b = channel_base(2);
+        // TREL 4, RROAT (one request runs the whole transaction), 32-bit moves.
+        m.write32(b + 4, 4 | 1 << 19 | 2 << 21);
+        m.write32(b + 8, 2 << 2); // INTCT 10: interrupt when TCOUNT = IRDV (0), SR0
+        // Both addresses +4 per move, 32 KB circular buffers (no wrap here).
+        m.write32(b + 0xC, 0x8 | 0x80 | 0xF00 | 0xF000);
+        m.write32(b + 0x10, 0xD000_0100);
+        m.write32(b + 0x14, 0xD000_0200);
+        m.write32(DMA_BASE + 0x2FC, 0x1000 | 0x20); // DMA_SRC0: SRE, priority 0x20
+        m.write32(DMA_BASE + 0x18, 1 << 2); // STREQ.SCH02
+        for i in 0..4u32 {
+            assert_eq!(m.read32(0xD000_0200 + 4 * i), 0x1111_1111 * (i + 1));
+        }
+        assert_eq!(m.read32(b), 0, "TCOUNT");
+        assert_eq!(m.read32(b + 0x14), 0xD000_0210, "DADR follows the moves");
+        assert_eq!(m.read32(DMA_BASE + 0x14) & 0xffff, 0, "no request pending");
+        assert_eq!(m.read32(DMA_BASE + 0x54) & 0xffff, 1 << 2, "INTSR.ICH02");
+        assert_ne!(m.read32(DMA_BASE + 0x2FC) & 0x2000, 0, "SRR of DMA_SRC0");
+        assert_eq!(m.regs.dma.transfers, 4);
+    }
+
+    /// An ADC result whose event points at ADC_SR1 starts a hardware transfer of a
+    /// channel selecting it (PRSEL 3), moving the result while its request lasts.
+    #[test]
+    fn adc_result_event_requests_a_dma_transfer() {
+        use crate::adc::reg;
+        use crate::dma::{DMA_BASE, channel_base};
+        use crate::periph::ADC_BASES;
+        let mut m = Machine::new(&[0; 0x100], 0xA000_0000);
+        let a = ADC_BASES[0];
+        m.regs.adc.set_input(0, 14, 5.0);
+        m.write32(a + reg::CHCTR0 + 14 * 4, 0xE000); // CH14 → RESR14
+        m.write32(a + reg::RCR0 + 14 * 4, 0x10); // IEN
+        m.write32(a + reg::REVNPR0 + 4, 1 << 24); // result 14 → SR1
+        let b = channel_base(1);
+        m.write32(b + 4, 2 | 3 << 12 | 1 << 21); // TREL 2, PRSEL 3, 16-bit
+        m.write32(b + 0xC, 0x80 | 0x8000); // destination +2, 256-byte buffer
+        m.write32(b + 0x10, a + reg::RESR0 + 14 * 4);
+        m.write32(b + 0x14, 0xD000_0300);
+        m.write32(DMA_BASE + 0x1C, 1 << 1); // HTREQ.ECH01
+        m.regs.adc_sr(0, 1);
+        m.step().unwrap();
+        assert_eq!(m.regs.dma.transfers, 1);
+        assert_eq!(m.read32(b + 0x14), 0xD000_0302);
+        assert_eq!(
+            m.read32(DMA_BASE + 0x14),
+            1 << 17,
+            "HTRE01 on, nothing pending"
+        );
     }
 
     #[test]

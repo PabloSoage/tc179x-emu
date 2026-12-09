@@ -393,9 +393,18 @@ impl Regs {
     }
 
     /// Raise `ADCy_SR<line>` of `kernel`: its node, and the trigger inputs it feeds.
-    fn adc_sr(&mut self, kernel: usize, line: u8) {
+    pub(crate) fn adc_sr(&mut self, kernel: usize, line: u8) {
         if let Some(n) = sr_node(kernel, line) {
             self.set_srr(n, true);
+        }
+        // The module-level line ADC_SRn (Table 23-12) also feeds the DMA request inputs.
+        let module = match (kernel, line) {
+            (0 | 1, l) | (2, l @ 4..=7) => Some(l),
+            (2, l @ 0..=3) => Some(8 + l),
+            _ => None,
+        };
+        if let Some(n) = module {
+            self.dma_request(crate::dma::Line::Adc(n));
         }
         if line == 6 {
             for k in 0..3 {
