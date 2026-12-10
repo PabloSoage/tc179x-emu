@@ -455,6 +455,9 @@ pub struct Gpta {
     /// Per unit (0, 1): the input lines whose pin is on that unit's alternate output, with
     /// the cell OMCR puts on it. `None` after OMCR or a port's IOCR changed.
     pub(crate) pin_map: Option<[Vec<(u8, Cell)>; 2]>,
+    /// Per unit (0, 1): the LTCs some GTC captures (GIMG2/3), as a bit mask. `None` after
+    /// the multiplexer array changed.
+    pub(crate) gtc_ltc_map: Option<[u64; 2]>,
     /// The last [`Gpta::ltc_trace_cap`] LTC output changes: (CPU cycle, unit, cell, level).
     pub ltc_trace: std::collections::VecDeque<(u64, u8, u8, bool)>,
     /// How many output changes [`Gpta::ltc_trace`] keeps (0: no trace).
@@ -479,6 +482,7 @@ impl Default for Gpta {
             probes: Vec::new(),
             pulses: Vec::new(),
             pin_map: None,
+            gtc_ltc_map: None,
             ltc_trace: std::collections::VecDeque::new(),
             ltc_trace_cap: 0,
             ltc_trace_only: Vec::new(),
@@ -588,6 +592,43 @@ impl Regs {
             let unit = &mut self.gpta.units[u];
             unit.ltc[k].x = y;
             unit.events += 1;
+            // The capture event runs down the event line through the inactive compare
+            // cells (an active cell or another capture cell puts out its own event) and
+            // resets a reset-mode timer below (§22.3.6.7, Compare()/Timer()).
+            if let Some(j) = timer {
+                let si = unit.ltc[j].slv;
+                let blocked = (j + 1..k).any(|i| {
+                    let c = unit.ctr[i];
+                    match mode(c) {
+                        0 => true,
+                        1 => {
+                            let (sol, soh) = (c & 0x10 != 0, c & 0x20 != 0);
+                            (si && soh) || (!si && sol)
+                        }
+                        _ => false,
+                    }
+                });
+                if !blocked && mode(unit.ctr[j]) == 3 && unit.ltc[j].cen {
+                    // Bring the timer to now first, so the reset applies from here on.
+                    let x = self.gpta_x(u, j) as u16;
+                    let ticks = self.gpta_ticks(self.now);
+                    let pll_now = self.pll_emitted(Self::pll_unit(u), ticks);
+                    let unit = &mut self.gpta.units[u];
+                    if let Some(c) = unit.chains.iter_mut().find(|c| c.timer == j) {
+                        if c.div > 0 {
+                            c.pulses = if c.div == PLL_DIV {
+                                pll_now
+                            } else {
+                                ticks / c.div
+                            };
+                        }
+                    }
+                    unit.ltc[j].x = x;
+                    unit.ltc[j].reset = true;
+                    self.gpta.due = self.now;
+                }
+            }
+            let unit = &mut self.gpta.units[u];
             if ctr & 4 != 0 {
                 unit.ltc[k].cen = false;
             }
@@ -597,6 +638,35 @@ impl Regs {
                 self.set_srr(BASES[u] + 0x7FC - 4 * (22 + k as u32 / 4), true);
             }
             if let Some(v) = change {
+                self.gpta_output(u, k, v);
+            }
+        }
+    }
+
+    /// An edge on `src`: timers in edge mode (ILM = 0) whose input it is and that count
+    /// that edge (RED/FED) take one counting pulse, with everything it sets off.
+    pub(crate) fn ltc_count_edge(&mut self, u: usize, src: crate::gpta_io::Source, level: bool) {
+        for ci in 0..self.gpta.units[u].chains.len() {
+            let c = self.gpta.units[u].chains[ci];
+            if c.div != 0 {
+                continue; // clock bus timers are run by gpta_tick
+            }
+            let ctr = self.gpta.units[u].ctr[c.timer];
+            if !is_timer(ctr) || ctr & 0x100 != 0 || !self.gpta.units[u].ltc[c.timer].cen {
+                continue;
+            }
+            if ctr & if level { 0x10 } else { 0x20 } == 0 {
+                continue;
+            }
+            if self.gpta.units[u].ltc_source(c.timer) != Some(src) {
+                continue;
+            }
+            let changes = self.gpta.units[u].pulse(c);
+            let new = std::mem::take(&mut self.gpta.units[u].req);
+            for k in (0..CELLS).filter(|k| new >> k & 1 != 0) {
+                self.set_srr(BASES[u] + 0x7FC - 4 * (22 + k as u32 / 4), true);
+            }
+            for (k, v) in changes {
                 self.gpta_output(u, k, v);
             }
         }
@@ -687,6 +757,7 @@ impl Regs {
         self.echo_output(u, k, level);
         self.probe_output(u, k, level);
         self.pin_follow(u, Cell::Ltc(k), level);
+        self.gtc_ltc_edge(u, k, level);
         if u != 0 || self.word_u32(BASES[0] + MRACTL) & 1 == 0 {
             return; // trigger lines are GPTA0's; MAEN off holds them low
         }
@@ -790,6 +861,7 @@ impl Regs {
                     unit.mra_fill += 1;
                 }
                 self.gpta.pin_map = None;
+                self.gpta.gtc_ltc_map = None;
             }
             return true;
         }
@@ -976,6 +1048,69 @@ mod tests {
         }
         r.gpta_input(0, 1, true);
         assert_eq!(r.gpta_x(0, 1), first, "one shot");
+    }
+
+    fn load_mra(r: &mut Regs, mra: &[u32; MRA_WORDS]) {
+        let b = BASES[0];
+        w32(r, b + FDR, 0x80e4);
+        w32(r, b + MRACTL, 2);
+        for &w in mra {
+            w32(r, b + MRADIN, w);
+        }
+        w32(r, b + MRACTL, 1);
+    }
+
+    /// The EDC17's sensor-supply sequence counter: GTC26 captures both edges of LTC59
+    /// and toggles its output each time; LTC60, a free-running timer on GTC26's output
+    /// counting both edges, counts them (GIMCR LTC source, GTC capture OCM, edge timers).
+    #[test]
+    fn edge_timer_counts_a_gtc_driven_by_an_ltc() {
+        let mut r = Regs::default();
+        let mut mra = [0u32; MRA_WORDS];
+        mra[47] = 0xB3 << 16; // GIMCRL3: GTC26 <- LTCG7 line 3 (LTC59)
+        mra[30] = 0xA2; // LIMCRH7: LTC60 <- GTCG3 line 2 (GTC26)
+        load_mra(&mut r, &mra);
+        let b = BASES[0];
+        w32(&mut r, b + 0x100 + 8 * 26, 0x0831); // GTC26: capture, both edges, toggle
+        w32(&mut r, b + LTC_CTR + 8 * 60, 0x0032); // LTC60: free-running, both edges
+        for i in 0..30 {
+            r.gtc_ltc_edge(0, 59, i % 2 == 0);
+        }
+        assert_eq!(r.gpta_x(0, 60), 30);
+    }
+
+    /// A capture cell's event runs down through inactive compare cells and resets the
+    /// reset timer below, whose coherent update then toggles its select line.
+    #[test]
+    fn capture_event_resets_the_reset_timer_below() {
+        let mut r = Regs::default();
+        let mut mra = [0u32; MRA_WORDS];
+        mra[31] = 0xB0; // LIMCRL7: LTC56 <- CLK0
+        mra[30] = 0xA2; // LIMCRH7: LTC60 <- GTC26
+        load_mra(&mut r, &mra);
+        let b = BASES[0];
+        w32(&mut r, b + LTC_CTR + 8 * 56, 0x0343); // reset timer, level, SLO, CUD
+        for k in 57..60 {
+            w32(&mut r, b + LTC_CTR + 8 * k, 0x2011); // compare, active on SI low only
+            w32(&mut r, b + LTC_CTR + 8 * k + 4, 0x7000);
+        }
+        w32(&mut r, b + LTC_CTR + 8 * 60, 0x0010); // capture on rising edges
+        for _ in 0..2000 {
+            r.now += 1;
+            r.tick();
+        }
+        let before = r.gpta_x(0, 56);
+        assert!(before > 100, "timer runs: {before}");
+        // GTC26 output set at once (OIA, OCM = 11): a rising edge for LTC60.
+        r.write(b + 0x100 + 8 * 26 + 1, 0x58);
+        assert_eq!(r.gpta_x(0, 60), before, "captured the timer");
+        // About 11 f_GPTA ticks (one every ~9 CPU cycles).
+        for _ in 0..100 {
+            r.now += 1;
+            r.tick();
+        }
+        assert!(r.gpta_x(0, 56) < 16, "reset: {}", r.gpta_x(0, 56));
+        assert!(!r.gpta.units[0].ltc[56].slv, "select line toggled by CUD");
     }
 
     /// A timer on CLK1 counts the PLL's microticks: 3 every 13 f_GPTA clocks here.

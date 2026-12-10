@@ -173,6 +173,8 @@ pub(crate) enum Source {
     Fpc(u8),
     /// Output of GTCk.
     Gtc(u8),
+    /// Output of LTCk (a GTC input through GIMG2/GIMG3).
+    Ltc(u8),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -514,8 +516,9 @@ impl Regs {
                 self.gtc_capture(u, g, level);
             }
         }
-        // LTCs capturing it.
+        // LTCs capturing it, and timers counting its edges.
         self.ltc_capture_edge(u, src, level);
+        self.ltc_count_edge(u, src, level);
         // DCMs fed by FPC0/2/3/5 (PDL in feed-through).
         if let Source::Fpc(k) = src {
             let pdl = self.gw(u, PDLCTR);
@@ -766,6 +769,7 @@ impl Regs {
                             Source::In(n) => format!("IN{n}"),
                             Source::Fpc(n) => format!("FPC{n}"),
                             Source::Gtc(n) => format!("GTC{n}"),
+                            Source::Ltc(n) => format!("LTC{n}"),
                         };
                         (g, t)
                     })
@@ -832,8 +836,41 @@ impl Regs {
         match (byte >> 4) & 7 {
             0 => Some(Source::In(8 * grp as u8 + line)),
             1 if grp < 3 => Some(Source::In(32 + 8 * grp as u8 + line)),
+            // GIMG2 = LTC group g, GIMG3 = LTC group g + 4 (Table 22-13, p. 1979).
+            2 => Some(Source::Ltc(8 * grp as u8 + line)),
+            3 => Some(Source::Ltc(32 + 8 * grp as u8 + line)),
             4 if line < 6 => Some(Source::Fpc(line)),
             _ => None,
+        }
+    }
+
+    /// LTC `k` of unit `u` changed its output: GTCs capturing it see the edge.
+    pub(crate) fn gtc_ltc_edge(&mut self, u: usize, k: usize, level: bool) {
+        if u > 1 {
+            return;
+        }
+        let map = match self.gpta.gtc_ltc_map {
+            Some(m) => m,
+            None => {
+                let mut m = [0u64; 2];
+                for (unit, mask) in m.iter_mut().enumerate() {
+                    for g in 0..32 {
+                        if let Some(Source::Ltc(l)) = self.gtc_source(unit, g) {
+                            *mask |= 1 << l;
+                        }
+                    }
+                }
+                self.gpta.gtc_ltc_map = Some(m);
+                m
+            }
+        };
+        if map[u] >> k & 1 == 0 {
+            return;
+        }
+        for g in 0..32usize {
+            if self.gtc_source(u, g) == Some(Source::Ltc(k as u8)) {
+                self.gtc_capture(u, g, level);
+            }
         }
     }
 
@@ -890,10 +927,23 @@ impl Regs {
             io.gtc[g].cen = false;
         }
         io.srs[1] |= 1 << g;
+        // The capture event also acts on the output (OCM[1:0], GTC algorithm p. 2009).
+        let old = io.gtc[g].out;
+        let new = match (ctr >> 11) & 3 {
+            1 => !old,
+            2 => false,
+            3 => true,
+            _ => old,
+        };
+        io.gtc[g].out = new;
         if ctr & 8 != 0 {
             let redirect = g % 2 == 1 && self.gw(u, SRNR) >> (g / 2) & 1 != 0;
             let y = if redirect { 22 + g / 2 } else { 6 + g / 2 };
             self.gpta_sr(u, y);
+        }
+        if new != old {
+            self.gpta_edge(u, Source::Gtc(g as u8), new);
+            self.pin_follow(u, crate::gpta::Cell::Gtc(g), new);
         }
     }
 
@@ -1011,8 +1061,8 @@ impl Regs {
                 if r % 8 == 4 {
                     io.gtc[g].x
                 } else {
-                    let ctr = self.gw(u, r) & !(0x4400);
-                    ctr | u32::from(io.gtc[g].cen) << 10
+                    let ctr = self.gw(u, r) & !0xC400;
+                    ctr | u32::from(io.gtc[g].cen) << 10 | u32::from(io.gtc[g].out) << 15
                 }
             }
             _ => return None,
@@ -1065,6 +1115,33 @@ impl Regs {
                 c.last = v;
                 self.gpta.due = self.now;
                 false
+            }
+            _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r)
+                && r % 8 == 0
+                && byte == 1
+                && value & 0x40 != 0 =>
+            {
+                // OIA: the OCM action now (`[CIT]` GTCCTRk.OIA, p. 2051), then OIA reads 0.
+                let g = ((r - GTC_CTR) / 8) as usize;
+                let ocm = (u32::from(value) >> 3) & 3;
+                let c = &mut self.gpta.units[u].io.gtc[g];
+                let old = c.out;
+                c.out = match ocm {
+                    1 => !old,
+                    2 => false,
+                    3 => true,
+                    _ => old,
+                };
+                let new = c.out;
+                let w = self.gw(u, r) & !0x4000;
+                for (i, b) in w.to_le_bytes().into_iter().enumerate() {
+                    self.latch.insert(BASES[u] + r + i as u32, b);
+                }
+                if new != old {
+                    self.gpta_edge(u, Source::Gtc(g as u8), new);
+                    self.pin_follow(u, crate::gpta::Cell::Gtc(g), new);
+                }
+                true
             }
             _ if (GTC_CTR..GTC_CTR + 0x100).contains(&r) && r % 8 == 4 && byte == 2 => {
                 let g = ((r - GTC_CTR) / 8) as usize;
@@ -1267,6 +1344,25 @@ mod tests {
         for (i, b) in v.to_le_bytes().into_iter().enumerate() {
             r.latch.insert(a + i as u32, b);
         }
+    }
+
+    /// A GTC control write with OIA does its OCM action at once: a set output is cleared,
+    /// the edge reaches the cells listening, and OIA is not kept.
+    #[test]
+    fn gtc_immediate_action_clears_its_output_now() {
+        let mut r = Regs::default();
+        let ctr26 = BASES[0] + GTC_CTR + 8 * 26;
+        r.gpta.units[0].io.gtc[26].out = true;
+        // OIA with OCM = 010 (clear), as the firmware writes it (byte 1 = 0x50).
+        r.write(ctr26, 0x03);
+        r.write(ctr26 + 1, 0x50);
+        assert!(!r.gpta.units[0].io.gtc[26].out);
+        assert_eq!(r.word_u32(ctr26) & 0x4000, 0, "OIA reads back 0");
+        let read = u32::from(r.read(ctr26 + 1)) << 8;
+        assert_eq!(read & 0x8000, 0, "OUT shows the cleared output");
+        // OCM = 011 with OIA sets it again.
+        r.write(ctr26 + 1, 0x58);
+        assert!(r.gpta.units[0].io.gtc[26].out);
     }
 
     #[test]
