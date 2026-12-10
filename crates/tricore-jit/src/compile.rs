@@ -31,6 +31,26 @@ const fn cpu_psw() -> i32 {
 }
 
 #[inline]
+const fn cpu_pcxi() -> i32 {
+    offset_of!(Cpu, pcxi) as i32
+}
+
+#[inline]
+const fn cpu_fcx() -> i32 {
+    offset_of!(Cpu, fcx) as i32
+}
+
+#[inline]
+const fn cpu_lcx() -> i32 {
+    offset_of!(Cpu, lcx) as i32
+}
+
+#[inline]
+const fn cpu_icr() -> i32 {
+    offset_of!(Cpu, icr) as i32
+}
+
+#[inline]
 const fn bits(w: u32, lo: u32, hi: u32) -> u32 {
     let width = hi - lo + 1;
     let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
@@ -554,6 +574,332 @@ fn emit_mul32(asm: &mut Asm, dst_d: usize) {
     asm.mov32_mr(Reg::Rbp, cpu_d(dst_d), Reg::Rax);
 }
 
+/// Compute `csa_address(link)` from `link` in `Reg::Rax` into `Reg::Rcx`.
+/// Clobbers `Reg::Rdx`.
+fn emit_csa_addr(asm: &mut Asm) {
+    // ((link & 0x000f_0000) << 12) | ((link & 0x0000_ffff) << 6)
+    asm.mov32_rr(Reg::Rcx, Reg::Rax);
+    asm.and32_ri(Reg::Rcx, 0x000f_0000);
+    asm.shl32_ri(Reg::Rcx, 12);
+    asm.mov32_rr(Reg::Rdx, Reg::Rax);
+    asm.and32_ri(Reg::Rdx, 0x0000_ffff);
+    asm.shl32_ri(Reg::Rdx, 6);
+    asm.or32_rr(Reg::Rcx, Reg::Rdx);
+}
+
+/// Look up `write_table[rcx >> 13]` into `Reg::Rdx`, jumping to `l_slow` if 0.
+/// Clobbers `Reg::Rax`.
+fn emit_csa_host_ptr(asm: &mut Asm, l_slow: Label) {
+    asm.mov32_rr(Reg::Rax, Reg::Rcx);
+    asm.shr32_ri(Reg::Rax, 13);
+    asm.mov64_rm_sib(Reg::Rdx, Reg::R13, Reg::Rax, 3, 0);
+    asm.test64_rr(Reg::Rdx, Reg::Rdx);
+    asm.jcc(Cc::E, l_slow);
+    asm.add64_rr(Reg::Rdx, Reg::Rcx); // RDX = host pointer to 64-byte CSA!
+}
+
+/// Fallback exit before executing the current instruction at `insn_pc`.
+fn emit_fallback_before(asm: &mut Asm, count_before: u64, insn_pc: u32, exit_machine: *const u8) {
+    if count_before > 0 {
+        asm.sub64_ri(Reg::R14, count_before as i32);
+    }
+    asm.mov32_mi(Reg::Rbp, cpu_pc(), insn_pc);
+    emit_jmp_abs(asm, exit_machine);
+}
+
+/// Fast native `CALL` (`next_pc` is `A[11]` return address; `target_pc` is `Some(t)` or in `R9d`).
+fn emit_call_fast(
+    asm: &mut Asm,
+    insn_pc: u32,
+    next_pc: u32,
+    target_pc: Option<u32>,
+    count_before: u64,
+    exit_dispatch: *const u8,
+    exit_machine: *const u8,
+) {
+    let l_slow = asm.label();
+    let l_no_cde = asm.label();
+    let l_inc = asm.label();
+    let l_psw_done = asm.label();
+
+    // 1. Check FCX != 0 && FCX != LCX
+    asm.mov32_rm(Reg::R10, Reg::Rbp, cpu_fcx());
+    asm.test32_rr(Reg::R10, Reg::R10);
+    asm.jcc(Cc::E, l_slow);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_lcx());
+    asm.cmp32_rr(Reg::R10, Reg::Rcx);
+    asm.jcc(Cc::E, l_slow);
+
+    // 2. Check PSW.CDC won't overflow: if (psw & 0x80 != 0) && (psw & 0x7f >= 0x3f) -> slow
+    asm.mov32_rm(Reg::Rsi, Reg::Rbp, cpu_psw());
+    asm.test32_ri(Reg::Rsi, 0x80);
+    asm.jcc(Cc::E, l_no_cde);
+    asm.mov32_rr(Reg::Rcx, Reg::Rsi);
+    asm.and32_ri(Reg::Rcx, 0x7f);
+    asm.cmp32_ri(Reg::Rcx, 0x3f);
+    asm.jcc(Cc::Ae, l_slow);
+    asm.bind(l_no_cde);
+
+    // 3. CSA host ptr from FCX (in R10D)
+    asm.mov32_rr(Reg::Rax, Reg::R10);
+    emit_csa_addr(asm);
+    emit_csa_host_ptr(asm, l_slow); // RDX = host CSA ptr
+
+    // 4. Read new_fcx = [rdx + 0], save upper context (16 dwords)
+    asm.mov32_rm(Reg::R8, Reg::Rdx, 0); // R8D = new_fcx
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_pcxi());
+    asm.mov32_mr(Reg::Rdx, 0, Reg::Rcx);
+    asm.mov32_rr(Reg::Rcx, Reg::Rsi);
+    asm.or32_ri(Reg::Rcx, 0x80);
+    asm.mov32_mr(Reg::Rdx, 4, Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(10));
+    asm.mov32_mr(Reg::Rdx, 8, Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(11));
+    asm.mov32_mr(Reg::Rdx, 12, Reg::Rcx);
+    for i in 0..4 {
+        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(8 + i));
+        asm.mov32_mr(Reg::Rdx, 16 + (i as i32) * 4, Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(12 + i));
+        asm.mov32_mr(Reg::Rdx, 32 + (i as i32) * 4, Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(12 + i));
+        asm.mov32_mr(Reg::Rdx, 48 + (i as i32) * 4, Reg::Rcx);
+    }
+
+    // 5. Update PCXI = ((icr & 0xff) << 24) | ((icr & 0x100) << 15) | (1 << 22) | (old_fcx & 0xf_ffff)
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_icr());
+    asm.mov32_rr(Reg::Rdi, Reg::Rcx);
+    asm.and32_ri(Reg::Rdi, 0xff);
+    asm.shl32_ri(Reg::Rdi, 24);
+    asm.and32_ri(Reg::Rcx, 0x100);
+    asm.shl32_ri(Reg::Rcx, 15);
+    asm.or32_rr(Reg::Rdi, Reg::Rcx);
+    asm.or32_ri(Reg::Rdi, 1 << 22);
+    asm.mov32_rr(Reg::Rcx, Reg::R10);
+    asm.and32_ri(Reg::Rcx, 0x000f_ffff);
+    asm.or32_rr(Reg::Rdi, Reg::Rcx);
+    asm.mov32_mr(Reg::Rbp, cpu_pcxi(), Reg::Rdi);
+
+    // 6. Update FCX = (old_fcx & 0xfff0_0000) | (new_fcx & 0x000f_ffff)
+    asm.and32_ri(Reg::R10, 0xfff0_0000u32 as i32);
+    asm.and32_ri(Reg::R8, 0x000f_ffff);
+    asm.or32_rr(Reg::R10, Reg::R8);
+    asm.mov32_mr(Reg::Rbp, cpu_fcx(), Reg::R10);
+
+    // 7. A[11] = next_pc; PSW = if (rsi & 0x80 != 0) { rsi + 1 } else { rsi | 0x80 }
+    asm.mov32_mi(Reg::Rbp, cpu_a(11), next_pc);
+    asm.test32_ri(Reg::Rsi, 0x80);
+    asm.jcc(Cc::Ne, l_inc);
+    asm.or32_ri(Reg::Rsi, 0x80);
+    asm.jmp(l_psw_done);
+    asm.bind(l_inc);
+    asm.add32_ri(Reg::Rsi, 1);
+    asm.bind(l_psw_done);
+    asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rsi);
+
+    // 8. Exit to target_pc
+    let count_after = count_before + 1;
+    match target_pc {
+        Some(t) => emit_exit_const_pc(asm, count_after, t, exit_dispatch),
+        None => {
+            asm.mov32_rr(Reg::Rax, Reg::R9);
+            emit_exit_rax_pc(asm, count_after, exit_dispatch);
+        }
+    }
+
+    asm.bind(l_slow);
+    emit_fallback_before(asm, count_before, insn_pc, exit_machine);
+}
+
+/// Fast native `RET` (`target = A[11] & !1`).
+fn emit_ret_fast(
+    asm: &mut Asm,
+    insn_pc: u32,
+    count_before: u64,
+    exit_dispatch: *const u8,
+    exit_machine: *const u8,
+) {
+    let l_slow = asm.label();
+    let l_no_cde = asm.label();
+
+    // 1. Check PSW.CDC won't underflow: if (psw & 0x80 != 0) { if (psw & 0x7f == 0 || psw & 0x7f >= 0x40) -> slow }
+    asm.mov32_rm(Reg::Rsi, Reg::Rbp, cpu_psw());
+    asm.test32_ri(Reg::Rsi, 0x80);
+    asm.jcc(Cc::E, l_no_cde);
+    asm.mov32_rr(Reg::Rcx, Reg::Rsi);
+    asm.and32_ri(Reg::Rcx, 0x7f);
+    asm.test32_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cc::E, l_slow);
+    asm.cmp32_ri(Reg::Rcx, 0x40);
+    asm.jcc(Cc::Ae, l_slow);
+    asm.sub32_ri(Reg::Rsi, 1);
+    asm.bind(l_no_cde);
+
+    // 2. Check PCXI[19:0] != 0 && PCXI.UL != 0
+    asm.mov32_rm(Reg::R10, Reg::Rbp, cpu_pcxi());
+    asm.test32_ri(Reg::R10, 0x000f_ffff);
+    asm.jcc(Cc::E, l_slow);
+    asm.test32_ri(Reg::R10, 1 << 22);
+    asm.jcc(Cc::E, l_slow);
+
+    // 3. CSA host ptr from PCXI (in R10D)
+    asm.mov32_rr(Reg::Rax, Reg::R10);
+    emit_csa_addr(asm);
+    emit_csa_host_ptr(asm, l_slow); // RDX = host CSA ptr
+
+    // 4. Target PC = A[11] & !1 (into R9D)
+    asm.mov32_rm(Reg::R9, Reg::Rbp, cpu_a(11));
+    asm.and32_ri(Reg::R9, !1i32);
+
+    // 5. Restore upper context from [rdx]
+    asm.mov32_rm(Reg::R8, Reg::Rdx, 0);  // R8D = new_pcxi
+    asm.mov32_rm(Reg::Rdi, Reg::Rdx, 4); // EDI = new_psw
+    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 8);
+    asm.mov32_mr(Reg::Rbp, cpu_a(10), Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 12);
+    asm.mov32_mr(Reg::Rbp, cpu_a(11), Reg::Rcx);
+    for i in 0..4 {
+        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 16 + (i as i32) * 4);
+        asm.mov32_mr(Reg::Rbp, cpu_d(8 + i), Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 32 + (i as i32) * 4);
+        asm.mov32_mr(Reg::Rbp, cpu_a(12 + i), Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 48 + (i as i32) * 4);
+        asm.mov32_mr(Reg::Rbp, cpu_d(12 + i), Reg::Rcx);
+    }
+
+    // 6. Free context: [rdx] = fcx; fcx = (fcx & 0xfff0_0000) | (pcxi & 0x000f_ffff); pcxi = new_pcxi
+    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_fcx());
+    asm.mov32_mr(Reg::Rdx, 0, Reg::Rax);
+    asm.and32_ri(Reg::Rax, 0xfff0_0000u32 as i32);
+    asm.and32_ri(Reg::R10, 0x000f_ffff);
+    asm.or32_rr(Reg::Rax, Reg::R10);
+    asm.mov32_mr(Reg::Rbp, cpu_fcx(), Reg::Rax);
+    asm.mov32_mr(Reg::Rbp, cpu_pcxi(), Reg::R8);
+
+    // 7. PSW = (new_psw & !0x0300_0000) | (old_psw & 0x0300_0000)
+    asm.and32_ri(Reg::Rdi, !0x0300_0000i32);
+    asm.and32_ri(Reg::Rsi, 0x0300_0000);
+    asm.or32_rr(Reg::Rdi, Reg::Rsi);
+    asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdi);
+
+    // 8. Exit to target PC (R9D)
+    asm.mov32_rr(Reg::Rax, Reg::R9);
+    emit_exit_rax_pc(asm, count_before + 1, exit_dispatch);
+
+    asm.bind(l_slow);
+    emit_fallback_before(asm, count_before, insn_pc, exit_machine);
+}
+
+/// Fast native `SVLCX` (does not end basic block).
+fn emit_svlcx_fast(asm: &mut Asm, insn_pc: u32, count_before: u64, exit_machine: *const u8) {
+    let l_slow = asm.label();
+    let l_done = asm.label();
+
+    // 1. Check FCX != 0 && FCX != LCX
+    asm.mov32_rm(Reg::R10, Reg::Rbp, cpu_fcx());
+    asm.test32_rr(Reg::R10, Reg::R10);
+    asm.jcc(Cc::E, l_slow);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_lcx());
+    asm.cmp32_rr(Reg::R10, Reg::Rcx);
+    asm.jcc(Cc::E, l_slow);
+
+    // 2. CSA host ptr
+    asm.mov32_rr(Reg::Rax, Reg::R10);
+    emit_csa_addr(asm);
+    emit_csa_host_ptr(asm, l_slow);
+
+    // 3. Read new_fcx = [rdx], save lower context
+    asm.mov32_rm(Reg::R8, Reg::Rdx, 0);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_pcxi());
+    asm.mov32_mr(Reg::Rdx, 0, Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(11));
+    asm.mov32_mr(Reg::Rdx, 4, Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(2));
+    asm.mov32_mr(Reg::Rdx, 8, Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(3));
+    asm.mov32_mr(Reg::Rdx, 12, Reg::Rcx);
+    for i in 0..4 {
+        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(i));
+        asm.mov32_mr(Reg::Rdx, 16 + (i as i32) * 4, Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(4 + i));
+        asm.mov32_mr(Reg::Rdx, 32 + (i as i32) * 4, Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(4 + i));
+        asm.mov32_mr(Reg::Rdx, 48 + (i as i32) * 4, Reg::Rcx);
+    }
+
+    // 4. Update PCXI (UL = 0)
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_icr());
+    asm.mov32_rr(Reg::Rdi, Reg::Rcx);
+    asm.and32_ri(Reg::Rdi, 0xff);
+    asm.shl32_ri(Reg::Rdi, 24);
+    asm.and32_ri(Reg::Rcx, 0x100);
+    asm.shl32_ri(Reg::Rcx, 15);
+    asm.or32_rr(Reg::Rdi, Reg::Rcx);
+    asm.mov32_rr(Reg::Rcx, Reg::R10);
+    asm.and32_ri(Reg::Rcx, 0x000f_ffff);
+    asm.or32_rr(Reg::Rdi, Reg::Rcx);
+    asm.mov32_mr(Reg::Rbp, cpu_pcxi(), Reg::Rdi);
+
+    // 5. Update FCX
+    asm.and32_ri(Reg::R10, 0xfff0_0000u32 as i32);
+    asm.and32_ri(Reg::R8, 0x000f_ffff);
+    asm.or32_rr(Reg::R10, Reg::R8);
+    asm.mov32_mr(Reg::Rbp, cpu_fcx(), Reg::R10);
+    asm.jmp(l_done);
+
+    asm.bind(l_slow);
+    emit_fallback_before(asm, count_before, insn_pc, exit_machine);
+    asm.bind(l_done);
+}
+
+/// Fast native `RSLCX` (does not end basic block).
+fn emit_rslcx_fast(asm: &mut Asm, insn_pc: u32, count_before: u64, exit_machine: *const u8) {
+    let l_slow = asm.label();
+    let l_done = asm.label();
+
+    // 1. Check PCXI[19:0] != 0 && PCXI.UL == 0
+    asm.mov32_rm(Reg::R10, Reg::Rbp, cpu_pcxi());
+    asm.test32_ri(Reg::R10, 0x000f_ffff);
+    asm.jcc(Cc::E, l_slow);
+    asm.test32_ri(Reg::R10, 1 << 22);
+    asm.jcc(Cc::Ne, l_slow);
+
+    // 2. CSA host ptr
+    asm.mov32_rr(Reg::Rax, Reg::R10);
+    emit_csa_addr(asm);
+    emit_csa_host_ptr(asm, l_slow);
+
+    // 3. Restore lower context
+    asm.mov32_rm(Reg::R8, Reg::Rdx, 0); // R8D = new_pcxi
+    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 4);
+    asm.mov32_mr(Reg::Rbp, cpu_a(11), Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 8);
+    asm.mov32_mr(Reg::Rbp, cpu_a(2), Reg::Rcx);
+    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 12);
+    asm.mov32_mr(Reg::Rbp, cpu_a(3), Reg::Rcx);
+    for i in 0..4 {
+        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 16 + (i as i32) * 4);
+        asm.mov32_mr(Reg::Rbp, cpu_d(i), Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 32 + (i as i32) * 4);
+        asm.mov32_mr(Reg::Rbp, cpu_a(4 + i), Reg::Rcx);
+        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 48 + (i as i32) * 4);
+        asm.mov32_mr(Reg::Rbp, cpu_d(4 + i), Reg::Rcx);
+    }
+
+    // 4. Free context
+    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_fcx());
+    asm.mov32_mr(Reg::Rdx, 0, Reg::Rax);
+    asm.and32_ri(Reg::Rax, 0xfff0_0000u32 as i32);
+    asm.and32_ri(Reg::R10, 0x000f_ffff);
+    asm.or32_rr(Reg::Rax, Reg::R10);
+    asm.mov32_mr(Reg::Rbp, cpu_fcx(), Reg::Rax);
+    asm.mov32_mr(Reg::Rbp, cpu_pcxi(), Reg::R8);
+    asm.jmp(l_done);
+
+    asm.bind(l_slow);
+    emit_fallback_before(asm, count_before, insn_pc, exit_machine);
+    asm.bind(l_done);
+}
+
 /// Emit a 16-bit instruction. Returns `false` if unsupported (without emitting anything).
 fn emit_insn16(
     asm: &mut Asm,
@@ -580,6 +926,11 @@ fn emit_insn16(
     match op1 {
         0x00 => match r12 {
             0x0 | 0xa => true, // NOP, DEBUG
+            0x9 => {
+                emit_ret_fast(asm, pc, count_before, exit_dispatch, exit_machine);
+                *ended = true;
+                true
+            }
             _ => false,
         },
         0x32 => match r12 {
@@ -1026,6 +1377,16 @@ fn emit_insn16(
             *ended = true;
             true
         }
+        0x5c => {
+            // CALL disp8
+            let target = rel(pc, sext(c8, 8));
+            if target == pc {
+                return false;
+            }
+            emit_call_fast(asm, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
+            *ended = true;
+            true
+        }
         0x6e | 0xee => {
             // JZ / JNZ D15, disp8
             let target = rel(pc, sext(c8, 8));
@@ -1179,21 +1540,63 @@ fn emit_insn32(
             *ended = true;
             true
         }
-        0x2d => {
-            // JI (0x03) / JLI (0x02) A[s1]; 0x00 is CALLI (handled by interpreter for now)
-            let op2 = bits(w, 20, 27);
-            if op2 != 0x03 && op2 != 0x02 {
-                return false;
-            }
-            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_a(s1));
-            asm.and32_ri(Reg::Rax, !1i32);
-            if op2 == 0x02 {
-                asm.mov32_mi(Reg::Rbp, cpu_a(11), next);
-            }
-            emit_exit_rax_pc(asm, count_after, exit_dispatch);
+        0x6d => {
+            // CALL disp24
+            let target = rel(pc, disp24(w));
+            if target == pc { return false; }
+            emit_call_fast(asm, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
             *ended = true;
             true
         }
+        0xed => {
+            // CALLA disp24
+            let target = ea_b_absolute(disp24(w));
+            if target == pc { return false; }
+            emit_call_fast(asm, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
+            *ended = true;
+            true
+        }
+        0x2d => {
+            // JI (0x03) / JLI (0x02) / CALLI (0x00) A[s1]
+            let op2 = bits(w, 20, 27);
+            match op2 {
+                0x03 | 0x02 => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_a(s1));
+                    asm.and32_ri(Reg::Rax, !1i32);
+                    if op2 == 0x02 {
+                        asm.mov32_mi(Reg::Rbp, cpu_a(11), next);
+                    }
+                    emit_exit_rax_pc(asm, count_after, exit_dispatch);
+                    *ended = true;
+                    true
+                }
+                0x00 => {
+                    asm.mov32_rm(Reg::R9, Reg::Rbp, cpu_a(s1));
+                    asm.and32_ri(Reg::R9, !1i32);
+                    emit_call_fast(asm, pc, next, None, count_before, exit_dispatch, exit_machine);
+                    *ended = true;
+                    true
+                }
+                _ => false,
+            }
+        }
+        0x0d => match bits(w, 22, 27) {
+            0x00 | 0x04 | 0x12 | 0x13 => true, // NOP, DEBUG, DSYNC, ISYNC
+            0x06 => {
+                emit_ret_fast(asm, pc, count_before, exit_dispatch, exit_machine);
+                *ended = true;
+                true
+            }
+            0x08 => {
+                emit_svlcx_fast(asm, pc, count_before, exit_machine);
+                true
+            }
+            0x09 => {
+                emit_rslcx_fast(asm, pc, count_before, exit_machine);
+                true
+            }
+            _ => false,
+        },
         0xd9 => {
             // LEA A[s1], [A[s2] + off16]
             let off = off16(w) as i32;
