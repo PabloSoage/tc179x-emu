@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Executable memory allocator for JIT-compiled x86-64 code (Windows & Unix).
 
 use std::ffi::c_void;

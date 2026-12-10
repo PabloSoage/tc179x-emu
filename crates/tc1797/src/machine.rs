@@ -126,8 +126,8 @@ pub struct Machine {
     jit_stop: Option<QuietEnd>,
     /// Last PC executed by `JitBus::interp_one`.
     jit_last_pc: u32,
-    /// Pages written through slow path while `jit` was taken out.
-    jit_dirty_pages: Vec<u32>,
+    /// Byte ranges `(addr, len)` written through slow path while `jit` was taken out.
+    jit_dirty_ranges: Vec<(u32, u32)>,
 }
 
 /// What [`Machine::run_n`] did.
@@ -239,7 +239,7 @@ impl Machine {
             jit_ie_reset: false,
             jit_stop: None,
             jit_last_pc: 0,
-            jit_dirty_pages: Vec::new(),
+            jit_dirty_ranges: Vec::new(),
         }
     }
 
@@ -667,16 +667,23 @@ impl Machine {
                     self.jit_start_now = self.regs.now;
                     self.jit_ie_reset = false;
                     self.jit_stop = None;
-                    self.jit_dirty_pages.clear();
+                    self.jit_dirty_ranges.clear();
                     let done = jit.run(&mut cpu, self, jit_budget, self.jit_start_now);
-                    for addr in self.jit_dirty_pages.drain(..) {
-                        jit.invalidate_page(addr);
+                    let ie_reset_now = jit.last_ie_reset_now;
+                    for (addr, len) in self.jit_dirty_ranges.drain(..) {
+                        jit.invalidate_range(addr, len);
                     }
                     self.jit = Some(jit);
                     if done > 0 {
                         self.regs.now = self.jit_start_now + done;
                         if !self.jit_ie_reset {
-                            self.since_enable = self.since_enable.saturating_add(done.min(255) as u8);
+                            if ie_reset_now != u64::MAX {
+                                self.since_enable =
+                                    (self.regs.now - ie_reset_now).min(255) as u8;
+                            } else {
+                                self.since_enable =
+                                    self.since_enable.saturating_add(done.min(255) as u8);
+                            }
                         }
                         steps += done;
                         if self.pcp_stall > 0 && self.regs.pcp_cs() & 1 != 0 {
@@ -787,6 +794,9 @@ impl Machine {
             self.pcp_stall -= 1;
             return;
         }
+        if self.pcp.channel.is_none() && self.regs.arbitrate_pcp().is_none() {
+            return;
+        }
         let cfg = pcp::Config::from_cs(cs);
         let stand_in = self.pcp_spare.take().unwrap_or_default();
         let mut p = std::mem::replace(&mut self.pcp, stand_in);
@@ -870,10 +880,10 @@ impl Machine {
             Some((k, off)) if k >= 2 => {
                 if let Some(jit) = &mut self.jit {
                     if jit.pages.write[(addr >> 13) as usize] == 0 {
-                        jit.invalidate_page(addr);
+                        jit.invalidate_range(addr, N as u32);
                     }
                 } else {
-                    self.jit_dirty_pages.push(addr);
+                    self.jit_dirty_ranges.push((addr, N as u32));
                 }
                 match self.rams[usize::from(k - 2)].bytes.get_mut(off..off + N) {
                     Some(d) => {
@@ -995,10 +1005,10 @@ impl Machine {
         if let Some((i, off)) = self.ram_slot(addr) {
             if let Some(jit) = &mut self.jit {
                 if jit.pages.write[(addr >> 13) as usize] == 0 {
-                    jit.invalidate_page(addr);
+                    jit.invalidate_range(addr, 1);
                 }
             } else {
-                self.jit_dirty_pages.push(addr);
+                self.jit_dirty_ranges.push((addr, 1));
             }
             self.rams[i].bytes[off] = value;
             return;

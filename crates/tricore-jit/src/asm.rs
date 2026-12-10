@@ -1,5 +1,7 @@
 //! Minimal, self-contained x86-64 machine code emitter.
 
+#![allow(dead_code)]
+
 /// x86-64 general-purpose register (0..15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -208,6 +210,20 @@ impl Asm {
         self.emit_rex(false, 0, 0, r.hi());
         self.code.push(0xFF);
         self.emit_modrm_rr(4, r);
+    }
+
+    /// `jmp qword ptr [base + index*scale + disp]`
+    pub fn jmp_m64_sib(&mut self, base: Reg, index: Reg, scale: u8, disp: i32) {
+        self.emit_rex(false, 0, index.hi(), base.hi());
+        self.code.push(0xFF);
+        self.emit_mem_sib(4, base, index, scale, disp);
+    }
+
+    /// `cmp qword ptr [base + index*scale + disp], src`
+    pub fn cmp64_mr_sib(&mut self, base: Reg, index: Reg, scale: u8, disp: i32, src: Reg) {
+        self.emit_rex(true, src.hi(), index.hi(), base.hi());
+        self.code.push(0x39);
+        self.emit_mem_sib(src.lo(), base, index, scale, disp);
     }
 
     pub fn jmp(&mut self, l: Label) {
@@ -536,6 +552,13 @@ impl Asm {
         self.emit_rex(false, 0, 0, dst.hi());
         self.code.push(0xF7);
         self.emit_modrm_rr(2, dst);
+    }
+
+    pub fn bsr32_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(false, dst.hi(), 0, src.hi());
+        self.code.push(0x0F);
+        self.code.push(0xBD);
+        self.emit_modrm_rr(dst.lo(), src);
     }
 
     pub fn neg32(&mut self, dst: Reg) {

@@ -4,9 +4,33 @@ mod asm;
 mod compile;
 mod mem;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::offset_of;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 use asm::{Asm, Reg};
 use mem::CodeBuf;
@@ -17,7 +41,7 @@ pub const NUM_PAGES_8K: usize = 1 << 19;
 
 /// Direct-mapped block table size (power of two).
 const BLOCK_TABLE_LEN: usize = 1 << 17;
-const BLOCK_TABLE_MASK: usize = BLOCK_TABLE_LEN - 1;
+pub(crate) const BLOCK_TABLE_MASK: usize = BLOCK_TABLE_LEN - 1;
 
 /// Exit reason written by JIT code into [`JitHost::exit_reason`].
 const EXIT_DISPATCH: u32 = 0;
@@ -67,6 +91,8 @@ pub struct JitHost {
     pub initial_budget: u64,
     /// `machine.regs.now` at the start of the current `jit_enter` or `interp_one` call.
     pub base_now: u64,
+    /// `now` at which `ENABLE` (`ICR.IE` 0 -> 1) last executed in JIT, or `u64::MAX`.
+    pub ie_reset_now: u64,
     /// Synchronize `machine.regs.now` (`base_now + steps_in_enter`) and `machine.cur_pc`.
     pub sync_now: extern "C" fn(*mut c_void, u64, u32),
     /// Slow 8-bit read (sets `machine.touched = true`).
@@ -156,6 +182,11 @@ impl PageTables {
     }
 }
 
+pub(crate) struct PendingPatch {
+    pub rel32_off: usize,
+    pub target_pc: u32,
+}
+
 struct CompiledBlock {
     code: *const u8,
     len_insns: u64,
@@ -193,18 +224,24 @@ pub struct JitState {
     enter_ptr: *const u8,
     exit_dispatch_ptr: *const u8,
     exit_machine_ptr: *const u8,
-    blocks: HashMap<u32, CompiledBlock>,
-    /// 8 KB pages that contain compiled writable-RAM code, mapped to their block start PCs.
-    code_pages: HashMap<u32, Vec<u32>>,
+    blocks: FastMap<u32, CompiledBlock>,
+    /// 64-byte cache lines (`addr >> 6`) that contain compiled writable-RAM code.
+    code_lines: FastSet<u32>,
+    /// Direct jump `rel32` addresses waiting for `target_pc` to be compiled.
+    pending_inbounds: FastMap<u32, Vec<*mut u8>>,
+    /// Reusable scratch vector for outgoing patches during `compile_block`.
+    patches: Vec<PendingPatch>,
     block_table: Box<[BlockSlot; BLOCK_TABLE_LEN]>,
     /// Flat 8 KB fast-path memory tables.
     pub pages: PageTables,
+    /// `now` at which `ENABLE` (`ICR.IE` 0 -> 1) last ran in JIT during the most recent `run()`, or `u64::MAX`.
+    pub last_ie_reset_now: u64,
 }
 
 impl JitState {
-    /// Create a new JIT engine with a 16 MB executable code buffer.
+    /// Create a new JIT engine with a 128 MB executable code buffer.
     pub fn new() -> Self {
-        let mut buf = CodeBuf::new(16 * 1024 * 1024);
+        let mut buf = CodeBuf::new(128 * 1024 * 1024);
         let mut asm = Asm::new();
         let (enter_ptr, exit_dispatch_ptr, exit_machine_ptr) = emit_trampolines(&mut buf, &mut asm);
         let empty = BlockSlot {
@@ -217,10 +254,13 @@ impl JitState {
             enter_ptr,
             exit_dispatch_ptr,
             exit_machine_ptr,
-            blocks: HashMap::with_capacity(8192),
-            code_pages: HashMap::new(),
+            blocks: FastMap::with_capacity_and_hasher(8192, Default::default()),
+            code_lines: FastSet::default(),
+            pending_inbounds: FastMap::default(),
+            patches: Vec::with_capacity(8),
             block_table: vec![empty; BLOCK_TABLE_LEN].into_boxed_slice().try_into().unwrap(),
             pages: PageTables::new(),
+            last_ie_reset_now: u64::MAX,
         }
     }
 
@@ -233,24 +273,25 @@ impl JitState {
         self.exit_dispatch_ptr = exit_dispatch_ptr;
         self.exit_machine_ptr = exit_machine_ptr;
         self.blocks.clear();
-        self.code_pages.clear();
+        self.code_lines.clear();
+        self.pending_inbounds.clear();
         for slot in self.block_table.iter_mut() {
             slot.tag_pc = u64::MAX;
             slot.code = std::ptr::null();
         }
     }
 
-    /// Invalidate any compiled blocks overlapping the 8 KB page containing `addr`.
-    pub fn invalidate_page(&mut self, addr: u32) {
-        let page = addr >> 13;
-        if let Some(pcs) = self.code_pages.remove(&page) {
-            for pc in pcs {
-                self.blocks.remove(&pc);
-                let idx = ((pc >> 1) as usize) & BLOCK_TABLE_MASK;
-                if self.block_table[idx].tag_pc == u64::from(pc) {
-                    self.block_table[idx].tag_pc = u64::MAX;
-                    self.block_table[idx].code = std::ptr::null();
-                }
+    /// Invalidate compiled code if `[addr, addr + len)` overlaps any compiled writable-RAM line.
+    pub fn invalidate_range(&mut self, addr: u32, len: u32) {
+        if self.code_lines.is_empty() || len == 0 {
+            return;
+        }
+        let l0 = addr >> 6;
+        let l1 = addr.wrapping_add(len - 1) >> 6;
+        for l in l0..=l1 {
+            if self.code_lines.contains(&l) {
+                self.clear_cache();
+                break;
             }
         }
     }
@@ -268,6 +309,7 @@ impl JitState {
             exit_reason: EXIT_DISPATCH,
             initial_budget: budget,
             base_now: start_now,
+            ie_reset_now: u64::MAX,
             sync_now: shim_sync_now::<B>,
             read8_slow: shim_read8::<B>,
             read16_slow: shim_read16::<B>,
@@ -281,8 +323,18 @@ impl JitState {
             let pc = cpu.pc;
             let idx = ((pc >> 1) as usize) & BLOCK_TABLE_MASK;
             let code_ptr = if self.block_table[idx].tag_pc == u64::from(pc) {
+                if remaining < 64 {
+                    if let Some(b) = self.blocks.get(&pc) {
+                        if remaining < b.len_insns {
+                            break;
+                        }
+                    }
+                }
                 self.block_table[idx].code
             } else if let Some(b) = self.blocks.get(&pc) {
+                if remaining < b.len_insns {
+                    break;
+                }
                 self.block_table[idx] = BlockSlot {
                     tag_pc: u64::from(pc),
                     code: b.code,
@@ -297,9 +349,11 @@ impl JitState {
                 if self.buf.remaining() < 64 * 1024 {
                     self.clear_cache();
                 }
+                self.patches.clear();
                 match compile::compile_block(
                     &mut self.asm,
                     &mut self.buf,
+                    &mut self.patches,
                     pc,
                     slice,
                     off,
@@ -312,15 +366,44 @@ impl JitState {
                             let p1 = compiled.end_pc.saturating_sub(1) >> 13;
                             for p in p0..=p1 {
                                 self.pages.write[p as usize] = 0;
-                                self.code_pages.entry(p).or_default().push(pc);
+                            }
+                            let l0 = compiled.start_pc >> 6;
+                            let l1 = compiled.end_pc.saturating_sub(1) >> 6;
+                            for l in l0..=l1 {
+                                self.code_lines.insert(l);
                             }
                         }
                         let ptr = compiled.code;
+                        let len_insns = compiled.len_insns;
+                        // Patch outgoing direct jumps from this new block.
+                        for p in self.patches.drain(..) {
+                            let site = unsafe { ptr.add(p.rel32_off) as *mut u8 };
+                            let target = if let Some(tb) = self.blocks.get(&p.target_pc) {
+                                tb.code
+                            } else if p.target_pc == pc {
+                                ptr
+                            } else {
+                                self.pending_inbounds.entry(p.target_pc).or_default().push(site);
+                                self.exit_dispatch_ptr
+                            };
+                            let rel = (target as isize - (site as isize + 4)) as i32;
+                            unsafe { self.buf.patch_i32(site, rel) };
+                        }
+                        // Patch any existing blocks that were waiting to jump to `pc`.
+                        if let Some(waiters) = self.pending_inbounds.remove(&pc) {
+                            for site in waiters {
+                                let rel = (ptr as isize - (site as isize + 4)) as i32;
+                                unsafe { self.buf.patch_i32(site, rel) };
+                            }
+                        }
                         self.blocks.insert(pc, compiled);
                         self.block_table[idx] = BlockSlot {
                             tag_pc: u64::from(pc),
                             code: ptr,
                         };
+                        if remaining < len_insns {
+                            break;
+                        }
                         ptr
                     }
                     None => {
@@ -358,6 +441,7 @@ impl JitState {
                 break;
             }
         }
+        self.last_ie_reset_now = host.ie_reset_now;
         budget - remaining
     }
 }

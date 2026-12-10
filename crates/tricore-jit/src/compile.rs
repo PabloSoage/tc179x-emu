@@ -4,7 +4,7 @@ use std::mem::offset_of;
 
 use tricore::Cpu;
 
-use crate::{CompiledBlock, JitHost};
+use crate::{BLOCK_TABLE_MASK, CompiledBlock, JitHost, PendingPatch};
 use crate::asm::{Asm, Cc, Label, Reg};
 use crate::mem::CodeBuf;
 
@@ -48,6 +48,41 @@ const fn cpu_lcx() -> i32 {
 #[inline]
 const fn cpu_icr() -> i32 {
     offset_of!(Cpu, icr) as i32
+}
+
+#[inline]
+const fn cpu_syscon() -> i32 {
+    offset_of!(Cpu, syscon) as i32
+}
+
+#[inline]
+const fn cpu_biv() -> i32 {
+    offset_of!(Cpu, biv) as i32
+}
+
+#[inline]
+const fn cpu_btv() -> i32 {
+    offset_of!(Cpu, btv) as i32
+}
+
+#[inline]
+const fn cpu_isp() -> i32 {
+    offset_of!(Cpu, isp) as i32
+}
+
+fn csfr_offset(addr: u32) -> Option<i32> {
+    match addr as u16 {
+        0xfe00 => Some(cpu_pcxi()),
+        0xfe04 => Some(cpu_psw()),
+        0xfe14 => Some(cpu_syscon()),
+        0xfe20 => Some(cpu_biv()),
+        0xfe24 => Some(cpu_btv()),
+        0xfe28 => Some(cpu_isp()),
+        0xfe2c => Some(cpu_icr()),
+        0xfe38 => Some(cpu_fcx()),
+        0xfe3c => Some(cpu_lcx()),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -117,18 +152,34 @@ fn emit_jmp_abs(asm: &mut Asm, ptr: *const u8) {
     asm.jmp_reg(Reg::Rax);
 }
 
-/// Finish a block: `sub r14, count; mov [rbp + pc], target; jmp exit_dispatch`.
-fn emit_exit_const_pc(asm: &mut Asm, count: u64, target_pc: u32, exit_dispatch: *const u8) {
+/// Finish a block with a direct chainable jump:
+/// `sub r14, count; mov [rbp + pc], target_pc; jmp rel32 (patched by JitState)`.
+fn emit_exit_const_pc(
+    asm: &mut Asm,
+    patches: &mut Vec<PendingPatch>,
+    count: u64,
+    target_pc: u32,
+) {
     asm.sub64_ri(Reg::R14, count as i32);
     asm.mov32_mi(Reg::Rbp, cpu_pc(), target_pc);
-    emit_jmp_abs(asm, exit_dispatch);
+    let rel32_off = asm.jmp_rel32_placeholder();
+    patches.push(PendingPatch { rel32_off, target_pc });
 }
 
-/// Finish a block with `target_pc` already in `Reg::Rax`:
-/// `sub r14, count; mov [rbp + pc], eax; jmp exit_dispatch`.
+/// Finish a block with `target_pc` in `Reg::Rax`:
+/// `sub r14, count; mov [rbp + pc], eax;` then inline `block_table` lookup in `R15`.
 fn emit_exit_rax_pc(asm: &mut Asm, count: u64, exit_dispatch: *const u8) {
+    let l_miss = asm.label();
     asm.sub64_ri(Reg::R14, count as i32);
     asm.mov32_mr(Reg::Rbp, cpu_pc(), Reg::Rax);
+    asm.mov32_rr(Reg::Rcx, Reg::Rax);
+    asm.shr32_ri(Reg::Rcx, 1);
+    asm.and32_ri(Reg::Rcx, BLOCK_TABLE_MASK as i32);
+    asm.shl32_ri(Reg::Rcx, 4);
+    asm.cmp64_mr_sib(Reg::R15, Reg::Rcx, 0, 0, Reg::Rax);
+    asm.jcc(Cc::Ne, l_miss);
+    asm.jmp_m64_sib(Reg::R15, Reg::Rcx, 0, 8);
+    asm.bind(l_miss);
     emit_jmp_abs(asm, exit_dispatch);
 }
 
@@ -320,9 +371,10 @@ fn emit_store(
 
 /// Compile one basic block starting at `start_pc` (`slice[start_off..]`).
 /// Returns `None` if the very first instruction cannot be compiled by the JIT.
-pub fn compile_block(
+pub(crate) fn compile_block(
     asm: &mut Asm,
     buf: &mut CodeBuf,
+    patches: &mut Vec<PendingPatch>,
     start_pc: u32,
     slice: &[u8],
     start_off: usize,
@@ -330,6 +382,7 @@ pub fn compile_block(
     exit_machine: *const u8,
 ) -> Option<CompiledBlock> {
     asm.clear();
+    patches.clear();
 
     let l_budget_fail = asm.label();
     // Placeholder for `cmp r14, K; jb l_budget_fail`: we patch K after counting instructions.
@@ -353,6 +406,7 @@ pub fn compile_block(
         if len == 2 {
             let ok = emit_insn16(
                 asm,
+                patches,
                 first,
                 pc,
                 next,
@@ -377,6 +431,7 @@ pub fn compile_block(
             let w = u32::from(first) | (u32::from(hi) << 16);
             let ok = emit_insn32(
                 asm,
+                patches,
                 w,
                 pc,
                 next,
@@ -406,7 +461,7 @@ pub fn compile_block(
 
     // If the block ended without a branch/jump (hit MAX_BLOCK_INSNS, end of slice, or unsupported insn):
     if !ended {
-        emit_exit_const_pc(asm, count, pc, exit_dispatch);
+        emit_exit_const_pc(asm, patches, count, pc);
     }
 
     // Budget fail stub: r14 < K, exit to machine without updating pc/r14 so interpreter finishes.
@@ -536,6 +591,84 @@ fn emit_sh_imm(asm: &mut Asm, count: i32) {
     }
 }
 
+/// Emit `Cpu::sha(Rax, count)` for a static shift count (`sext(c, 6)`), updating `C, V, SV, AV, SAV`.
+fn emit_sha_imm(asm: &mut Asm, count: i32) {
+    if count == 0 {
+        // C = 0, V = 0, AV(eax)
+        asm.mov32_rr(Reg::Rsi, Reg::Rax);
+        asm.shl32_ri(Reg::Rsi, 1);
+        asm.xor32_rr(Reg::Rsi, Reg::Rax);
+        asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
+        asm.shr32_ri(Reg::Rsi, 3); // AV
+        asm.mov32_rr(Reg::Rdi, Reg::Rsi);
+        asm.shr32_ri(Reg::Rdi, 1); // SAV
+        asm.or32_rr(Reg::Rsi, Reg::Rdi);
+        asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_psw());
+        asm.and32_ri(Reg::Rdx, !0xD000_0000u32 as i32);
+        asm.or32_rr(Reg::Rdx, Reg::Rsi);
+        asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdx);
+    } else if count > 0 {
+        // wide = (eax as i32 as i64) << count
+        asm.code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+        asm.shl64_ri(Reg::Rax, count as u8);
+        asm.mov64_rr(Reg::Rdx, Reg::Rax);
+        asm.sar64_ri(Reg::Rdx, 32); // hi (signed)
+        // C = (hi != 0)
+        asm.test32_rr(Reg::Rdx, Reg::Rdx);
+        asm.setcc(Cc::Ne, Reg::R8);
+        asm.movzx8_rr(Reg::R8, Reg::R8);
+        asm.shl32_ri(Reg::R8, 31); // C
+        // V = (hi != (eax as i32 >> 31))
+        asm.mov32_rr(Reg::Rcx, Reg::Rax);
+        asm.sar32_ri(Reg::Rcx, 31);
+        asm.cmp32_rr(Reg::Rdx, Reg::Rcx);
+        asm.setcc(Cc::Ne, Reg::Rcx);
+        asm.movzx8_rr(Reg::Rcx, Reg::Rcx);
+        asm.shl32_ri(Reg::Rcx, 30); // V
+        // AV
+        asm.mov32_rr(Reg::Rsi, Reg::Rax);
+        asm.shl32_ri(Reg::Rsi, 1);
+        asm.xor32_rr(Reg::Rsi, Reg::Rax);
+        asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
+        asm.shr32_ri(Reg::Rsi, 3); // AV
+        asm.mov32_rr(Reg::Rdx, Reg::Rcx);
+        asm.shr32_ri(Reg::Rdx, 1); // SV
+        asm.mov32_rr(Reg::Rdi, Reg::Rsi);
+        asm.shr32_ri(Reg::Rdi, 1); // SAV
+        asm.or32_rr(Reg::Rcx, Reg::R8);
+        asm.or32_rr(Reg::Rcx, Reg::Rsi);
+        asm.or32_rr(Reg::Rcx, Reg::Rdx);
+        asm.or32_rr(Reg::Rcx, Reg::Rdi);
+        asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_psw());
+        asm.and32_ri(Reg::Rdx, !0xD000_0000u32 as i32);
+        asm.or32_rr(Reg::Rdx, Reg::Rcx);
+        asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdx);
+    } else {
+        // count < 0: n = -count (1..=32)
+        let n = (-count) as u32;
+        let mask = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+        asm.test32_ri(Reg::Rax, mask);
+        asm.setcc(Cc::Ne, Reg::R8);
+        asm.movzx8_rr(Reg::R8, Reg::R8);
+        asm.shl32_ri(Reg::R8, 31); // C
+        asm.sar32_ri(Reg::Rax, n.min(31) as u8);
+        // V = 0, AV(eax)
+        asm.mov32_rr(Reg::Rsi, Reg::Rax);
+        asm.shl32_ri(Reg::Rsi, 1);
+        asm.xor32_rr(Reg::Rsi, Reg::Rax);
+        asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
+        asm.shr32_ri(Reg::Rsi, 3); // AV
+        asm.mov32_rr(Reg::Rdi, Reg::Rsi);
+        asm.shr32_ri(Reg::Rdi, 1); // SAV
+        asm.or32_rr(Reg::R8, Reg::Rsi);
+        asm.or32_rr(Reg::R8, Reg::Rdi);
+        asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_psw());
+        asm.and32_ri(Reg::Rdx, !0xD000_0000u32 as i32);
+        asm.or32_rr(Reg::Rdx, Reg::R8);
+        asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdx);
+    }
+}
+
 /// Emit `MUL32(a in Rax, b in Rcx)` -> `D[dst]`, updating `V/SV/AV/SAV`.
 fn emit_mul32(asm: &mut Asm, dst_d: usize) {
     // Sign-extend 32->64: movsxd rax, eax; movsxd rcx, ecx; imul rax, rcx
@@ -558,6 +691,48 @@ fn emit_mul32(asm: &mut Asm, dst_d: usize) {
     asm.xor32_rr(Reg::Rsi, Reg::Rax);
     asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
     asm.shr32_ri(Reg::Rsi, 3); // AV (bit 28)
+
+    asm.mov32_rr(Reg::Rdx, Reg::Rcx);
+    asm.shr32_ri(Reg::Rdx, 1); // SV
+    asm.mov32_rr(Reg::Rdi, Reg::Rsi);
+    asm.shr32_ri(Reg::Rdi, 1); // SAV
+    asm.or32_rr(Reg::Rcx, Reg::Rsi);
+    asm.or32_rr(Reg::Rcx, Reg::Rdx);
+    asm.or32_rr(Reg::Rcx, Reg::Rdi);
+
+    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_psw());
+    asm.and32_ri(Reg::Rdx, !0x5000_0000i32);
+    asm.or32_rr(Reg::Rdx, Reg::Rcx);
+    asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdx);
+    asm.mov32_mr(Reg::Rbp, cpu_d(dst_d), Reg::Rax);
+}
+
+/// Emit `mac32(acc in Rsi, a in Rax, b in Rcx, sub)` -> `D[dst_d]`, updating `V/SV/AV/SAV`.
+fn emit_mac32(asm: &mut Asm, dst_d: usize, sub: bool) {
+    asm.code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+    asm.code.extend_from_slice(&[0x48, 0x63, 0xC9]); // movsxd rcx, ecx
+    asm.code.extend_from_slice(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+    asm.code.extend_from_slice(&[0x48, 0x63, 0xF6]); // movsxd rsi, esi
+    if sub {
+        asm.sub64_rr(Reg::Rsi, Reg::Rax);
+        asm.mov64_rr(Reg::Rax, Reg::Rsi);
+    } else {
+        asm.add64_rr(Reg::Rax, Reg::Rsi);
+    }
+    asm.mov64_rr(Reg::Rdx, Reg::Rax);
+    asm.sar64_ri(Reg::Rdx, 32);
+    asm.mov32_rr(Reg::Rcx, Reg::Rax);
+    asm.sar32_ri(Reg::Rcx, 31);
+    asm.cmp32_rr(Reg::Rdx, Reg::Rcx);
+    asm.setcc(Cc::Ne, Reg::Rcx);
+    asm.movzx8_rr(Reg::Rcx, Reg::Rcx);
+    asm.shl32_ri(Reg::Rcx, 30); // V
+
+    asm.mov32_rr(Reg::Rsi, Reg::Rax);
+    asm.shl32_ri(Reg::Rsi, 1);
+    asm.xor32_rr(Reg::Rsi, Reg::Rax);
+    asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
+    asm.shr32_ri(Reg::Rsi, 3); // AV
 
     asm.mov32_rr(Reg::Rdx, Reg::Rcx);
     asm.shr32_ri(Reg::Rdx, 1); // SV
@@ -610,6 +785,7 @@ fn emit_fallback_before(asm: &mut Asm, count_before: u64, insn_pc: u32, exit_mac
 /// Fast native `CALL` (`next_pc` is `A[11]` return address; `target_pc` is `Some(t)` or in `R9d`).
 fn emit_call_fast(
     asm: &mut Asm,
+    patches: &mut Vec<PendingPatch>,
     insn_pc: u32,
     next_pc: u32,
     target_pc: Option<u32>,
@@ -652,17 +828,16 @@ fn emit_call_fast(
     asm.mov32_rr(Reg::Rcx, Reg::Rsi);
     asm.or32_ri(Reg::Rcx, 0x80);
     asm.mov32_mr(Reg::Rdx, 4, Reg::Rcx);
-    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(10));
-    asm.mov32_mr(Reg::Rdx, 8, Reg::Rcx);
-    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(11));
-    asm.mov32_mr(Reg::Rdx, 12, Reg::Rcx);
-    for i in 0..4 {
-        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(8 + i));
-        asm.mov32_mr(Reg::Rdx, 16 + (i as i32) * 4, Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(12 + i));
-        asm.mov32_mr(Reg::Rdx, 32 + (i as i32) * 4, Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(12 + i));
-        asm.mov32_mr(Reg::Rdx, 48 + (i as i32) * 4, Reg::Rcx);
+    // [rdx+8..16]=a10..11, [rdx+16..32]=d8..11, [rdx+32..48]=a12..15, [rdx+48..64]=d12..15
+    asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_a(10));
+    asm.mov64_mr(Reg::Rdx, 8, Reg::Rcx);
+    for i in (0..4).step_by(2) {
+        asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_d(8 + i));
+        asm.mov64_mr(Reg::Rdx, 16 + (i as i32) * 4, Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_a(12 + i));
+        asm.mov64_mr(Reg::Rdx, 32 + (i as i32) * 4, Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_d(12 + i));
+        asm.mov64_mr(Reg::Rdx, 48 + (i as i32) * 4, Reg::Rcx);
     }
 
     // 5. Update PCXI = ((icr & 0xff) << 24) | ((icr & 0x100) << 15) | (1 << 22) | (old_fcx & 0xf_ffff)
@@ -699,7 +874,7 @@ fn emit_call_fast(
     // 8. Exit to target_pc
     let count_after = count_before + 1;
     match target_pc {
-        Some(t) => emit_exit_const_pc(asm, count_after, t, exit_dispatch),
+        Some(t) => emit_exit_const_pc(asm, patches, count_after, t),
         None => {
             asm.mov32_rr(Reg::Rax, Reg::R9);
             emit_exit_rax_pc(asm, count_after, exit_dispatch);
@@ -753,17 +928,15 @@ fn emit_ret_fast(
     // 5. Restore upper context from [rdx]
     asm.mov32_rm(Reg::R8, Reg::Rdx, 0);  // R8D = new_pcxi
     asm.mov32_rm(Reg::Rdi, Reg::Rdx, 4); // EDI = new_psw
-    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 8);
-    asm.mov32_mr(Reg::Rbp, cpu_a(10), Reg::Rcx);
-    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 12);
-    asm.mov32_mr(Reg::Rbp, cpu_a(11), Reg::Rcx);
-    for i in 0..4 {
-        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 16 + (i as i32) * 4);
-        asm.mov32_mr(Reg::Rbp, cpu_d(8 + i), Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 32 + (i as i32) * 4);
-        asm.mov32_mr(Reg::Rbp, cpu_a(12 + i), Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 48 + (i as i32) * 4);
-        asm.mov32_mr(Reg::Rbp, cpu_d(12 + i), Reg::Rcx);
+    asm.mov64_rm(Reg::Rcx, Reg::Rdx, 8);
+    asm.mov64_mr(Reg::Rbp, cpu_a(10), Reg::Rcx);
+    for i in (0..4).step_by(2) {
+        asm.mov64_rm(Reg::Rcx, Reg::Rdx, 16 + (i as i32) * 4);
+        asm.mov64_mr(Reg::Rbp, cpu_d(8 + i), Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rdx, 32 + (i as i32) * 4);
+        asm.mov64_mr(Reg::Rbp, cpu_a(12 + i), Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rdx, 48 + (i as i32) * 4);
+        asm.mov64_mr(Reg::Rbp, cpu_d(12 + i), Reg::Rcx);
     }
 
     // 6. Free context: [rdx] = fcx; fcx = (fcx & 0xfff0_0000) | (pcxi & 0x000f_ffff); pcxi = new_pcxi
@@ -813,17 +986,15 @@ fn emit_svlcx_fast(asm: &mut Asm, insn_pc: u32, count_before: u64, exit_machine:
     asm.mov32_mr(Reg::Rdx, 0, Reg::Rcx);
     asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(11));
     asm.mov32_mr(Reg::Rdx, 4, Reg::Rcx);
-    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(2));
-    asm.mov32_mr(Reg::Rdx, 8, Reg::Rcx);
-    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(3));
-    asm.mov32_mr(Reg::Rdx, 12, Reg::Rcx);
-    for i in 0..4 {
-        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(i));
-        asm.mov32_mr(Reg::Rdx, 16 + (i as i32) * 4, Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(4 + i));
-        asm.mov32_mr(Reg::Rdx, 32 + (i as i32) * 4, Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(4 + i));
-        asm.mov32_mr(Reg::Rdx, 48 + (i as i32) * 4, Reg::Rcx);
+    asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_a(2));
+    asm.mov64_mr(Reg::Rdx, 8, Reg::Rcx);
+    for i in (0..4).step_by(2) {
+        asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_d(i));
+        asm.mov64_mr(Reg::Rdx, 16 + (i as i32) * 4, Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_a(4 + i));
+        asm.mov64_mr(Reg::Rdx, 32 + (i as i32) * 4, Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rbp, cpu_d(4 + i));
+        asm.mov64_mr(Reg::Rdx, 48 + (i as i32) * 4, Reg::Rcx);
     }
 
     // 4. Update PCXI (UL = 0)
@@ -872,17 +1043,15 @@ fn emit_rslcx_fast(asm: &mut Asm, insn_pc: u32, count_before: u64, exit_machine:
     asm.mov32_rm(Reg::R8, Reg::Rdx, 0); // R8D = new_pcxi
     asm.mov32_rm(Reg::Rcx, Reg::Rdx, 4);
     asm.mov32_mr(Reg::Rbp, cpu_a(11), Reg::Rcx);
-    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 8);
-    asm.mov32_mr(Reg::Rbp, cpu_a(2), Reg::Rcx);
-    asm.mov32_rm(Reg::Rcx, Reg::Rdx, 12);
-    asm.mov32_mr(Reg::Rbp, cpu_a(3), Reg::Rcx);
-    for i in 0..4 {
-        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 16 + (i as i32) * 4);
-        asm.mov32_mr(Reg::Rbp, cpu_d(i), Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 32 + (i as i32) * 4);
-        asm.mov32_mr(Reg::Rbp, cpu_a(4 + i), Reg::Rcx);
-        asm.mov32_rm(Reg::Rcx, Reg::Rdx, 48 + (i as i32) * 4);
-        asm.mov32_mr(Reg::Rbp, cpu_d(4 + i), Reg::Rcx);
+    asm.mov64_rm(Reg::Rcx, Reg::Rdx, 8);
+    asm.mov64_mr(Reg::Rbp, cpu_a(2), Reg::Rcx);
+    for i in (0..4).step_by(2) {
+        asm.mov64_rm(Reg::Rcx, Reg::Rdx, 16 + (i as i32) * 4);
+        asm.mov64_mr(Reg::Rbp, cpu_d(i), Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rdx, 32 + (i as i32) * 4);
+        asm.mov64_mr(Reg::Rbp, cpu_a(4 + i), Reg::Rcx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rdx, 48 + (i as i32) * 4);
+        asm.mov64_mr(Reg::Rbp, cpu_d(4 + i), Reg::Rcx);
     }
 
     // 4. Free context
@@ -903,6 +1072,7 @@ fn emit_rslcx_fast(asm: &mut Asm, insn_pc: u32, count_before: u64, exit_machine:
 /// Emit a 16-bit instruction. Returns `false` if unsupported (without emitting anything).
 fn emit_insn16(
     asm: &mut Asm,
+    patches: &mut Vec<PendingPatch>,
     w16: u16,
     pc: u32,
     next: u32,
@@ -1077,6 +1247,13 @@ fn emit_insn16(
             // SH D[r8], const4s
             asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
             emit_sh_imm(asm, c4s as i32);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x86 => {
+            // SHA D[r8], const4s
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            emit_sha_imm(asm, c4s as i32);
             asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
             true
         }
@@ -1373,7 +1550,7 @@ fn emit_insn16(
             if target == pc {
                 return false;
             }
-            emit_exit_const_pc(asm, count_after, target, exit_dispatch);
+            emit_exit_const_pc(asm, patches, count_after, target);
             *ended = true;
             true
         }
@@ -1383,7 +1560,7 @@ fn emit_insn16(
             if target == pc {
                 return false;
             }
-            emit_call_fast(asm, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
+            emit_call_fast(asm, patches, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
             *ended = true;
             true
         }
@@ -1396,7 +1573,7 @@ fn emit_insn16(
             let cc = if op1 == 0x6e { Cc::E } else { Cc::Ne };
             asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(15));
             asm.test32_rr(Reg::Rcx, Reg::Rcx);
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -1409,7 +1586,7 @@ fn emit_insn16(
             let cc = if op1 == 0x1e { Cc::E } else { Cc::Ne };
             asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(15));
             asm.cmp32_ri(Reg::Rcx, c4s as i32);
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -1422,7 +1599,7 @@ fn emit_insn16(
             let cc = if op1 == 0x2e { Cc::E } else { Cc::Ne };
             asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(15));
             asm.test32_ri(Reg::Rcx, 1u32 << r12);
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -1450,7 +1627,7 @@ fn emit_insn16(
                 0xf6 => { asm.test32_rr(Reg::Rcx, Reg::Rcx); Cc::Ne }
                 _ => { asm.test32_rr(Reg::Rcx, Reg::Rcx); Cc::E }
             };
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -1463,7 +1640,7 @@ fn emit_insn16(
             let cc = if op1 == 0x7c { Cc::Ne } else { Cc::E };
             asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(r12));
             asm.test32_rr(Reg::Rcx, Reg::Rcx);
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -1477,7 +1654,7 @@ fn emit_insn16(
             asm.sub32_ri(Reg::Rcx, 1);
             asm.mov32_mr(Reg::Rbp, cpu_a(r12), Reg::Rcx);
             asm.cmp32_ri(Reg::Rcx, -1);
-            emit_cond_branch(asm, Cc::Ne, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, Cc::Ne, target, next, count_after);
             *ended = true;
             true
         }
@@ -1488,6 +1665,7 @@ fn emit_insn16(
 /// Emit a 32-bit instruction. Returns `false` if unsupported (without emitting anything).
 fn emit_insn32(
     asm: &mut Asm,
+    patches: &mut Vec<PendingPatch>,
     w: u32,
     pc: u32,
     next: u32,
@@ -1510,7 +1688,7 @@ fn emit_insn32(
             // J disp24
             let target = rel(pc, disp24(w));
             if target == pc { return false; }
-            emit_exit_const_pc(asm, count_after, target, exit_dispatch);
+            emit_exit_const_pc(asm, patches, count_after, target);
             *ended = true;
             true
         }
@@ -1518,7 +1696,7 @@ fn emit_insn32(
             // JA disp24
             let target = ea_b_absolute(disp24(w));
             if target == pc { return false; }
-            emit_exit_const_pc(asm, count_after, target, exit_dispatch);
+            emit_exit_const_pc(asm, patches, count_after, target);
             *ended = true;
             true
         }
@@ -1527,7 +1705,7 @@ fn emit_insn32(
             let target = rel(pc, disp24(w));
             if target == pc { return false; }
             asm.mov32_mi(Reg::Rbp, cpu_a(11), next);
-            emit_exit_const_pc(asm, count_after, target, exit_dispatch);
+            emit_exit_const_pc(asm, patches, count_after, target);
             *ended = true;
             true
         }
@@ -1536,7 +1714,7 @@ fn emit_insn32(
             let target = ea_b_absolute(disp24(w));
             if target == pc { return false; }
             asm.mov32_mi(Reg::Rbp, cpu_a(11), next);
-            emit_exit_const_pc(asm, count_after, target, exit_dispatch);
+            emit_exit_const_pc(asm, patches, count_after, target);
             *ended = true;
             true
         }
@@ -1544,7 +1722,7 @@ fn emit_insn32(
             // CALL disp24
             let target = rel(pc, disp24(w));
             if target == pc { return false; }
-            emit_call_fast(asm, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
+            emit_call_fast(asm, patches, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
             *ended = true;
             true
         }
@@ -1552,7 +1730,7 @@ fn emit_insn32(
             // CALLA disp24
             let target = ea_b_absolute(disp24(w));
             if target == pc { return false; }
-            emit_call_fast(asm, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
+            emit_call_fast(asm, patches, pc, next, Some(target), count_before, exit_dispatch, exit_machine);
             *ended = true;
             true
         }
@@ -1573,7 +1751,7 @@ fn emit_insn32(
                 0x00 => {
                     asm.mov32_rm(Reg::R9, Reg::Rbp, cpu_a(s1));
                     asm.and32_ri(Reg::R9, !1i32);
-                    emit_call_fast(asm, pc, next, None, count_before, exit_dispatch, exit_machine);
+                    emit_call_fast(asm, patches, pc, next, None, count_before, exit_dispatch, exit_machine);
                     *ended = true;
                     true
                 }
@@ -1582,6 +1760,30 @@ fn emit_insn32(
         }
         0x0d => match bits(w, 22, 27) {
             0x00 | 0x04 | 0x12 | 0x13 => true, // NOP, DEBUG, DSYNC, ISYNC
+            0x0d => {
+                // DISABLE: icr &= !ICR_IE
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_icr());
+                asm.and32_ri(Reg::Rax, !(1i32 << 8));
+                asm.mov32_mr(Reg::Rbp, cpu_icr(), Reg::Rax);
+                true
+            }
+            0x0c => {
+                // ENABLE: if (icr & ICR_IE) == 0 { icr |= ICR_IE; host.ie_reset_now = now; }
+                let l_already = asm.label();
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_icr());
+                asm.test32_ri(Reg::Rax, 1u32 << 8);
+                asm.jcc(Cc::Ne, l_already);
+                asm.or32_ri(Reg::Rax, 1i32 << 8);
+                asm.mov32_mr(Reg::Rbp, cpu_icr(), Reg::Rax);
+                asm.mov64_rm(Reg::Rax, Reg::Rbx, offset_of!(JitHost, initial_budget) as i32);
+                asm.sub64_rr(Reg::Rax, Reg::R14);
+                asm.add64_ri(Reg::Rax, (count_before + 1) as i32);
+                asm.mov64_rm(Reg::Rdx, Reg::Rbx, offset_of!(JitHost, base_now) as i32);
+                asm.add64_rr(Reg::Rax, Reg::Rdx);
+                asm.mov64_mr(Reg::Rbx, offset_of!(JitHost, ie_reset_now) as i32, Reg::Rax);
+                asm.bind(l_already);
+                true
+            }
             0x06 => {
                 emit_ret_fast(asm, pc, count_before, exit_dispatch, exit_machine);
                 *ended = true;
@@ -1597,6 +1799,40 @@ fn emit_insn32(
             }
             _ => false,
         },
+        0x4d => {
+            // MFCR D[d], csfr
+            let cu = bits(w, 12, 27);
+            if cu == 0xfe08 {
+                asm.mov32_mi(Reg::Rbp, cpu_d(d), pc);
+                return true;
+            }
+            if cu == 0xfe18 {
+                asm.mov32_mi(Reg::Rbp, cpu_d(d), 0);
+                return true;
+            }
+            let Some(off) = csfr_offset(cu) else {
+                return false;
+            };
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, off);
+            asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+            true
+        }
+        0xcd => {
+            // MTCR csfr, D[s1] (skip ICR so IE 0->1 shadow is handled by interpreter)
+            let cu = bits(w, 12, 27);
+            if cu == 0xfe08 || cu == 0xfe18 {
+                return true;
+            }
+            if cu == 0xfe2c {
+                return false;
+            }
+            let Some(off) = csfr_offset(cu) else {
+                return false;
+            };
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            asm.mov32_mr(Reg::Rbp, off, Reg::Rax);
+            true
+        }
         0xd9 => {
             // LEA A[s1], [A[s2] + off16]
             let off = off16(w) as i32;
@@ -1605,6 +1841,14 @@ fn emit_insn32(
                 asm.add32_ri(Reg::Rax, off);
             }
             asm.mov32_mr(Reg::Rbp, cpu_a(s1), Reg::Rax);
+            true
+        }
+        0xc5 => {
+            // LEA A[s1], ea_abs(w)
+            if bits(w, 26, 27) != 0 {
+                return false;
+            }
+            asm.mov32_mi(Reg::Rbp, cpu_a(s1), ea_abs(w));
             true
         }
         // ---- 32-bit loads & stores -----------------------------------------
@@ -1785,7 +2029,7 @@ fn emit_insn32(
             let c9 = bits(w, 12, 20);
             let op2 = bits(w, 21, 27);
             match op2 {
-                0x08 | 0x0e | 0x09 | 0x0b | 0x0a | 0x0f | 0x0d | 0x0c | 0x00 => {
+                0x08 | 0x0e | 0x09 | 0x0b | 0x0a | 0x0f | 0x0d | 0x0c | 0x00 | 0x01 => {
                     asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
                     match op2 {
                         0x08 => asm.and32_ri(Reg::Rax, c9 as i32),
@@ -1796,7 +2040,8 @@ fn emit_insn32(
                         0x0f => asm.or32_ri(Reg::Rax, (!c9) as i32),
                         0x0d => { asm.xor32_ri(Reg::Rax, c9 as i32); asm.not32(Reg::Rax); }
                         0x0c => asm.xor32_ri(Reg::Rax, c9 as i32),
-                        _ => emit_sh_imm(asm, sext(c9, 6)),
+                        0x00 => emit_sh_imm(asm, sext(c9, 6)),
+                        _ => emit_sha_imm(asm, sext(c9, 6)),
                     }
                     asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
                     true
@@ -1821,6 +2066,51 @@ fn emit_insn32(
                         0x0d => { asm.xor32_rr(Reg::Rax, Reg::Rcx); asm.not32(Reg::Rax); }
                         _ => asm.xor32_rr(Reg::Rax, Reg::Rcx),
                     }
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x00 => {
+                    // SH D[d], D[s1], sext(D[s2], 6)
+                    let l_neg = asm.label();
+                    let l_zero = asm.label();
+                    let l_done = asm.label();
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    asm.shl32_ri(Reg::Rcx, 26);
+                    asm.sar32_ri(Reg::Rcx, 26); // count in [-32, 31]
+                    asm.test32_rr(Reg::Rcx, Reg::Rcx);
+                    asm.jcc(Cc::L, l_neg);
+                    // count in 0..=31
+                    asm.shl32_cl(Reg::Rax);
+                    asm.jmp(l_done);
+                    asm.bind(l_neg);
+                    asm.neg32(Reg::Rcx); // n in 1..=32
+                    asm.cmp32_ri(Reg::Rcx, 32);
+                    asm.jcc(Cc::Ae, l_zero);
+                    asm.shr32_cl(Reg::Rax);
+                    asm.jmp(l_done);
+                    asm.bind(l_zero);
+                    asm.mov32_ri(Reg::Rax, 0);
+                    asm.bind(l_done);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x1b | 0x1c => {
+                    // CLZ (0x1b) / CLO (0x1c) D[d], D[s1]
+                    let l_zero = asm.label();
+                    let l_done = asm.label();
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    if op2 == 0x1c {
+                        asm.not32(Reg::Rax);
+                    }
+                    asm.bsr32_rr(Reg::Rcx, Reg::Rax); // ZF=1 if EAX == 0
+                    asm.jcc(Cc::E, l_zero);
+                    asm.mov32_ri(Reg::Rax, 31);
+                    asm.sub32_rr(Reg::Rax, Reg::Rcx);
+                    asm.jmp(l_done);
+                    asm.bind(l_zero);
+                    asm.mov32_ri(Reg::Rax, 32);
+                    asm.bind(l_done);
                     asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
                     true
                 }
@@ -2107,6 +2397,65 @@ fn emit_insn32(
             emit_mul32(asm, d);
             true
         }
+        0x73 => {
+            // MUL 32-bit reg (op2 == 0x0a)
+            if bits(w, 16, 27) != 0x0a {
+                return false;
+            }
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+            emit_mul32(asm, d);
+            true
+        }
+        0x13 | 0x33 | 0x03 | 0x23 => {
+            // MADD / MSUB 32-bit (variant 1)
+            let sub = op1 & 0x20 != 0;
+            let rcr = op1 & 0x10 != 0;
+            let v = if rcr {
+                bits(w, 21, 23)
+            } else if bits(w, 16, 23) == 0x0a {
+                1
+            } else {
+                return false;
+            };
+            if v != 1 {
+                return false;
+            }
+            let s3 = bits(w, 24, 27) as usize;
+            asm.mov32_rm(Reg::Rsi, Reg::Rbp, cpu_d(s3));
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            if rcr {
+                asm.mov32_ri(Reg::Rcx, sbits(w, 12, 20) as u32);
+            } else {
+                asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+            }
+            emit_mac32(asm, d, sub);
+            true
+        }
+        0xb7 => {
+            // RCPW INSERT D[d], D[s1], const4, pos, width
+            if bits(w, 21, 22) != 0 {
+                return false;
+            }
+            let pos = bits(w, 23, 27);
+            let width = bits(w, 16, 20);
+            let c4 = bits(w, 12, 15);
+            if width == 0 {
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+            } else if pos + width <= 32 {
+                let mask = if width == 32 { u32::MAX } else { ((1u32 << width) - 1) << pos };
+                let val_mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
+                let ins = (c4 & val_mask) << pos;
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                asm.and32_ri(Reg::Rax, (!mask) as i32);
+                if ins != 0 {
+                    asm.or32_ri(Reg::Rax, ins as i32);
+                }
+                asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+            }
+            true
+        }
         0x47 | 0x87 | 0x67 | 0x07 | 0xc7 | 0x27 | 0xa7 => {
             // BIT ops
             let p1 = bits(w, 16, 20) as u8;
@@ -2281,7 +2630,7 @@ fn emit_insn32(
                     Cc::Ne
                 }
             };
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -2293,7 +2642,7 @@ fn emit_insn32(
             let cc = if bits(w, 31, 31) == 1 { Cc::Ne } else { Cc::E };
             asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s1));
             asm.test32_ri(Reg::Rcx, 1u32 << n);
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -2304,7 +2653,7 @@ fn emit_insn32(
             let op2 = bits(w, 31, 31);
             if op1 == 0xfd && op2 != 0 {
                 // LOOPU
-                emit_exit_const_pc(asm, count_after, target, exit_dispatch);
+                emit_exit_const_pc(asm, patches, count_after, target);
                 *ended = true;
                 return true;
             }
@@ -2370,7 +2719,7 @@ fn emit_insn32(
                     Cc::Ne
                 }
             };
-            emit_cond_branch(asm, cc, target, next, count_after, exit_dispatch);
+            emit_cond_branch(asm, patches, cc, target, next, count_after);
             *ended = true;
             true
         }
@@ -2378,17 +2727,18 @@ fn emit_insn32(
     }
 }
 
-/// Emit conditional branch exit: `eax = cond ? target : next`, then `exit_rax_pc`.
+/// Emit conditional branch exit with two direct chainable exits (`next` and `target`).
 fn emit_cond_branch(
     asm: &mut Asm,
+    patches: &mut Vec<PendingPatch>,
     cc: Cc,
     target: u32,
     next: u32,
     count_after: u64,
-    exit_dispatch: *const u8,
 ) {
-    asm.mov32_ri(Reg::Rax, next);
-    asm.mov32_ri(Reg::Rdx, target);
-    asm.cmovcc32(cc, Reg::Rax, Reg::Rdx);
-    emit_exit_rax_pc(asm, count_after, exit_dispatch);
+    let l_taken = asm.label();
+    asm.jcc(cc, l_taken);
+    emit_exit_const_pc(asm, patches, count_after, next);
+    asm.bind(l_taken);
+    emit_exit_const_pc(asm, patches, count_after, target);
 }
