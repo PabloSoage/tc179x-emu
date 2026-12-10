@@ -4,8 +4,8 @@ use std::mem::offset_of;
 
 use tricore::Cpu;
 
-use crate::CompiledBlock;
-use crate::asm::{Asm, Cc, Reg};
+use crate::{CompiledBlock, JitHost};
+use crate::asm::{Asm, Cc, Label, Reg};
 use crate::mem::CodeBuf;
 
 const MAX_BLOCK_INSNS: usize = 64;
@@ -69,6 +69,18 @@ const fn off16(w: u32) -> u32 {
 }
 
 #[inline]
+const fn off10(w: u32) -> u32 {
+    (bits(w, 16, 21) as i32 + (sbits(w, 28, 31) << 6)) as u32
+}
+
+#[inline]
+const fn ea_abs(w: u32) -> u32 {
+    let off18 =
+        bits(w, 16, 21) | (bits(w, 28, 31) << 6) | (bits(w, 22, 25) << 10) | (bits(w, 12, 15) << 14);
+    ((off18 & 0x3c000) << 14) | (off18 & 0x3fff)
+}
+
+#[inline]
 fn fetch16(slice: &[u8], off: usize) -> Option<u16> {
     let b = slice.get(off..off + 2)?;
     Some(u16::from_le_bytes([b[0], b[1]]))
@@ -93,6 +105,192 @@ fn emit_exit_rax_pc(asm: &mut Asm, count: u64, exit_dispatch: *const u8) {
     asm.sub64_ri(Reg::R14, count as i32);
     asm.mov32_mr(Reg::Rbp, cpu_pc(), Reg::Rax);
     emit_jmp_abs(asm, exit_dispatch);
+}
+
+#[derive(Clone, Copy)]
+enum LdKind {
+    Bu,
+    B,
+    Hu,
+    H,
+    W,
+}
+
+impl LdKind {
+    const fn size(self) -> u32 {
+        match self {
+            Self::Bu | Self::B => 1,
+            Self::Hu | Self::H => 2,
+            Self::W => 4,
+        }
+    }
+}
+
+fn emit_call_sync_now(asm: &mut Asm, count_after: u64, insn_pc: u32) {
+    asm.mov64_rm(Reg::Rax, Reg::Rbx, offset_of!(JitHost, initial_budget) as i32);
+    asm.sub64_rr(Reg::Rax, Reg::R14);
+    asm.add64_ri(Reg::Rax, count_after as i32);
+    asm.mov64_rm(Reg::Rdx, Reg::Rbx, offset_of!(JitHost, base_now) as i32);
+    asm.add64_rr(Reg::Rax, Reg::Rdx);
+    #[cfg(windows)]
+    {
+        asm.mov64_rm(Reg::Rcx, Reg::Rbx, offset_of!(JitHost, machine) as i32);
+        asm.mov64_rr(Reg::Rdx, Reg::Rax);
+        asm.mov32_ri(Reg::R8, insn_pc);
+        asm.mov64_rm(Reg::Rax, Reg::Rbx, offset_of!(JitHost, sync_now) as i32);
+        asm.call_reg(Reg::Rax);
+    }
+    #[cfg(unix)]
+    {
+        asm.mov64_rm(Reg::Rdi, Reg::Rbx, offset_of!(JitHost, machine) as i32);
+        asm.mov64_rr(Reg::Rsi, Reg::Rax);
+        asm.mov32_ri(Reg::Rdx, insn_pc);
+        asm.mov64_rm(Reg::Rax, Reg::Rbx, offset_of!(JitHost, sync_now) as i32);
+        asm.call_reg(Reg::Rax);
+    }
+}
+
+/// Emit a load from `ea` in `Reg::Rcx` into `[rbp + dst_off]`.
+/// Slow path exits to `exit_machine` after storing the result and updating `pc`/`r14`.
+fn emit_load(
+    asm: &mut Asm,
+    dst_off: i32,
+    kind: LdKind,
+    insn_pc: u32,
+    next_pc: u32,
+    count_after: u64,
+    exit_machine: *const u8,
+) {
+    let l_slow = asm.label();
+    let l_done = asm.label();
+    let size = kind.size();
+
+    asm.mov32_rr(Reg::Rax, Reg::Rcx);
+    asm.shr32_ri(Reg::Rax, 13);
+    asm.mov64_rm_sib(Reg::Rdx, Reg::R12, Reg::Rax, 3, 0);
+    asm.test64_rr(Reg::Rdx, Reg::Rdx);
+    asm.jcc(Cc::E, l_slow);
+
+    if size > 1 {
+        asm.mov32_rr(Reg::Rax, Reg::Rcx);
+        asm.and32_ri(Reg::Rax, 0x1fff);
+        asm.cmp32_ri(Reg::Rax, (0x2000 - size) as i32);
+        asm.jcc(Cc::A, l_slow);
+    }
+
+    match kind {
+        LdKind::Bu => asm.movzx8_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 0, 0),
+        LdKind::B => asm.movsx8_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 0, 0),
+        LdKind::Hu => asm.movzx16_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 0, 0),
+        LdKind::H => asm.movsx16_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 0, 0),
+        LdKind::W => asm.mov32_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rcx, 0, 0),
+    }
+    asm.mov32_mr(Reg::Rbp, dst_off, Reg::Rax);
+    asm.jmp(l_done);
+
+    asm.bind(l_slow);
+    asm.push(Reg::Rcx);
+    asm.push(Reg::Rcx);
+    emit_call_sync_now(asm, count_after, insn_pc);
+    let read_off = match size {
+        1 => offset_of!(JitHost, read8_slow),
+        2 => offset_of!(JitHost, read16_slow),
+        _ => offset_of!(JitHost, read32_slow),
+    } as i32;
+    #[cfg(windows)]
+    {
+        asm.mov64_rm(Reg::Rcx, Reg::Rbx, offset_of!(JitHost, machine) as i32);
+        asm.mov32_rm(Reg::Rdx, Reg::Rsp, 0);
+        asm.add64_ri(Reg::Rsp, 16);
+        asm.mov64_rm(Reg::Rax, Reg::Rbx, read_off);
+        asm.call_reg(Reg::Rax);
+    }
+    #[cfg(unix)]
+    {
+        asm.mov64_rm(Reg::Rdi, Reg::Rbx, offset_of!(JitHost, machine) as i32);
+        asm.mov32_rm(Reg::Rsi, Reg::Rsp, 0);
+        asm.add64_ri(Reg::Rsp, 16);
+        asm.mov64_rm(Reg::Rax, Reg::Rbx, read_off);
+        asm.call_reg(Reg::Rax);
+    }
+    match kind {
+        LdKind::Bu => asm.movzx8_rr(Reg::Rax, Reg::Rax),
+        LdKind::B => asm.movsx8_rr(Reg::Rax, Reg::Rax),
+        LdKind::Hu => asm.movzx16_rr(Reg::Rax, Reg::Rax),
+        LdKind::H => asm.movsx16_rr(Reg::Rax, Reg::Rax),
+        LdKind::W => {}
+    }
+    asm.mov32_mr(Reg::Rbp, dst_off, Reg::Rax);
+    asm.sub64_ri(Reg::R14, count_after as i32);
+    asm.mov32_mi(Reg::Rbp, cpu_pc(), next_pc);
+    emit_jmp_abs(asm, exit_machine);
+
+    asm.bind(l_done);
+}
+
+/// Emit a store of `val` in `Reg::R8` to `ea` in `Reg::Rcx`.
+/// Slow path exits to `exit_machine` after storing and updating `pc`/`r14`.
+fn emit_store(
+    asm: &mut Asm,
+    size: u32,
+    insn_pc: u32,
+    next_pc: u32,
+    count_after: u64,
+    exit_machine: *const u8,
+) {
+    let l_slow = asm.label();
+    let l_done = asm.label();
+
+    asm.mov32_rr(Reg::Rax, Reg::Rcx);
+    asm.shr32_ri(Reg::Rax, 13);
+    asm.mov64_rm_sib(Reg::Rdx, Reg::R13, Reg::Rax, 3, 0);
+    asm.test64_rr(Reg::Rdx, Reg::Rdx);
+    asm.jcc(Cc::E, l_slow);
+
+    if size > 1 {
+        asm.mov32_rr(Reg::Rax, Reg::Rcx);
+        asm.and32_ri(Reg::Rax, 0x1fff);
+        asm.cmp32_ri(Reg::Rax, (0x2000 - size) as i32);
+        asm.jcc(Cc::A, l_slow);
+    }
+
+    match size {
+        1 => asm.mov8_mr_sib(Reg::Rdx, Reg::Rcx, 0, 0, Reg::R8),
+        2 => asm.mov16_mr_sib(Reg::Rdx, Reg::Rcx, 0, 0, Reg::R8),
+        _ => asm.mov32_mr_sib(Reg::Rdx, Reg::Rcx, 0, 0, Reg::R8),
+    }
+    asm.jmp(l_done);
+
+    asm.bind(l_slow);
+    asm.push(Reg::Rcx);
+    asm.push(Reg::R8);
+    emit_call_sync_now(asm, count_after, insn_pc);
+    let write_off = match size {
+        1 => offset_of!(JitHost, write8_slow),
+        2 => offset_of!(JitHost, write16_slow),
+        _ => offset_of!(JitHost, write32_slow),
+    } as i32;
+    #[cfg(windows)]
+    {
+        asm.pop(Reg::R8);
+        asm.pop(Reg::Rdx);
+        asm.mov64_rm(Reg::Rcx, Reg::Rbx, offset_of!(JitHost, machine) as i32);
+        asm.mov64_rm(Reg::Rax, Reg::Rbx, write_off);
+        asm.call_reg(Reg::Rax);
+    }
+    #[cfg(unix)]
+    {
+        asm.pop(Reg::Rdx);
+        asm.pop(Reg::Rsi);
+        asm.mov64_rm(Reg::Rdi, Reg::Rbx, offset_of!(JitHost, machine) as i32);
+        asm.mov64_rm(Reg::Rax, Reg::Rbx, write_off);
+        asm.call_reg(Reg::Rax);
+    }
+    asm.sub64_ri(Reg::R14, count_after as i32);
+    asm.mov32_mi(Reg::Rbp, cpu_pc(), next_pc);
+    emit_jmp_abs(asm, exit_machine);
+
+    asm.bind(l_done);
 }
 
 /// Compile one basic block starting at `start_pc` (`slice[start_off..]`).
@@ -135,6 +333,7 @@ pub fn compile_block(
                 next,
                 count,
                 exit_dispatch,
+                exit_machine,
                 &mut ended,
             );
             if !ok {
@@ -158,6 +357,7 @@ pub fn compile_block(
                 next,
                 count,
                 exit_dispatch,
+                exit_machine,
                 &mut ended,
             );
             if !ok {
@@ -198,6 +398,32 @@ pub fn compile_block(
     })
 }
 
+/// Compute BO effective address into `Reg::Rcx`, updating `A[base]` for post/pre-increment.
+/// Does not touch `Reg::R8`.
+fn emit_bo_ea(asm: &mut Asm, base: usize, off: i32, mode: u32) {
+    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(base));
+    match mode {
+        0 => {
+            if off != 0 {
+                asm.mov32_rr(Reg::Rax, Reg::Rcx);
+                asm.add32_ri(Reg::Rax, off);
+                asm.mov32_mr(Reg::Rbp, cpu_a(base), Reg::Rax);
+            }
+        }
+        1 => {
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+                asm.mov32_mr(Reg::Rbp, cpu_a(base), Reg::Rcx);
+            }
+        }
+        _ => {
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+        }
+    }
+}
+
 /// Emit a 16-bit instruction. Returns `false` if unsupported (without emitting anything).
 fn emit_insn16(
     asm: &mut Asm,
@@ -206,6 +432,7 @@ fn emit_insn16(
     next: u32,
     count_before: u64,
     exit_dispatch: *const u8,
+    exit_machine: *const u8,
     ended: &mut bool,
 ) -> bool {
     let w = u32::from(w16);
@@ -295,6 +522,145 @@ fn emit_insn16(
             asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_a(10));
             asm.sub32_ri(Reg::Rax, c8 as i32);
             asm.mov32_mr(Reg::Rbp, cpu_a(10), Reg::Rax);
+            true
+        }
+        // ---- 16-bit loads & stores -----------------------------------------
+        0xf4 | 0xe4 | 0x34 | 0x24 | 0xb4 | 0xa4 | 0x74 | 0x64 => {
+            // SSR: ST.* [A[r12]] / [A[r12]]+
+            let (size, is_a, post) = match op1 {
+                0xf4 => (4, true, false),
+                0xe4 => (4, true, true),
+                0x34 => (1, false, false),
+                0x24 => (1, false, true),
+                0xb4 => (2, false, false),
+                0xa4 => (2, false, true),
+                0x74 => (4, false, false),
+                _ => (4, false, true),
+            };
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(r12));
+            let val_off = if is_a { cpu_a(r8) } else { cpu_d(r8) };
+            asm.mov32_rm(Reg::R8, Reg::Rbp, val_off);
+            if post {
+                asm.mov32_rr(Reg::Rax, Reg::Rcx);
+                asm.add32_ri(Reg::Rax, size as i32);
+                asm.mov32_mr(Reg::Rbp, cpu_a(r12), Reg::Rax);
+            }
+            emit_store(asm, size, pc, next, count_after, exit_machine);
+            true
+        }
+        0xd4 | 0xc4 | 0x14 | 0x04 | 0x94 | 0x84 | 0x54 | 0x44 => {
+            // SLR: LD.* [A[r12]] / [A[r12]]+
+            let (kind, is_a, post) = match op1 {
+                0xd4 => (LdKind::W, true, false),
+                0xc4 => (LdKind::W, true, true),
+                0x14 => (LdKind::Bu, false, false),
+                0x04 => (LdKind::Bu, false, true),
+                0x94 => (LdKind::H, false, false),
+                0x84 => (LdKind::H, false, true),
+                0x54 => (LdKind::W, false, false),
+                _ => (LdKind::W, false, true),
+            };
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(r12));
+            if post {
+                asm.mov32_rr(Reg::Rax, Reg::Rcx);
+                asm.add32_ri(Reg::Rax, kind.size() as i32);
+                asm.mov32_mr(Reg::Rbp, cpu_a(r12), Reg::Rax);
+            }
+            let dst_off = if is_a { cpu_a(r8) } else { cpu_d(r8) };
+            emit_load(asm, dst_off, kind, pc, next, count_after, exit_machine);
+            true
+        }
+        0xc8 | 0x08 | 0x88 | 0x48 => {
+            // SLRO: base A15, off4 in r12
+            let (kind, is_a, scale) = match op1 {
+                0xc8 => (LdKind::W, true, 4),
+                0x08 => (LdKind::Bu, false, 1),
+                0x88 => (LdKind::H, false, 2),
+                _ => (LdKind::W, false, 4),
+            };
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(15));
+            let off = (r12 as i32) * scale;
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            let dst_off = if is_a { cpu_a(r8) } else { cpu_d(r8) };
+            emit_load(asm, dst_off, kind, pc, next, count_after, exit_machine);
+            true
+        }
+        0xe8 | 0x28 | 0xa8 | 0x68 => {
+            // SSRO: base A15, off4 in r12
+            let (size, is_a, scale) = match op1 {
+                0xe8 => (4, true, 4),
+                0x28 => (1, false, 1),
+                0xa8 => (2, false, 2),
+                _ => (4, false, 4),
+            };
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(15));
+            let off = (r12 as i32) * scale;
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            let val_off = if is_a { cpu_a(r8) } else { cpu_d(r8) };
+            asm.mov32_rm(Reg::R8, Reg::Rbp, val_off);
+            emit_store(asm, size, pc, next, count_after, exit_machine);
+            true
+        }
+        0xcc | 0x0c | 0x8c | 0x4c => {
+            // SRO: base A[r12], off4 in r8, dst A15/D15
+            let (kind, is_a, scale) = match op1 {
+                0xcc => (LdKind::W, true, 4),
+                0x0c => (LdKind::Bu, false, 1),
+                0x8c => (LdKind::H, false, 2),
+                _ => (LdKind::W, false, 4),
+            };
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(r12));
+            let off = (r8 as i32) * scale;
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            let dst_off = if is_a { cpu_a(15) } else { cpu_d(15) };
+            emit_load(asm, dst_off, kind, pc, next, count_after, exit_machine);
+            true
+        }
+        0xec | 0x2c | 0xac | 0x6c => {
+            // SRO store: base A[r12], off4 in r8, src A15/D15
+            let (size, is_a, scale) = match op1 {
+                0xec => (4, true, 4),
+                0x2c => (1, false, 1),
+                0xac => (2, false, 2),
+                _ => (4, false, 4),
+            };
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(r12));
+            let off = (r8 as i32) * scale;
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            let val_off = if is_a { cpu_a(15) } else { cpu_d(15) };
+            asm.mov32_rm(Reg::R8, Reg::Rbp, val_off);
+            emit_store(asm, size, pc, next, count_after, exit_machine);
+            true
+        }
+        0xd8 | 0x58 => {
+            // SC LD.A / LD.W A15/D15, [A10 + c8*4]
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(10));
+            let off = (c8 * 4) as i32;
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            let dst_off = if op1 == 0xd8 { cpu_a(15) } else { cpu_d(15) };
+            emit_load(asm, dst_off, LdKind::W, pc, next, count_after, exit_machine);
+            true
+        }
+        0xf8 | 0x78 => {
+            // SC ST.A / ST.W [A10 + c8*4], A15/D15
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(10));
+            let off = (c8 * 4) as i32;
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            let val_off = if op1 == 0xf8 { cpu_a(15) } else { cpu_d(15) };
+            asm.mov32_rm(Reg::R8, Reg::Rbp, val_off);
+            emit_store(asm, 4, pc, next, count_after, exit_machine);
             true
         }
         0x10 => {
@@ -425,6 +791,7 @@ fn emit_insn32(
     next: u32,
     count_before: u64,
     exit_dispatch: *const u8,
+    exit_machine: *const u8,
     ended: &mut bool,
 ) -> bool {
     let mut op1 = w & 0xff;
@@ -494,6 +861,127 @@ fn emit_insn32(
                 asm.add32_ri(Reg::Rax, off);
             }
             asm.mov32_mr(Reg::Rbp, cpu_a(s1), Reg::Rax);
+            true
+        }
+        // ---- 32-bit loads & stores -----------------------------------------
+        0x85 => {
+            // ABS: LD.W / LD.A (skip pairs for now)
+            let sub = bits(w, 26, 27);
+            if sub != 0 && sub != 2 {
+                return false;
+            }
+            let ea = ea_abs(w);
+            asm.mov32_ri(Reg::Rcx, ea);
+            let dst_off = if sub == 0 { cpu_d(s1) } else { cpu_a(s1) };
+            emit_load(asm, dst_off, LdKind::W, pc, next, count_after, exit_machine);
+            true
+        }
+        0x05 => {
+            // ABS: LD.B / LD.BU / LD.H / LD.HU
+            let kind = match bits(w, 26, 27) {
+                0 => LdKind::B,
+                1 => LdKind::Bu,
+                2 => LdKind::H,
+                _ => LdKind::Hu,
+            };
+            asm.mov32_ri(Reg::Rcx, ea_abs(w));
+            emit_load(asm, cpu_d(s1), kind, pc, next, count_after, exit_machine);
+            true
+        }
+        0xa5 => {
+            // ABS: ST.W / ST.A (skip pairs for now)
+            let sub = bits(w, 26, 27);
+            if sub != 0 && sub != 2 {
+                return false;
+            }
+            asm.mov32_ri(Reg::Rcx, ea_abs(w));
+            let val_off = if sub == 0 { cpu_d(s1) } else { cpu_a(s1) };
+            asm.mov32_rm(Reg::R8, Reg::Rbp, val_off);
+            emit_store(asm, 4, pc, next, count_after, exit_machine);
+            true
+        }
+        0x25 => {
+            // ABS: ST.B / ST.H
+            let size = match bits(w, 26, 27) {
+                0 => 1,
+                2 => 2,
+                _ => return false,
+            };
+            asm.mov32_ri(Reg::Rcx, ea_abs(w));
+            asm.mov32_rm(Reg::R8, Reg::Rbp, cpu_d(s1));
+            emit_store(asm, size, pc, next, count_after, exit_machine);
+            true
+        }
+        0x99 | 0x19 => {
+            // BOL: LD.A / LD.W [A[s2] + off16]
+            let off = off16(w) as i32;
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(s2));
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            let dst_off = if op1 == 0x99 { cpu_a(s1) } else { cpu_d(s1) };
+            emit_load(asm, dst_off, LdKind::W, pc, next, count_after, exit_machine);
+            true
+        }
+        0x59 => {
+            // BOL: ST.W [A[s2] + off16], D[s1]
+            let off = off16(w) as i32;
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_a(s2));
+            if off != 0 {
+                asm.add32_ri(Reg::Rcx, off);
+            }
+            asm.mov32_rm(Reg::R8, Reg::Rbp, cpu_d(s1));
+            emit_store(asm, 4, pc, next, count_after, exit_machine);
+            true
+        }
+        0x09 => {
+            // BO load: single-register modes
+            let op2 = bits(w, 22, 27);
+            let mode = op2 >> 4;
+            let kind_bits = op2 & 0x0f;
+            if mode == 3 {
+                return false;
+            }
+            let (kind, is_a) = match kind_bits {
+                0x0 => (LdKind::B, false),
+                0x1 => (LdKind::Bu, false),
+                0x2 => (LdKind::H, false),
+                0x3 => (LdKind::Hu, false),
+                0x4 => (LdKind::W, false),
+                0x6 => (LdKind::W, true),
+                _ => return false,
+            };
+            let off = off10(w) as i32;
+            emit_bo_ea(asm, s2, off, mode);
+            let dst_off = if is_a { cpu_a(s1) } else { cpu_d(s1) };
+            emit_load(asm, dst_off, kind, pc, next, count_after, exit_machine);
+            true
+        }
+        0x89 => {
+            // BO store: single-register modes + CACHEA/I
+            let op2 = bits(w, 22, 27);
+            let mode = op2 >> 4;
+            let kind_bits = op2 & 0x0f;
+            if mode == 3 {
+                return false;
+            }
+            let off = off10(w) as i32;
+            if (0xb..=0xf).contains(&kind_bits) {
+                emit_bo_ea(asm, s2, off, mode);
+                return true;
+            }
+            let (size, is_a) = match kind_bits {
+                0x0 => (1, false),
+                0x2 => (2, false),
+                0x4 => (4, false),
+                0x6 => (4, true),
+                _ => return false,
+            };
+            // Read value BEFORE emit_bo_ea if s1 == s2 and mode != 2!
+            let val_off = if is_a { cpu_a(s1) } else { cpu_d(s1) };
+            asm.mov32_rm(Reg::R8, Reg::Rbp, val_off);
+            emit_bo_ea(asm, s2, off, mode);
+            emit_store(asm, size, pc, next, count_after, exit_machine);
             true
         }
         0x3b => {

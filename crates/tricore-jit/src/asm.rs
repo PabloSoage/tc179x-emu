@@ -341,6 +341,28 @@ impl Asm {
         self.emit_modrm_rr(dst.lo(), src);
     }
 
+    pub fn movsx8_rr(&mut self, dst: Reg, src: Reg) {
+        let force = (src as u8) >= 4 && (src as u8) <= 7;
+        self.emit_rex_always_if(false, dst.hi(), 0, src.hi(), force);
+        self.code.push(0x0F);
+        self.code.push(0xBE);
+        self.emit_modrm_rr(dst.lo(), src);
+    }
+
+    pub fn movzx16_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(false, dst.hi(), 0, src.hi());
+        self.code.push(0x0F);
+        self.code.push(0xB7);
+        self.emit_modrm_rr(dst.lo(), src);
+    }
+
+    pub fn movsx16_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(false, dst.hi(), 0, src.hi());
+        self.code.push(0x0F);
+        self.code.push(0xBF);
+        self.emit_modrm_rr(dst.lo(), src);
+    }
+
     pub fn movzx8_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.emit_rex(false, dst.hi(), 0, base.hi());
         self.code.push(0x0F);
