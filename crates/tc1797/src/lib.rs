@@ -24,5 +24,7 @@ pub mod pmu;
 mod ports;
 pub mod wdt;
 
-pub use machine::{Access, ERASED, Machine, PCP_PC_TAG, Quiet, QuietEnd};
+pub use machine::{
+    Access, AotEngine, AotRunResult, ERASED, Machine, PCP_PC_TAG, Quiet, QuietEnd,
+};
 pub use map::Region;

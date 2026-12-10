@@ -90,3 +90,23 @@ On Bench B, CCD0's 3D V-Cache reduces host cycles by **8.7%** (`7.288B` vs `7.98
   - `10 01` -> `50 01 00 32 01 F4 (360000 instr)` (identical)
   - `22 F1 87` -> `62 F1 87 34 4C 32 39 31 30 34 30 31 41 20 (2500000 instr)` (identical)
 - **`cargo test --workspace`:** all tests passing (a2l 1, board 9, bridge 1, engine 7, pcp 5, tc1797 44, tricore 25).
+
+## Static Native AOT Recompiler (`aot/`, TriCore PFLASH + PSPR + PCP CMEM -> C99 -> `.so`)
+
+Implemented in `aot/` (`tc179x-aot`) with `tc1797::AotEngine` trait dispatch in `crates/tc1797/src/machine.rs`:
+- **Discovery (`aot/src/discover.rs`)**: Warmup non-sequential target tracing + recursive-descent disassembly across PFLASH, PSPR, and PCP CMEM (`BTV`, `BIV`, direct `CALL`/`CALLA`), 16-block regions, 64-byte PSPR code-line bitmap.
+- **Codegen (`aot/src/emit_tricore.rs`, `aot/src/emit_pcp.rs`)**: C99 shards (`32` parallel `clang -O2 -march=native` TUs) with `musttail` dispatch, `1<<20` 8-way linear-probed `fn_table`, inline CSA `CALL`/`RET`/`SVLCX`/`RSLCX`, inline `MTCR 0xfe2c` (`ICR`), `BO` slow-bus-safe pre/post-inc (`emit_bo_ea_only` + `emit_bo_commit`), and full PCP2 Groups 0–7 + static `skip_countdown`.
+
+### WSL `perf stat` (`taskset -c 0`, CCD0, Ryzen 9 9950X3D)
+| Benchmark | Compile Time | Cycles | Host Instrs | Instrs / Step | User Time | Rate | Steady-State (`600M - 200M`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Bench A** (200M) | 21.7s (`31,975` regions) | 7.514B | 19.183B | 95.9 | 1.369s | 146.1 M/s | — |
+| **Bench A** (600M) | (same `.so`) | 21.316B | 54.244B | 90.4 | 3.876s | 154.8 M/s | **2.507s / 400M (`159.6 M/s`, `87.7` insns/step)** |
+| **Bench B** (200M) | (same `.so`) | 7.945B | 20.374B | 101.9 | 1.440s | 138.9 M/s | — |
+| **Bench B** (600M) | (same `.so`) | 23.329B | 58.334B | 97.2 | 4.204s | 142.7 M/s | **2.764s / 400M (`144.7 M/s`, `94.9` insns/step)** |
+
+### AOT Bit-Exactness Verification (Post-Final Edit)
+- **Bench A (200M):** `dspr=fd3ec1bc4a6250dcb0937e868606f80e`, `pram=a2a8834549e7f00489ed7ae04a2f8b00` — **MATCH**
+- **Bench B (200M):** `dspr=c4294b816c346eede05f7578a5c3123a`, `pram=80714ad1c392a84fc6f31bfbc35cc4e1` — **MATCH**
+- **P1365 (60M):** `dspr=e42940a31ab3e31abfd42ea14146e8f3`, `pram=a10795861f466591c3dd812e2eb30f2e` — **MATCH** (`32,722` regions, 31.5s compile)
+- **P1249 (60M):** `dspr=5addc34243bd299eca1794c6ed58fff1`, `pram=d5c637bbc8ba9003f11d3470606516c0` — **MATCH** (`32,709` regions, 25.3s compile)

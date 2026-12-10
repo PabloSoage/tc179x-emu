@@ -1,0 +1,26 @@
+[package]
+name = "tc179x-aot"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+
+[[bin]]
+name = "tc179x-aot"
+path = "src/main.rs"
+
+[dependencies]
+tricore = { path = "../crates/tricore" }
+pcp = { path = "../crates/pcp" }
+tricore-jit = { path = "../crates/tricore-jit" }
+tc1797 = { path = "../crates/tc1797" }
+session = { path = "../crates/session" }
+bridge = { path = "../crates/bridge" }
+a2l = { path = "../crates/a2l" }
+board = { path = "../crates/board" }
+engine = { path = "../crates/engine" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

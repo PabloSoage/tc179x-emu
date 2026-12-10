@@ -128,6 +128,44 @@ pub struct Machine {
     jit_last_pc: u32,
     /// Byte ranges `(addr, len)` written through slow path while `jit` was taken out.
     jit_dirty_ranges: Vec<(u32, u32)>,
+    /// Optional static AOT recompiler engine.
+    pub aot: Option<Box<dyn AotEngine>>,
+    /// True while `self.aot` is temporarily taken out for execution.
+    aot_active: bool,
+}
+
+/// Result of running the AOT engine for a slice of quiet TriCore steps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AotRunResult {
+    /// Number of TriCore instructions executed.
+    pub done: u64,
+    /// `now` at which `ENABLE` (`ICR.IE` 0 -> 1) last executed, or `u64::MAX`.
+    pub ie_reset_now: u64,
+}
+
+/// Safe host interface for an optional static AOT recompiler.
+pub trait AotEngine {
+    /// Execute up to `budget` quiet TriCore instructions starting at `base_now`.
+    fn run_tricore(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut dyn tricore_jit::JitBus,
+        budget: u64,
+        base_now: u64,
+    ) -> AotRunResult;
+
+    /// Execute one PCP step (or detect a countdown stall) for the active channel.
+    /// Returns `None` to fall back to the Rust PCP interpreter.
+    fn step_pcp(
+        &mut self,
+        pcp: &mut pcp::Pcp,
+        bus: &mut dyn tricore_jit::JitBus,
+        cfg: pcp::Config,
+        pcp_stall: &mut u64,
+    ) -> Option<pcp::Step>;
+
+    /// Notify the AOT engine that `[addr, addr + len)` in RAM was written.
+    fn invalidate_range(&mut self, addr: u32, len: u32);
 }
 
 /// What [`Machine::run_n`] did.
@@ -240,6 +278,8 @@ impl Machine {
             jit_stop: None,
             jit_last_pc: 0,
             jit_dirty_ranges: Vec::new(),
+            aot: None,
+            aot_active: false,
         }
     }
 
@@ -282,6 +322,15 @@ impl Machine {
     #[must_use]
     pub fn flash(&self) -> &[u8] {
         &self.flash
+    }
+
+    /// Read-only slices of all RAM regions `(canonical_start, bytes)`.
+    #[must_use]
+    pub fn ram_slices(&self) -> Vec<(u32, &[u8])> {
+        self.rams
+            .iter()
+            .map(|r| (r.region.start, r.bytes.as_slice()))
+            .collect()
     }
 
     fn flash_offset(addr: u32) -> Option<usize> {
@@ -650,6 +699,55 @@ impl Machine {
             }
             .min(max - steps);
             if lane > 1 {
+                let aot_budget = if one
+                    && self.aot.is_some()
+                    && self.watch.is_none()
+                    && self.read_trace.is_none()
+                    && self.prio_profile.is_none()
+                {
+                    lane.min((max - steps).saturating_sub(ring.len() as u64))
+                } else {
+                    0
+                };
+                if aot_budget > 0 {
+                    let mut aot = self.aot.take().unwrap();
+                    self.aot_active = true;
+                    self.touched = false;
+                    self.jit_start_now = self.regs.now;
+                    self.jit_ie_reset = false;
+                    self.jit_stop = None;
+                    self.jit_dirty_ranges.clear();
+                    let base_now = self.jit_start_now;
+                    let res = aot.run_tricore(&mut cpu, self, aot_budget, base_now);
+                    for (addr, len) in self.jit_dirty_ranges.drain(..) {
+                        aot.invalidate_range(addr, len);
+                    }
+                    self.aot_active = false;
+                    self.aot = Some(aot);
+                    if res.done > 0 {
+                        self.regs.now = self.jit_start_now + res.done;
+                        if !self.jit_ie_reset {
+                            if res.ie_reset_now != u64::MAX {
+                                self.since_enable =
+                                    (self.regs.now - res.ie_reset_now).min(255) as u8;
+                            } else {
+                                self.since_enable =
+                                    self.since_enable.saturating_add(res.done.min(255) as u8);
+                            }
+                        }
+                        steps += res.done;
+                        if self.pcp_stall > 0 && self.regs.pcp_cs() & 1 != 0 {
+                            self.pcp_stall = self.pcp_stall.saturating_sub(res.done - 1);
+                        }
+                        self.pcp_advance(1);
+                        if let Some(end) = self.jit_stop.take() {
+                            ring[*head & mask] = self.jit_last_pc;
+                            *head = head.wrapping_add(1);
+                            break 'run end;
+                        }
+                        continue;
+                    }
+                }
                 let jit_budget = if one
                     && self.use_jit
                     && self.watch.is_none()
@@ -810,6 +908,40 @@ impl Machine {
                 self.pcp_sources.insert(req.srpn, req.src);
                 p.start(self, req.srpn, cfg)
             })
+        } else if self.aot.is_some()
+            && self.pcp_profile.is_none()
+            && self.watch.is_none()
+            && self.read_trace.is_none()
+        {
+            let mut aot = self.aot.take().unwrap();
+            self.aot_active = true;
+            let cpu_pc = self.cur_pc;
+            self.cur_pc = PCP_PC_TAG | u32::from(p.channel.unwrap_or(0)) << 16 | u32::from(p.pc);
+            let mut pcp_stall = self.pcp_stall;
+            let res = aot.step_pcp(&mut p, self, cfg, &mut pcp_stall);
+            self.pcp_stall = pcp_stall;
+            self.cur_pc = cpu_pc;
+            for (addr, len) in self.jit_dirty_ranges.drain(..) {
+                aot.invalidate_range(addr, len);
+            }
+            self.aot_active = false;
+            self.aot = Some(aot);
+            if let Some(r) = res {
+                Some(r)
+            } else {
+                let skipped = p.skip_countdown(self);
+                if skipped > 0 {
+                    self.pcp_stall = skipped - 1;
+                    self.pcp_spare = Some(std::mem::replace(&mut self.pcp, p));
+                    return;
+                }
+                let cpu_pc = self.cur_pc;
+                self.cur_pc =
+                    PCP_PC_TAG | u32::from(p.channel.unwrap_or(0)) << 16 | u32::from(p.pc);
+                let r = p.step(self, cfg);
+                self.cur_pc = cpu_pc;
+                Some(r)
+            }
         } else {
             // Attribute memory accesses (the watchpoint) to the PCP while it runs.
             let cpu_pc = self.cur_pc;
@@ -878,11 +1010,21 @@ impl Machine {
         }
         match self.slot(addr) {
             Some((k, off)) if k >= 2 => {
+                if self.aot.is_some() || self.aot_active {
+                    let a = map::canonical(addr);
+                    if map::PSPR.contains(a) || map::PCP_CMEM.contains(a) {
+                        if let Some(aot) = &mut self.aot {
+                            aot.invalidate_range(addr, N as u32);
+                        } else {
+                            self.jit_dirty_ranges.push((addr, N as u32));
+                        }
+                    }
+                }
                 if let Some(jit) = &mut self.jit {
                     if jit.pages.write[(addr >> 13) as usize] == 0 {
                         jit.invalidate_range(addr, N as u32);
                     }
-                } else {
+                } else if !self.aot_active {
                     self.jit_dirty_ranges.push((addr, N as u32));
                 }
                 match self.rams[usize::from(k - 2)].bytes.get_mut(off..off + N) {
@@ -1003,11 +1145,21 @@ impl Machine {
             self.watch_hits.push((self.cur_pc, addr, value));
         }
         if let Some((i, off)) = self.ram_slot(addr) {
+            if self.aot.is_some() || self.aot_active {
+                let a = map::canonical(addr);
+                if map::PSPR.contains(a) || map::PCP_CMEM.contains(a) {
+                    if let Some(aot) = &mut self.aot {
+                        aot.invalidate_range(addr, 1);
+                    } else {
+                        self.jit_dirty_ranges.push((addr, 1));
+                    }
+                }
+            }
             if let Some(jit) = &mut self.jit {
                 if jit.pages.write[(addr >> 13) as usize] == 0 {
                     jit.invalidate_range(addr, 1);
                 }
-            } else {
+            } else if !self.aot_active {
                 self.jit_dirty_ranges.push((addr, 1));
             }
             self.rams[i].bytes[off] = value;

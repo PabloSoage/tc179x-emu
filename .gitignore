@@ -24,3 +24,7 @@ docs-repo/
 plugins-lab/
 
 /target-*/
+aot/target*/
+*.so
+*.dll
+*.o
