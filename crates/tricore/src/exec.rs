@@ -2,9 +2,9 @@
 //!
 //! Encodings and semantics follow QEMU `target/tricore/translate.c` (`decode_16Bit_opc`,
 //! `decode_32Bit_opc` and the `decode_*` group functions) for a TriCore 1.3.1 core.
-//! Instructions that exist only on TriCore 1.6 and later, and groups not yet modelled
-//! (packed DSP multiply-accumulate, bit-reverse/circular addressing, the FPU), are
-//! reported as [`StepError::Unimplemented`] instead of being guessed.
+//! Instructions that exist only on TriCore 1.6 and later, and the few not modelled yet
+//! (FTOQ31/Q31TOF), are reported as [`StepError::Unimplemented`] instead of being
+//! guessed. The DSP multiplies live in `dsp.rs`, the FPU in `fpu.rs`.
 
 use crate::alu::{self, clo_h, cls, cls_h, clz_h, dvadj, dvstep, dvstep_u, extr, extr_u, insert};
 use crate::bus::Bus;
@@ -72,6 +72,76 @@ fn ea_abs(w: u32) -> u32 {
 /// BO 10-bit signed offset.
 fn off10(w: u32) -> u32 {
     (bits(w, 16, 21) as i32 + (sbits(w, 28, 31) << 6)) as u32
+}
+
+/// IXMAX/IXMIN(.U): E[d] = (index 15:0, index of the extremum 31:16, extremum 47:32);
+/// D[b] holds the next two halfword samples. `[CIT]` TriCore 1.3.1 Architecture Manual
+/// Vol. 2 IXMAX/IXMIN (QEMU `helper_ixmax*`/`helper_ixmin*` give the same).
+fn ix_minmax(e: u64, b: u32, max: bool, signed: bool) -> u64 {
+    let h = |x: u64| -> i64 {
+        if signed {
+            i64::from(x as u16 as i16)
+        } else {
+            i64::from(x as u16)
+        }
+    };
+    let (bl, bh) = (h(u64::from(b)), h(u64::from(b >> 16)));
+    let cur = h(e >> 32);
+    let idx = e & 0xffff;
+    let mut r = (e + 2) & 0xffff;
+    let better = |x: i64, y: i64| if max { x > y } else { x < y };
+    let better_eq = |x: i64, y: i64| if max { x >= y } else { x <= y };
+    if better_eq(bl, bh) && better(bl, cur) {
+        r |= (u64::from(b) & 0xffff) << 32 | idx << 16;
+    } else if better(bh, bl) && better(bh, cur) {
+        r |= (u64::from(b >> 16) & 0xffff) << 32 | ((idx + 1) & 0xffff) << 16;
+    } else {
+        r |= e & 0xffff_ffff_0000;
+    }
+    r
+}
+
+/// PACK: build a float from an unpacked exponent/mantissa pair (QEMU `helper_pack`).
+fn pack(carry: bool, mant: u32, exp: u32, sign: u32) -> u32 {
+    let (int_exp, int_mant) = (exp as i32, mant);
+    let rnd = int_mant & 1 << 7 != 0 && (int_mant & 1 << 8 != 0 || int_mant & 0x7f != 0 || carry);
+    let neg = int_mant & 1 << 31 != 0;
+    let (fe, ff) = if !neg && int_exp == 255 {
+        (255, (int_mant >> 8) & 0x7f_ffff)
+    } else if neg && int_exp >= 127 {
+        (255, 0)
+    } else if (neg && int_exp <= -128) || int_mant == 0 {
+        (0, 0)
+    } else {
+        let te = if neg { int_exp + 128 } else { 0 };
+        let ef = ((((te & 0xff) as u32) << 23) | ((int_mant >> 8) & 0x7f_ffff)) + u32::from(rnd);
+        ((ef >> 23) & 0xff, ef & 0x7f_ffff)
+    };
+    (sign & 0x8000_0000) + (fe << 23) + (ff & 0x7f_ffff)
+}
+
+/// Circular buffer index step: index + offset, wrapped into the buffer length.
+fn circ_update(reg: u32, off: u32) -> u32 {
+    let index = reg & 0xffff;
+    let len = (reg >> 16) as i32;
+    let mut n = index as i32 + off as i32;
+    if n < 0 {
+        n += len;
+    } else if len != 0 {
+        n %= len;
+    }
+    reg.wrapping_sub(index).wrapping_add(n as u32)
+}
+
+/// Bit-reverse index step: the increment added in bit-reversed order.
+fn br_update(reg: u32) -> u32 {
+    let index = reg & 0xffff;
+    let incr = (reg >> 16) as u16;
+    let r = (index as u16)
+        .reverse_bits()
+        .wrapping_add(incr.reverse_bits());
+    reg.wrapping_sub(index)
+        .wrapping_add(u32::from(r.reverse_bits()))
 }
 
 /// BOL 16-bit signed offset.
@@ -748,6 +818,7 @@ impl Cpu {
             0x89 => self.bo_store(bus, w, s1, s2)?,
             0x09 => self.bo_load(bus, w, s1, s2)?,
             0x49 => self.bo_ctx(bus, w, s1, s2)?,
+            0xa9 | 0x29 | 0x69 => self.bo_brc(bus, op1, w, s1, s2)?,
             // ---- BOL (TriCore 1.3.1 has LD.A, LD.W, LEA and ST.W) ----------------
             0x99 => {
                 self.a[s1] = bus.read32(self.a[s2].wrapping_add(off16(w)));
@@ -1022,6 +1093,15 @@ impl Cpu {
                 }
             }
             0x4b => self.rr_divide(w, s1, s2, d)?,
+            // ---- DSP multiplies (see `dsp.rs`) ----------------------------------------
+            0x83 | 0x43 | 0xc3 | 0xa3 | 0x63 | 0xe3 => {
+                self.exec_rrr1_dsp(w)?;
+                Flow::Next
+            }
+            0xb3 | 0x93 => {
+                self.exec_rr1_dsp(w)?;
+                Flow::Next
+            }
             0x73 => {
                 let (a, b) = (self.d[s1], self.d[s2]);
                 match bits(w, 16, 27) {
@@ -1139,7 +1219,25 @@ impl Cpu {
                         let (q, r) = dvstep_u(lo, hi, b);
                         self.set_pair(d, q, r)?;
                     }
-                    _ => return Err(()), // IXMAX/IXMIN/PACK/FPU
+                    0x08..=0x0b => {
+                        // IXMIN, IXMIN.U, IXMAX, IXMAX.U.
+                        Self::pair_ok(s3)?;
+                        let op = bits(w, 20, 23);
+                        let r = ix_minmax(
+                            u64::from(lo) | u64::from(hi) << 32,
+                            b,
+                            op >= 0x0a,
+                            op & 1 == 0,
+                        );
+                        self.set_pair(d, r as u32, (r >> 32) as u32)?;
+                    }
+                    0x00 => {
+                        // PACK: exponent E[c] high, mantissa E[c] low, sign from D[a].
+                        Self::pair_ok(s3)?;
+                        let carry = self.psw & crate::cpu::PSW_C != 0;
+                        self.d[d] = pack(carry, lo, hi, self.d[s1]);
+                    }
+                    _ => return Err(()),
                 }
                 Flow::Next
             }
@@ -1408,6 +1506,87 @@ impl Cpu {
             }
             _ => return Err(()),
         }
+        Ok(Flow::Next)
+    }
+
+    /// Bit-reverse and circular addressing (BO groups A9H stores, 29H loads, 69H
+    /// LDMST/SWAP): A[b] is the base, A[b+1] holds the index (15:0) and the buffer length
+    /// or the bit-reverse increment (31:16). `[CIT]` QEMU
+    /// `decode_bo_addrmode_*bitreverse_circular`, `HELPER(circ_update)`/`(br_update)`.
+    fn bo_brc(&mut self, bus: &mut impl Bus, op1: u32, w: u32, s1: usize, s2: usize) -> R {
+        Self::pair_ok(s2)?;
+        let op2 = bits(w, 22, 27);
+        let circ = op2 & 0x10 != 0;
+        let kind = op2 & 0x0f;
+        let reg = self.a[s2 + 1];
+        let index = reg & 0xffff;
+        let ea = self.a[s2].wrapping_add(index);
+        // The second word of a 64-bit access wraps within a circular buffer.
+        let ea2 = if circ {
+            let len = reg >> 16;
+            let i = if len == 0 {
+                index + 4
+            } else {
+                (index + 4) % len
+            };
+            self.a[s2].wrapping_add(i)
+        } else {
+            ea.wrapping_add(4)
+        };
+        match (op1, kind) {
+            (0xa9, 0x0 | 0x2 | 0x4 | 0x6 | 0x8) => {
+                let (k, v) = match kind {
+                    0x0 => (St::B, self.d[s1]),
+                    0x2 => (St::H, self.d[s1]),
+                    0x4 => (St::W, self.d[s1]),
+                    0x6 => (St::W, self.a[s1]),
+                    _ => (St::Q, self.d[s1]),
+                };
+                store(bus, ea, k, v);
+            }
+            (0xa9, 0x5 | 0x7) => {
+                Self::pair_ok(s1)?;
+                let (lo, hi) = if kind == 0x5 {
+                    (self.d[s1], self.d[s1 + 1])
+                } else {
+                    (self.a[s1], self.a[s1 + 1])
+                };
+                bus.write32(ea, lo);
+                bus.write32(ea2, hi);
+            }
+            (0xa9, 0xc..=0xe) => {} // CACHEA.*: no cache, only the index update
+            (0x29, 0x0..=0x4 | 0x8) => {
+                let k = match kind {
+                    0x0 => Ld::B,
+                    0x1 => Ld::Bu,
+                    0x2 => Ld::H,
+                    0x3 => Ld::Hu,
+                    0x4 => Ld::W,
+                    _ => Ld::Q,
+                };
+                self.d[s1] = load(bus, ea, k);
+            }
+            (0x29, 0x6) => self.a[s1] = bus.read32(ea),
+            (0x29, 0x5 | 0x7) => {
+                Self::pair_ok(s1)?;
+                let (lo, hi) = (bus.read32(ea), bus.read32(ea2));
+                if kind == 0x5 {
+                    self.d[s1] = lo;
+                    self.d[s1 + 1] = hi;
+                } else {
+                    self.a[s1] = lo;
+                    self.a[s1 + 1] = hi;
+                }
+            }
+            (0x69, 0x1) => self.ldmst(bus, s1, ea)?,
+            (0x69, 0x0) => self.swap(bus, s1, ea),
+            _ => return Err(()), // CMPSWAP/SWAPMSK are TriCore 1.6
+        }
+        self.a[s2 + 1] = if circ {
+            circ_update(reg, off10(w))
+        } else {
+            br_update(reg)
+        };
         Ok(Flow::Next)
     }
 
@@ -1845,7 +2024,39 @@ impl Cpu {
             0x14 => self.d[d] = self.f_from_int(a, true)?,
             0x16 => self.d[d] = self.f_from_int(a, false)?,
             0x19 => self.d[d] = self.f_qseed(a),
-            _ => return Err(()), // BMERGE/BSPLIT/UNPACK, FTOQ31/Q31TOF
+            // ---- Bit and float field shuffles (QEMU op_helper.c bmerge/bsplit/unpack) --
+            0x01 => {
+                // BMERGE: bits of Da to the odd, bits of Db to the even positions.
+                let mut r = 0;
+                for i in 0..16 {
+                    r |= ((a >> i) & 1) << (2 * i + 1) | ((b >> i) & 1) << (2 * i);
+                }
+                self.d[d] = r;
+            }
+            0x09 => {
+                // BSPLIT: even bits to E[c] low word, odd bits to the high word.
+                Self::pair_ok(d)?;
+                let (mut lo, mut hi) = (0, 0);
+                for i in 0..16 {
+                    lo |= ((a >> (2 * i)) & 1) << i;
+                    hi |= ((a >> (2 * i + 1)) & 1) << i;
+                }
+                self.set_pair(d, lo, hi)?;
+            }
+            0x08 => {
+                // UNPACK: exponent (unbiased) to the high word, mantissa with its hidden
+                // bit at 30 to the low word.
+                Self::pair_ok(d)?;
+                let (exp, frac) = ((a >> 23) & 0xff, a & 0x7f_ffff);
+                let (int_exp, mant): (i32, u32) = match (exp, frac) {
+                    (255, f) => (255, f << 7),
+                    (0, 0) => (-127, 0),
+                    (0, f) => (-126, f << 7),
+                    (e, f) => (e as i32 - 127, f << 7 | 1 << 30),
+                };
+                self.set_pair(d, mant, int_exp as u32)?;
+            }
+            _ => return Err(()), // FTOQ31/FTOQ31Z/Q31TOF
         }
         Ok(Flow::Next)
     }
@@ -1870,6 +2081,93 @@ mod tests {
             cpu.step(&mut mem).expect("step");
         }
         (cpu, mem)
+    }
+
+    /// Circular addressing wraps the index inside the buffer (and the second word of a
+    /// 64-bit access with it); bit-reverse addressing steps the index bit-reversed.
+    #[test]
+    fn circular_and_bit_reverse_addressing() {
+        let bo = |op1: u32, op2: u32, s1: u32, s2: u32, off: u32| {
+            op1 | s1 << 8 | s2 << 12 | (off & 0x3f) << 16 | op2 << 22 | (off >> 6 & 0xf) << 28
+        };
+        let mut mem = FlatMem::new(BASE, 0x400);
+        mem.load(BASE, &bo(0xa9, 0x14, 4, 2, 4).to_le_bytes()); // ST.W [A2/A3+c]4, D4
+        mem.load(BASE + 4, &bo(0xa9, 0x14, 5, 2, 4).to_le_bytes()); // ST.W [A2/A3+c]4, D5
+        mem.load(BASE + 8, &bo(0x29, 0x15, 6, 2, 0).to_le_bytes()); // LD.D E6, [A2/A3+c]0
+        mem.load(BASE + 12, &bo(0x29, 0x04, 8, 4, 0).to_le_bytes()); // LD.W D8, [A4/A5+r]
+        let mut cpu = Cpu::reset(BASE);
+        cpu.a[2] = BASE + 0x100;
+        cpu.a[3] = 8 << 16 | 4; // 8-byte buffer, index 4
+        cpu.d[4] = 0x1111_1111;
+        cpu.d[5] = 0x2222_2222;
+        cpu.a[4] = BASE + 0x200;
+        cpu.a[5] = 4 << 16 | 0x0008; // bit-reverse: increment 4, index 8
+        for _ in 0..4 {
+            cpu.step(&mut mem).unwrap();
+        }
+        assert_eq!(
+            mem.read32(BASE + 0x104),
+            0x1111_1111,
+            "first store at index 4"
+        );
+        assert_eq!(mem.read32(BASE + 0x100), 0x2222_2222, "index wrapped to 0");
+        // LD.D at index 4: low word at 4, high word wraps to 0.
+        assert_eq!((cpu.d[6], cpu.d[7]), (0x1111_1111, 0x2222_2222));
+        assert_eq!(cpu.a[3] & 0xffff, 4, "index after the load (4 + 0)");
+        // rev16(8) + rev16(4) = 0x1000 + 0x2000 = 0x3000, reversed = 0x000C.
+        assert_eq!(cpu.a[5], 4 << 16 | 0x000C);
+    }
+
+    /// IXMAX keeps the running maximum and its index; PACK rebuilds a float.
+    #[test]
+    fn ixmax_and_pack() {
+        // Index 4, maximum so far 10 found at index 1; next samples 7 (lo) and 25 (hi).
+        let e = 10u64 << 32 | 1 << 16 | 4;
+        let r = ix_minmax(e, 25 << 16 | 7, true, true);
+        assert_eq!(r, 25 << 32 | 5 << 16 | 6, "25 wins, at index 4 + 1");
+        let r = ix_minmax(e, 3 << 16 | 2, false, true);
+        assert_eq!(
+            r,
+            2 << 32 | 4 << 16 | 6,
+            "IXMIN: 2 is the new minimum, at index 4"
+        );
+        // 1.1b with the leading one at bit 31 and exponent -1: 1.5.
+        assert_eq!(
+            pack(false, 0xC000_0000, (-1i32) as u32, 0),
+            1.5f32.to_bits()
+        );
+        assert_eq!(
+            pack(false, 0xC000_0000, (-1i32) as u32, 0x8000_0000),
+            (-1.5f32).to_bits()
+        );
+    }
+
+    /// UNPACK, BMERGE and BSPLIT (RR, op1 4BH), checked against QEMU's helpers.
+    #[test]
+    fn unpack_bmerge_bsplit() {
+        let rr =
+            |op2: u32, s1: u32, s2: u32, d: u32| 0x4b | s1 << 8 | s2 << 12 | op2 << 20 | d << 28;
+        let mut mem = FlatMem::new(BASE, 0x100);
+        mem.load(BASE, &rr(0x08, 15, 0, 0).to_le_bytes()); // UNPACK e0, d15
+        mem.load(BASE + 4, &rr(0x08, 14, 0, 2).to_le_bytes()); // UNPACK e2, d14
+        mem.load(BASE + 8, &rr(0x01, 4, 5, 6).to_le_bytes()); // BMERGE d6, d4, d5
+        mem.load(BASE + 12, &rr(0x09, 6, 0, 8).to_le_bytes()); // BSPLIT e8, d6
+        let mut cpu = Cpu::reset(BASE);
+        cpu.d[15] = 1.5f32.to_bits();
+        cpu.d[14] = 0; // +0.0
+        cpu.d[4] = 0xFFFF;
+        cpu.d[5] = 0x0001;
+        for _ in 0..4 {
+            cpu.step(&mut mem).unwrap();
+        }
+        assert_eq!((cpu.d[0], cpu.d[1]), (0x6000_0000, 0), "1.5 = 1.1b × 2^0");
+        assert_eq!((cpu.d[2], cpu.d[3] as i32), (0, -127), "zero");
+        assert_eq!(cpu.d[6], 0xAAAA_AAAB, "Da to odd bits, Db to even bits");
+        assert_eq!(
+            (cpu.d[8], cpu.d[9]),
+            (0x0001, 0xFFFF),
+            "BSPLIT undoes BMERGE"
+        );
     }
 
     #[test]

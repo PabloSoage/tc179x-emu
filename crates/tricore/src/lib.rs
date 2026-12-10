@@ -29,6 +29,7 @@ mod alu;
 mod bus;
 mod cpu;
 pub mod decode;
+mod dsp;
 mod exec;
 mod fpu;
 mod packed;
