@@ -117,6 +117,7 @@ struct Opts {
     steps: u64,
     run_traps: bool,
     no_ssw: bool,
+    no_jit: bool,
     erase: Vec<(u32, u32)>,
     poke: Vec<(u32, u8)>,
     hold: Vec<(u32, u8)>,
@@ -217,6 +218,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         steps: 1_000_000,
         run_traps: false,
         no_ssw: false,
+        no_jit: false,
         erase: Vec::new(),
         poke: Vec::new(),
         hold: Vec::new(),
@@ -272,6 +274,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--run-traps" => o.run_traps = true,
             "--no-ssw" => o.no_ssw = true,
+            "--no-jit" => o.no_jit = true,
             "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
@@ -704,6 +707,7 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     for &(k, ssoc, word) in &o.ssc_reply {
         m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
     }
+    m.use_jit = !o.no_jit;
     if !o.no_ssw {
         m.ssw_handoff();
     }

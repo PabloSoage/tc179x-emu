@@ -114,6 +114,20 @@ pub struct Machine {
     /// The page table the inlined fast accesses use: `pages`, with RAM pages made slow
     /// while reads are traced so that they reach `read8_slow`.
     fast_pages: Box<[u8; 1 << 16]>,
+    /// Optional x86-64 JIT engine for the quiet lane.
+    jit: Option<Box<tricore_jit::JitState>>,
+    /// Whether the JIT is enabled (true by default; disabled with `--no-jit`).
+    pub use_jit: bool,
+    /// `regs.now` at the start of `jit.run` (used by `JitBus::sync_now`).
+    jit_start_now: u64,
+    /// Set by `JitBus::interp_one` when `ICR.IE` transitioned `0 -> 1`.
+    jit_ie_reset: bool,
+    /// Early stop reason recorded by `JitBus::interp_one`.
+    jit_stop: Option<QuietEnd>,
+    /// Last PC executed by `JitBus::interp_one`.
+    jit_last_pc: u32,
+    /// Pages written through slow path while `jit` was taken out.
+    jit_dirty_pages: Vec<u32>,
 }
 
 /// What [`Machine::run_n`] did.
@@ -179,6 +193,15 @@ impl Machine {
             })
             .collect();
         let pages = build_pages(&rams);
+        let mut jit = Box::new(tricore_jit::JitState::new());
+        jit.pages
+            .map_region(0x8000_0000, map::PFLASH.len, flash.as_ptr(), false);
+        jit.pages
+            .map_region(map::PFLASH.start, map::PFLASH.len, flash.as_ptr(), false);
+        for r in &rams {
+            jit.pages
+                .map_region(r.region.start, r.region.len, r.bytes.as_ptr(), true);
+        }
         Self {
             flash,
             rams,
@@ -210,6 +233,13 @@ impl Machine {
             spare: Some(Box::default()),
             fast_pages: pages.clone(),
             pages,
+            jit: Some(jit),
+            use_jit: true,
+            jit_start_now: 0,
+            jit_ie_reset: false,
+            jit_stop: None,
+            jit_last_pc: 0,
+            jit_dirty_pages: Vec::new(),
         }
     }
 
@@ -620,6 +650,47 @@ impl Machine {
             }
             .min(max - steps);
             if lane > 1 {
+                let jit_budget = if one
+                    && self.use_jit
+                    && self.watch.is_none()
+                    && self.read_trace.is_none()
+                    && self.prio_profile.is_none()
+                    && self.jit.is_some()
+                {
+                    lane.min((max - steps).saturating_sub(ring.len() as u64))
+                } else {
+                    0
+                };
+                if jit_budget > 0 {
+                    let mut jit = self.jit.take().unwrap();
+                    self.touched = false;
+                    self.jit_start_now = self.regs.now;
+                    self.jit_ie_reset = false;
+                    self.jit_stop = None;
+                    self.jit_dirty_pages.clear();
+                    let done = jit.run(&mut cpu, self, jit_budget, self.jit_start_now);
+                    for addr in self.jit_dirty_pages.drain(..) {
+                        jit.invalidate_page(addr);
+                    }
+                    self.jit = Some(jit);
+                    if done > 0 {
+                        self.regs.now = self.jit_start_now + done;
+                        if !self.jit_ie_reset {
+                            self.since_enable = self.since_enable.saturating_add(done.min(255) as u8);
+                        }
+                        steps += done;
+                        if self.pcp_stall > 0 && self.regs.pcp_cs() & 1 != 0 {
+                            self.pcp_stall = self.pcp_stall.saturating_sub(done - 1);
+                        }
+                        self.pcp_advance(1);
+                        if let Some(end) = self.jit_stop.take() {
+                            ring[*head & mask] = self.jit_last_pc;
+                            *head = head.wrapping_add(1);
+                            break 'run end;
+                        }
+                        continue;
+                    }
+                }
                 self.touched = false;
                 let mut n = 0;
                 let start = self.regs.now;
@@ -797,6 +868,13 @@ impl Machine {
         }
         match self.slot(addr) {
             Some((k, off)) if k >= 2 => {
+                if let Some(jit) = &mut self.jit {
+                    if jit.pages.write[(addr >> 13) as usize] == 0 {
+                        jit.invalidate_page(addr);
+                    }
+                } else {
+                    self.jit_dirty_pages.push(addr);
+                }
                 match self.rams[usize::from(k - 2)].bytes.get_mut(off..off + N) {
                     Some(d) => {
                         d.copy_from_slice(&bytes);
@@ -915,6 +993,13 @@ impl Machine {
             self.watch_hits.push((self.cur_pc, addr, value));
         }
         if let Some((i, off)) = self.ram_slot(addr) {
+            if let Some(jit) = &mut self.jit {
+                if jit.pages.write[(addr >> 13) as usize] == 0 {
+                    jit.invalidate_page(addr);
+                }
+            } else {
+                self.jit_dirty_pages.push(addr);
+            }
             self.rams[i].bytes[off] = value;
             return;
         }
@@ -1034,6 +1119,84 @@ impl Bus for Machine {
         if !self.plain_store(addr, value.to_le_bytes()) {
             self.write32_slow(addr, value);
         }
+    }
+}
+
+impl tricore_jit::JitBus for Machine {
+    #[inline]
+    fn sync_now(&mut self, now: u64, pc: u32) {
+        self.regs.now = now;
+        self.cur_pc = pc;
+    }
+
+    #[inline]
+    fn read8_slow(&mut self, addr: u32) -> u8 {
+        self.read8_slow(addr)
+    }
+
+    #[inline]
+    fn read16_slow(&mut self, addr: u32) -> u16 {
+        self.read16_slow(addr)
+    }
+
+    #[inline]
+    fn read32_slow(&mut self, addr: u32) -> u32 {
+        self.read32_slow(addr)
+    }
+
+    #[inline]
+    fn write8_slow(&mut self, addr: u32, val: u8) {
+        self.write8_slow(addr, val);
+    }
+
+    #[inline]
+    fn write16_slow(&mut self, addr: u32, val: u16) {
+        self.write16_slow(addr, val);
+    }
+
+    #[inline]
+    fn write32_slow(&mut self, addr: u32, val: u32) {
+        self.write32_slow(addr, val);
+    }
+
+    fn interp_one(&mut self, cpu: &mut Cpu, now: u64) -> u32 {
+        self.regs.now = now;
+        let pc = cpu.pc;
+        self.jit_last_pc = pc;
+        self.cur_pc = pc;
+        let ie_before = cpu.icr & tricore::ICR_IE != 0;
+        let r = cpu.step(self);
+        if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
+            self.since_enable = 0;
+            self.jit_ie_reset = true;
+        }
+        match r {
+            Ok(Event::Ran) if cpu.pc == pc => {
+                self.jit_stop = Some(QuietEnd::SelfLoop(pc));
+                1
+            }
+            Ok(Event::Ran) if left_line(pc, cpu.pc) && !self.is_fetchable(cpu.pc) => {
+                self.jit_stop = Some(QuietEnd::Wild(pc, cpu.pc));
+                1
+            }
+            Ok(Event::Ran) => u32::from(self.touched || self.jit_ie_reset),
+            other => {
+                self.jit_stop = Some(QuietEnd::Event(other));
+                1
+            }
+        }
+    }
+
+    #[inline]
+    fn fetch_slice(&self, pc: u32) -> Option<(&[u8], usize, bool)> {
+        if let Some(off) = Self::flash_offset(pc) {
+            return Some((&self.flash, off, false));
+        }
+        let (k, off) = self.slot(pc)?;
+        if k >= 2 {
+            return Some((&self.rams[usize::from(k - 2)].bytes, off, true));
+        }
+        None
     }
 }
 

@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 tricore = { path = "crates/tricore" }
+tricore-jit = { path = "crates/tricore-jit" }
 tc1797 = { path = "crates/tc1797" }
 pcp = { path = "crates/pcp" }
 board = { path = "crates/board" }

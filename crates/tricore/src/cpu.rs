@@ -119,6 +119,7 @@ pub struct Trap {
 }
 
 /// The TriCore register file and core special-function registers.
+#[repr(C)]
 #[derive(Clone, Debug)]
 pub struct Cpu {
     /// Data registers `D0`–`D15`.

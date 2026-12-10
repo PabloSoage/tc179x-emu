@@ -46,6 +46,7 @@ version = "0.0.1"
 dependencies = [
  "pcp",
  "tricore",
+ "tricore-jit",
 ]
 
 [[package]]
@@ -64,3 +65,10 @@ dependencies = [
 [[package]]
 name = "tricore"
 version = "0.0.1"
+
+[[package]]
+name = "tricore-jit"
+version = "0.0.1"
+dependencies = [
+ "tricore",
+]
