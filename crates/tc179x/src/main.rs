@@ -49,7 +49,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
             .to_string()),
@@ -120,6 +120,8 @@ struct Opts {
     erase: Vec<(u32, u32)>,
     poke: Vec<(u32, u8)>,
     hold: Vec<(u32, u8)>,
+    /// Frames other bus nodes send the ECU: (frame, period in CPU cycles).
+    can_rx: Vec<(tc1797::can::Frame, u64)>,
     count: Vec<u32>,
     dump: Vec<(u32, u32, String)>,
     /// File for the RAM addresses each `--req` read while it was answered.
@@ -175,6 +177,33 @@ struct Opts {
     cam_low: Option<f64>,
 }
 
+/// `NODE:ID=HEX@MS`: a frame (11-bit id up to 0x7FF, 29-bit above) sent every MS ms.
+fn parse_can_rx(v: &str) -> Result<(tc1797::can::Frame, u64), String> {
+    let bad =
+        || format!("--can-rx {v:?}: expected NODE:ID=HEX@MS, e.g. 0:0x420=0011223344556677@20");
+    let (node, rest) = v.split_once(':').ok_or_else(bad)?;
+    let (id, rest) = rest.split_once('=').ok_or_else(bad)?;
+    let (hex, ms) = rest.split_once('@').ok_or_else(bad)?;
+    let node: u8 = node.parse().map_err(|_| bad())?;
+    let id = parse_u32(id)?;
+    let ms: f64 = ms.parse().map_err(|_| bad())?;
+    if node > 3 || hex.len() % 2 != 0 || hex.len() > 16 || ms <= 0.0 {
+        return Err(bad());
+    }
+    let mut data = [0u8; 8];
+    for (i, d) in data.iter_mut().enumerate().take(hex.len() / 2) {
+        *d = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    let frame = tc1797::can::Frame {
+        node,
+        id,
+        ext: id > 0x7FF,
+        dlc: (hex.len() / 2) as u8,
+        data,
+    };
+    Ok((frame, (ms * 1e-3 * F_CPU) as u64))
+}
+
 fn parse_u32(s: &str) -> Result<u32, String> {
     let t = s.trim_start_matches("0x").replace('_', "");
     u32::from_str_radix(&t, if s.starts_with("0x") { 16 } else { 10 })
@@ -191,6 +220,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         erase: Vec::new(),
         poke: Vec::new(),
         hold: Vec::new(),
+        can_rx: Vec::new(),
         count: Vec::new(),
         dump: Vec::new(),
         req_reads: None,
@@ -461,6 +491,10 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let (a, b) = v.split_once('=').ok_or("--poke takes ADDR=BYTE")?;
                 let b = u8::try_from(parse_u32(b)?).map_err(|e| format!("--poke {v:?}: {e}"))?;
                 o.poke.push((parse_u32(a)?, b));
+            }
+            "--can-rx" => {
+                let v = it.next().ok_or("--can-rx needs NODE:ID=HEX@MS")?;
+                o.can_rx.push(parse_can_rx(v)?);
             }
             "--hold" => {
                 let v = it.next().ok_or("--hold needs ADDR=BYTE")?;
@@ -906,7 +940,8 @@ fn boot(args: &[String]) -> Result<(), String> {
     // Hold needs the bytes re-pinned periodically, sampling needs the run cut at each
     // sample: the window is the shorter of the two, and samples print when they come due.
     // The engine model also needs the run cut regularly, to follow the injections.
-    let windowed = !o.hold.is_empty() || !o.engine.is_empty();
+    let windowed = !o.hold.is_empty() || !o.engine.is_empty() || !o.can_rx.is_empty();
+    let mut can_next: Vec<u64> = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
     let window = match (sampling, windowed) {
         (true, false) => o.sample,
         (true, true) => o.sample.min(HOLD_WINDOW),
@@ -938,6 +973,12 @@ fn boot(args: &[String]) -> Result<(), String> {
             }
             let t = run(&mut m, chunk);
             done += t.steps;
+            for ((f, period), next) in o.can_rx.iter().zip(can_next.iter_mut()) {
+                while m.cycles() >= *next {
+                    m.can_receive(f);
+                    *next += period;
+                }
+            }
             if let Some((e, at)) = &mut eng {
                 step_engine(&mut m, e, at, &o.engine_sensors, egr);
             }
