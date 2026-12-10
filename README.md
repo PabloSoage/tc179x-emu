@@ -46,11 +46,11 @@ is verifiable with nothing proprietary present.
 | Phase | What | State |
 |---|---|---|
 | 0 | Boot bring-up: find where the firmware waits on hardware | **done** on three EDC17CP44 images |
-| 1 | TriCore 1.3.1 core and the TC1797 memory map, in Rust | **largely done**: all 16-bit formats, the integer 32-bit groups, packed byte/halfword arithmetic, MADD/MSUB, the FPU, the context model and traps, interrupts. Not yet: Q-format multiplies (MUL.Q/MADD.Q…), bit-reverse/circular addressing, FTOQ31/Q31TOF |
-| 2 | On-chip peripherals | **in progress**: interrupt system, STM, PCP coprocessor, MultiCAN, SSC, MSC, ADC power-up, data flash with its command interface, PMI, MLI flags, identification registers. Not yet: GPTA/LTCA (crank/cam, injector timing), ADC conversions, SCU clocks/watchdog, DMA, ASC, ports |
-| 3 | The EDC17 board: EEPROM contents, monitor chips, pin-to-sensor map | not started (external chips answer zeros) |
-| 4 | Diagnostics over the emulated CAN bus (UDS) | **working**: ISO-TP and a UDS client; the firmware answers sessions, identification reads and DTC reads |
-| 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | not started |
+| 1 | TriCore 1.3.1 core and the TC1797 memory map, in Rust | **done** for what the firmware runs: all 16-bit formats, the integer 32-bit groups, packed byte/halfword arithmetic, MADD/MSUB, the packed-halfword and Q-format DSP multiplies (MUL/MADD/MSUB .H/.Q with their saturating, rounding and multi-precision forms), circular and bit-reverse addressing, the FPU, the context model and traps, interrupts. Not yet: FTOQ31/Q31TOF |
+| 2 | On-chip peripherals | **largely done**: interrupt system, STM, PCP coprocessor, MultiCAN, SSC, MSC, ADC conversions with their request sources and triggers, GPTA/LTCA (clock bus, PLL, FPC, DCM, global timers and cells, local timer cells, multiplexers, trigger lines), DMA, ports as far as they reach the GPTA, SCU clocks and watchdog, data flash, PMI, MLI flags, identification registers. Not yet: ASC, LTCA2's output FIFO |
+| 3 | The EDC17 board: EEPROM contents, monitor chips, pin-to-sensor map | **in progress**: the pin-to-sensor map of the reference images is found by sweeping inputs; board parts answering outputs on inputs (`--echo`, `--echo-pulse`); external chips on SPI still answer fixed words |
+| 4 | Diagnostics over the emulated CAN bus (UDS) | **working**: ISO-TP and a UDS client; the firmware answers sessions, identification and data-identifier reads, and DTC reads; frames from other bus nodes can be sent periodically (`--can-rx`) |
+| 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | **in progress**: a crankshaft driven by the injector pulses (closed loop, the ECU holds its idle), coolant warm-up, charge air, exhaust, boost, battery, an air-mass meter with a frequency output, an EGR valve on an H-bridge; sensors through curves onto ADC inputs or GPTA lines. Not yet: rail pressure, lambda, VGT and throttle plants |
 | 6 | Validation against a real ECU / bench | not started |
 | 7 | Calibration comparison and map-access tracing | not started |
 
@@ -82,13 +82,14 @@ is verifiable with nothing proprietary present.
   where an EDC17 keeps Bosch's own boot code; flash containers do not carry it, so the
   model stands in for its hand-over (`Machine::ssw_handoff`, `[SUP]`).
 - **Checks.** Unit tests cover the core (length rule, addressing, CALL/RET and context
-  traps, flags, division, multiply-accumulate, packed lanes, FPU), the MCU (latch and
-  mirrors, interrupt delivery from an STM compare, SSC frames, MultiCAN reception and
-  transmission, data flash programming and erase), the PCP (copy and exit with an
-  interrupt, flags and jumps, contexts) and the ISO-TP/UDS client.
-- **Speed.** About 28 M instructions per second on one core of a Ryzen 9 9950X3D, with
-  the PCP and peripherals running. The interpreter still decodes every instruction; a
-  pre-decoded flash path as in the sibling project comes later.
+  traps, flags, division, multiply-accumulate, packed lanes, DSP multiplies, circular and
+  bit-reverse addressing, FPU), the MCU (latch and mirrors, interrupt delivery from an STM
+  compare, SSC frames, MultiCAN, data flash, ADC sources, GPTA cells and multiplexers,
+  DMA transactions, ports), the PCP, the engine model and the ISO-TP/UDS client.
+- **Speed.** About 95 M instructions per second on one core of a Ryzen 9 9950X3D with
+  the PCP, peripherals and engine running (0.5× real time at one instruction per clock):
+  a quiet lane runs instructions back to back while no peripheral is due. Pre-decoding
+  the flash would add at most 10–15 %: the cost is in the TriCore semantics and the PCP.
 
 ## Build and run
 
@@ -104,8 +105,13 @@ cargo run --release -p tc179x -- uds --flash your.hex --steps 200000000 --req "1
 `boot` prints why it stopped (step budget, a trap, an unmodelled instruction, a jump to
 itself or to unmapped memory), the registers, the last program counters, and every
 peripheral address the firmware touched. Options: `--profile` (hottest code blocks),
-`--break ADDR`, `--stop-leaving-flash`, `--erase START..END`, `--dump START..END FILE`,
-`--run-traps`, `--entry ADDR`, `--no-ssw`.
+`--break ADDR`, `--watch ADDR`, `--stop-leaving-flash`, `--erase START..END`,
+`--dump START..END FILE`, `--run-traps`, `--entry ADDR`, `--no-ssw`; inputs: `--adc`,
+`--wheel`/`--cam-edges` (crank and cam), `--echo`/`--echo-pulse`, `--can-rx`,
+`--hold`; the engine: `--engine`, `--engine-param`, `--engine-sensor`, `--engine-freq`,
+`--engine-egr`; with an A2L file (`--a2l`), `--show NAME` and `--sample N` print the
+firmware's variables by name; `--req HEX` sends UDS requests after the run and
+`--req-reads FILE` lists the RAM each answer read.
 
 ## Layout
 
@@ -116,7 +122,8 @@ peripheral address the firmware touched. Options: `--profile` (hottest code bloc
 | `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, peripherals, Intel HEX loader, start-up entry |
 | `crates/board/` | The EDC17CP44 board (placeholder) |
 | `crates/bridge/` | CAN port, ISO-TP transport and a UDS client |
-| `crates/engine/` | Simulated V6 TDI engine (placeholder) |
+| `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, EGR valve |
+| `crates/a2l/` | Reader for ASAM MCD-2 MC (A2L) files: measurements and their conversions |
 | `crates/session/` | Drives the ECU and records a boot trace |
 | `crates/tc179x/` | Command-line front end |
 
