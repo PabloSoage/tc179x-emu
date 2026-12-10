@@ -26,6 +26,11 @@ const fn cpu_pc() -> i32 {
 }
 
 #[inline]
+const fn cpu_psw() -> i32 {
+    offset_of!(Cpu, psw) as i32
+}
+
+#[inline]
 const fn bits(w: u32, lo: u32, hi: u32) -> u32 {
     let width = hi - lo + 1;
     let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
@@ -424,6 +429,131 @@ fn emit_bo_ea(asm: &mut Asm, base: usize, off: i32, mode: u32) {
     }
 }
 
+/// Update `PSW.{V, SV, AV, SAV}` from `OF` in x86 EFLAGS and result in `Reg::Rax`.
+/// Clobbers `RCX`, `RDX`, `RSI`, `RDI`.
+fn emit_psw_v_av(asm: &mut Asm) {
+    asm.setcc(Cc::O, Reg::Rcx);
+    asm.movzx8_rr(Reg::Rcx, Reg::Rcx);
+    asm.shl32_ri(Reg::Rcx, 30); // V (bit 30)
+
+    asm.mov32_rr(Reg::Rsi, Reg::Rax);
+    asm.shl32_ri(Reg::Rsi, 1);
+    asm.xor32_rr(Reg::Rsi, Reg::Rax);
+    asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
+    asm.shr32_ri(Reg::Rsi, 3); // AV (bit 28)
+
+    asm.mov32_rr(Reg::Rdx, Reg::Rcx);
+    asm.shr32_ri(Reg::Rdx, 1); // SV (bit 29)
+    asm.mov32_rr(Reg::Rdi, Reg::Rsi);
+    asm.shr32_ri(Reg::Rdi, 1); // SAV (bit 27)
+
+    asm.or32_rr(Reg::Rcx, Reg::Rsi);
+    asm.or32_rr(Reg::Rcx, Reg::Rdx);
+    asm.or32_rr(Reg::Rcx, Reg::Rdi);
+
+    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_psw());
+    asm.and32_ri(Reg::Rdx, !0x5000_0000i32);
+    asm.or32_rr(Reg::Rdx, Reg::Rcx);
+    asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdx);
+}
+
+/// Update `PSW.{C, V, SV, AV, SAV}` from `CF` and `OF` in x86 EFLAGS and result in `Reg::Rax`.
+/// `sub_carry = true` sets `C = !CF` (for TriCore SUBX); `false` sets `C = CF` (for ADDX).
+/// Clobbers `RCX`, `RDX`, `RSI`, `RDI`, `R8`.
+fn emit_psw_c_v_av(asm: &mut Asm, sub_carry: bool) {
+    asm.setcc(if sub_carry { Cc::Ae } else { Cc::B }, Reg::R8);
+    asm.movzx8_rr(Reg::R8, Reg::R8);
+    asm.shl32_ri(Reg::R8, 31); // C (bit 31)
+
+    asm.setcc(Cc::O, Reg::Rcx);
+    asm.movzx8_rr(Reg::Rcx, Reg::Rcx);
+    asm.shl32_ri(Reg::Rcx, 30); // V (bit 30)
+
+    asm.mov32_rr(Reg::Rsi, Reg::Rax);
+    asm.shl32_ri(Reg::Rsi, 1);
+    asm.xor32_rr(Reg::Rsi, Reg::Rax);
+    asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
+    asm.shr32_ri(Reg::Rsi, 3); // AV (bit 28)
+
+    asm.mov32_rr(Reg::Rdx, Reg::Rcx);
+    asm.shr32_ri(Reg::Rdx, 1); // SV (bit 29)
+    asm.mov32_rr(Reg::Rdi, Reg::Rsi);
+    asm.shr32_ri(Reg::Rdi, 1); // SAV (bit 27)
+
+    asm.or32_rr(Reg::Rcx, Reg::R8);
+    asm.or32_rr(Reg::Rcx, Reg::Rsi);
+    asm.or32_rr(Reg::Rcx, Reg::Rdx);
+    asm.or32_rr(Reg::Rcx, Reg::Rdi);
+
+    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_psw());
+    asm.and32_ri(Reg::Rdx, !0xD000_0000u32 as i32);
+    asm.or32_rr(Reg::Rdx, Reg::Rcx);
+    asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdx);
+}
+
+/// `D[dst] = add_d(a, b)` where `a` is in `Reg::Rax` and `b` is in `Reg::Rcx`.
+fn emit_add_d_regs(asm: &mut Asm, dst_d: usize) {
+    asm.add32_rr(Reg::Rax, Reg::Rcx);
+    emit_psw_v_av(asm);
+    asm.mov32_mr(Reg::Rbp, cpu_d(dst_d), Reg::Rax);
+}
+
+/// `D[dst] = sub_d(a, b)` where `a` is in `Reg::Rax` and `b` is in `Reg::Rcx`.
+fn emit_sub_d_regs(asm: &mut Asm, dst_d: usize) {
+    asm.sub32_rr(Reg::Rax, Reg::Rcx);
+    emit_psw_v_av(asm);
+    asm.mov32_mr(Reg::Rbp, cpu_d(dst_d), Reg::Rax);
+}
+
+/// Emit `alu::sh(Rax, count)` for a static shift count (`sext(c, 6)` or `c4s`).
+fn emit_sh_imm(asm: &mut Asm, count: i32) {
+    if count >= 32 || count <= -32 {
+        asm.mov32_ri(Reg::Rax, 0);
+    } else if count > 0 {
+        asm.shl32_ri(Reg::Rax, count as u8);
+    } else if count < 0 {
+        asm.shr32_ri(Reg::Rax, (-count) as u8);
+    }
+}
+
+/// Emit `MUL32(a in Rax, b in Rcx)` -> `D[dst]`, updating `V/SV/AV/SAV`.
+fn emit_mul32(asm: &mut Asm, dst_d: usize) {
+    // Sign-extend 32->64: movsxd rax, eax; movsxd rcx, ecx; imul rax, rcx
+    // Using manual REX.W + 0x63 for movsxd, REX.W + 0x0F 0xAF for imul64:
+    asm.code.extend_from_slice(&[0x48, 0x63, 0xC0]); // movsxd rax, eax
+    asm.code.extend_from_slice(&[0x48, 0x63, 0xC9]); // movsxd rcx, ecx
+    asm.code.extend_from_slice(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+    // Check if hi (rax >> 32) != sext(eax) (eax >> 31):
+    asm.mov64_rr(Reg::Rdx, Reg::Rax);
+    asm.sar64_ri(Reg::Rdx, 32);
+    asm.mov32_rr(Reg::Rcx, Reg::Rax);
+    asm.sar32_ri(Reg::Rcx, 31);
+    asm.cmp32_rr(Reg::Rdx, Reg::Rcx);
+    asm.setcc(Cc::Ne, Reg::Rcx);
+    asm.movzx8_rr(Reg::Rcx, Reg::Rcx);
+    asm.shl32_ri(Reg::Rcx, 30); // V (bit 30)
+
+    asm.mov32_rr(Reg::Rsi, Reg::Rax);
+    asm.shl32_ri(Reg::Rsi, 1);
+    asm.xor32_rr(Reg::Rsi, Reg::Rax);
+    asm.and32_ri(Reg::Rsi, 0x8000_0000u32 as i32);
+    asm.shr32_ri(Reg::Rsi, 3); // AV (bit 28)
+
+    asm.mov32_rr(Reg::Rdx, Reg::Rcx);
+    asm.shr32_ri(Reg::Rdx, 1); // SV
+    asm.mov32_rr(Reg::Rdi, Reg::Rsi);
+    asm.shr32_ri(Reg::Rdi, 1); // SAV
+    asm.or32_rr(Reg::Rcx, Reg::Rsi);
+    asm.or32_rr(Reg::Rcx, Reg::Rdx);
+    asm.or32_rr(Reg::Rcx, Reg::Rdi);
+
+    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_psw());
+    asm.and32_ri(Reg::Rdx, !0x5000_0000i32);
+    asm.or32_rr(Reg::Rdx, Reg::Rcx);
+    asm.mov32_mr(Reg::Rbp, cpu_psw(), Reg::Rdx);
+    asm.mov32_mr(Reg::Rbp, cpu_d(dst_d), Reg::Rax);
+}
+
 /// Emit a 16-bit instruction. Returns `false` if unsupported (without emitting anything).
 fn emit_insn16(
     asm: &mut Asm,
@@ -452,6 +582,217 @@ fn emit_insn16(
             0x0 | 0xa => true, // NOP, DEBUG
             _ => false,
         },
+        0x32 => match r12 {
+            0x5 => {
+                // RSUB: a = D[r8]; V = (a == 0x8000_0000); r = -a; AV(r)
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+                asm.neg32(Reg::Rax); // sets OF iff a == 0x8000_0000!
+                emit_psw_v_av(asm);
+                asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+                true
+            }
+            0x1 => {
+                // SAT.BU: D[r8] = min(D[r8], 0xff)
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+                asm.mov32_ri(Reg::Rcx, 0xff);
+                asm.cmp32_rr(Reg::Rax, Reg::Rcx);
+                asm.cmovcc32(Cc::A, Reg::Rax, Reg::Rcx);
+                asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+                true
+            }
+            0x3 => {
+                // SAT.HU: D[r8] = min(D[r8], 0xffff)
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+                asm.mov32_ri(Reg::Rcx, 0xffff);
+                asm.cmp32_rr(Reg::Rax, Reg::Rcx);
+                asm.cmovcc32(Cc::A, Reg::Rax, Reg::Rcx);
+                asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+                true
+            }
+            _ => false,
+        },
+        0x46 => {
+            // NOT D[r8]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.not32(Reg::Rax);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0xc2 => {
+            // ADD D[r8], const4s
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.add32_ri(Reg::Rax, c4s as i32);
+            emit_psw_v_av(asm);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x92 => {
+            // ADD D[r8], D15, const4s
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(15));
+            asm.add32_ri(Reg::Rax, c4s as i32);
+            emit_psw_v_av(asm);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x9a => {
+            // ADD D15, D[r8], const4s
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.add32_ri(Reg::Rax, c4s as i32);
+            emit_psw_v_av(asm);
+            asm.mov32_mr(Reg::Rbp, cpu_d(15), Reg::Rax);
+            true
+        }
+        0x42 => {
+            // ADD D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            emit_add_d_regs(asm, r8);
+            true
+        }
+        0x12 => {
+            // ADD D[r8], D15, D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(15));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            emit_add_d_regs(asm, r8);
+            true
+        }
+        0x1a => {
+            // ADD D15, D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            emit_add_d_regs(asm, 15);
+            true
+        }
+        0xa2 => {
+            // SUB D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            emit_sub_d_regs(asm, r8);
+            true
+        }
+        0x52 => {
+            // SUB D[r8], D15, D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(15));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            emit_sub_d_regs(asm, r8);
+            true
+        }
+        0x5a => {
+            // SUB D15, D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            emit_sub_d_regs(asm, 15);
+            true
+        }
+        0x26 => {
+            // AND D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            asm.and32_rr(Reg::Rax, Reg::Rcx);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x16 => {
+            // AND D15, const8u
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(15));
+            asm.and32_ri(Reg::Rax, c8 as i32);
+            asm.mov32_mr(Reg::Rbp, cpu_d(15), Reg::Rax);
+            true
+        }
+        0xa6 => {
+            // OR D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            asm.or32_rr(Reg::Rax, Reg::Rcx);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x96 => {
+            // OR D15, const8u
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(15));
+            asm.or32_ri(Reg::Rax, c8 as i32);
+            asm.mov32_mr(Reg::Rbp, cpu_d(15), Reg::Rax);
+            true
+        }
+        0xc6 => {
+            // XOR D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            asm.xor32_rr(Reg::Rax, Reg::Rcx);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x06 => {
+            // SH D[r8], const4s
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            emit_sh_imm(asm, c4s as i32);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0xe2 => {
+            // MUL D[r8], D[r12]
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            emit_mul32(asm, r8);
+            true
+        }
+        0xba | 0xfa => {
+            // EQ / LT D15, D[r8], const4s
+            let cc = if op1 == 0xba { Cc::E } else { Cc::L };
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.cmp32_ri(Reg::Rax, c4s as i32);
+            asm.setcc(cc, Reg::Rax);
+            asm.movzx8_rr(Reg::Rax, Reg::Rax);
+            asm.mov32_mr(Reg::Rbp, cpu_d(15), Reg::Rax);
+            true
+        }
+        0x3a | 0x7a => {
+            // EQ / LT D15, D[r8], D[r12]
+            let cc = if op1 == 0x3a { Cc::E } else { Cc::L };
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(r12));
+            asm.cmp32_rr(Reg::Rax, Reg::Rcx);
+            asm.setcc(cc, Reg::Rax);
+            asm.movzx8_rr(Reg::Rax, Reg::Rax);
+            asm.mov32_mr(Reg::Rbp, cpu_d(15), Reg::Rax);
+            true
+        }
+        0xaa | 0xea => {
+            // CMOV / CMOVN D[r8], D15, const4s
+            let cc = if op1 == 0xaa { Cc::Ne } else { Cc::E };
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_ri(Reg::Rdx, c4s);
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(15));
+            asm.test32_rr(Reg::Rcx, Reg::Rcx);
+            asm.cmovcc32(cc, Reg::Rax, Reg::Rdx);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x2a | 0x6a => {
+            // CMOV / CMOVN D[r8], D15, D[r12]
+            let cc = if op1 == 0x2a { Cc::Ne } else { Cc::E };
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_d(r12));
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(15));
+            asm.test32_rr(Reg::Rcx, Reg::Rcx);
+            asm.cmovcc32(cc, Reg::Rax, Reg::Rdx);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            true
+        }
+        0x8a | 0xca => {
+            // CADD / CADDN D[r8], D15, const4s
+            let l_skip = asm.label();
+            let cc_skip = if op1 == 0x8a { Cc::E } else { Cc::Ne };
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(15));
+            asm.test32_rr(Reg::Rcx, Reg::Rcx);
+            asm.jcc(cc_skip, l_skip);
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(r8));
+            asm.add32_ri(Reg::Rax, c4s as i32);
+            emit_psw_v_av(asm);
+            asm.mov32_mr(Reg::Rbp, cpu_d(r8), Reg::Rax);
+            asm.bind(l_skip);
+            true
+        }
         0xdc => {
             // JI A[r8] (cannot statically check self-loop, so if target == pc we still need SelfLoop?
             // Wait: if A[r8] & !1 == pc, interpreter would stop with SelfLoop.
@@ -1016,6 +1357,417 @@ fn emit_insn32(
                 asm.add32_ri(Reg::Rax, cu as i32);
             }
             asm.mov32_mr(Reg::Rbp, cpu_a(d), Reg::Rax);
+            true
+        }
+        0x1b => {
+            // ADDI D[d], D[s1], const16s
+            let c = sbits(w, 12, 27);
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            asm.add32_ri(Reg::Rax, c);
+            emit_psw_v_av(asm);
+            asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+            true
+        }
+        0x9b => {
+            // ADDIH D[d], D[s1], const16 << 16
+            let cu = bits(w, 12, 27) << 16;
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            asm.add32_ri(Reg::Rax, cu as i32);
+            emit_psw_v_av(asm);
+            asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+            true
+        }
+        0x8f => {
+            // rc_logical
+            let c9 = bits(w, 12, 20);
+            let op2 = bits(w, 21, 27);
+            match op2 {
+                0x08 | 0x0e | 0x09 | 0x0b | 0x0a | 0x0f | 0x0d | 0x0c | 0x00 => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    match op2 {
+                        0x08 => asm.and32_ri(Reg::Rax, c9 as i32),
+                        0x0e => asm.and32_ri(Reg::Rax, (!c9) as i32),
+                        0x09 => { asm.and32_ri(Reg::Rax, c9 as i32); asm.not32(Reg::Rax); }
+                        0x0b => { asm.or32_ri(Reg::Rax, c9 as i32); asm.not32(Reg::Rax); }
+                        0x0a => asm.or32_ri(Reg::Rax, c9 as i32),
+                        0x0f => asm.or32_ri(Reg::Rax, (!c9) as i32),
+                        0x0d => { asm.xor32_ri(Reg::Rax, c9 as i32); asm.not32(Reg::Rax); }
+                        0x0c => asm.xor32_ri(Reg::Rax, c9 as i32),
+                        _ => emit_sh_imm(asm, sext(c9, 6)),
+                    }
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                _ => false,
+            }
+        }
+        0x0f => {
+            // rr_logical
+            let op2 = bits(w, 20, 27);
+            match op2 {
+                0x08 | 0x0e | 0x09 | 0x0b | 0x0a | 0x0f | 0x0d | 0x0c => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    match op2 {
+                        0x08 => asm.and32_rr(Reg::Rax, Reg::Rcx),
+                        0x0e => { asm.not32(Reg::Rcx); asm.and32_rr(Reg::Rax, Reg::Rcx); }
+                        0x09 => { asm.and32_rr(Reg::Rax, Reg::Rcx); asm.not32(Reg::Rax); }
+                        0x0b => { asm.or32_rr(Reg::Rax, Reg::Rcx); asm.not32(Reg::Rax); }
+                        0x0a => asm.or32_rr(Reg::Rax, Reg::Rcx),
+                        0x0f => { asm.not32(Reg::Rcx); asm.or32_rr(Reg::Rax, Reg::Rcx); }
+                        0x0d => { asm.xor32_rr(Reg::Rax, Reg::Rcx); asm.not32(Reg::Rax); }
+                        _ => asm.xor32_rr(Reg::Rax, Reg::Rcx),
+                    }
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                _ => false,
+            }
+        }
+        0x8b => {
+            // rc_accumulator
+            let c = sbits(w, 12, 20);
+            let cu = bits(w, 12, 20);
+            let op2 = bits(w, 21, 27);
+            match op2 {
+                0x00 => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.add32_ri(Reg::Rax, c);
+                    emit_psw_v_av(asm);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x04 => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.add32_ri(Reg::Rax, c);
+                    emit_psw_c_v_av(asm, false);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x08 => {
+                    // RSUB: c - a
+                    asm.mov32_ri(Reg::Rax, c as u32);
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s1));
+                    emit_sub_d_regs(asm, d);
+                    true
+                }
+                0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 => {
+                    let (cc, imm) = match op2 {
+                        0x10 => (Cc::E, c),
+                        0x11 => (Cc::Ne, c),
+                        0x12 => (Cc::L, c),
+                        0x13 => (Cc::B, cu as i32),
+                        0x14 => (Cc::Ge, c),
+                        _ => (Cc::Ae, cu as i32),
+                    };
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.cmp32_ri(Reg::Rax, imm);
+                    asm.setcc(cc, Reg::Rax);
+                    asm.movzx8_rr(Reg::Rax, Reg::Rax);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x1a | 0x1b | 0x18 | 0x19 => {
+                    let (cc, imm) = match op2 {
+                        0x1a => (Cc::Le, c as u32),
+                        0x1b => (Cc::Be, cu),
+                        0x18 => (Cc::G, c as u32),
+                        _ => (Cc::A, cu),
+                    };
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_ri(Reg::Rcx, imm);
+                    asm.cmp32_rr(Reg::Rax, Reg::Rcx);
+                    asm.cmovcc32(cc, Reg::Rax, Reg::Rcx);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                _ => false,
+            }
+        }
+        0x0b => {
+            // rr_accumulator
+            let op2 = bits(w, 20, 27);
+            match op2 {
+                0x00 => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    emit_add_d_regs(asm, d);
+                    true
+                }
+                0x04 => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    asm.add32_rr(Reg::Rax, Reg::Rcx);
+                    emit_psw_c_v_av(asm, false);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x08 => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    emit_sub_d_regs(asm, d);
+                    true
+                }
+                0x0c => {
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    asm.sub32_rr(Reg::Rax, Reg::Rcx);
+                    emit_psw_c_v_av(asm, true);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 => {
+                    let cc = match op2 {
+                        0x10 => Cc::E,
+                        0x11 => Cc::Ne,
+                        0x12 => Cc::L,
+                        0x13 => Cc::B,
+                        0x14 => Cc::Ge,
+                        _ => Cc::Ae,
+                    };
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    asm.cmp32_rr(Reg::Rax, Reg::Rcx);
+                    asm.setcc(cc, Reg::Rax);
+                    asm.movzx8_rr(Reg::Rax, Reg::Rax);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                0x1a | 0x1b | 0x18 | 0x19 => {
+                    let cc = match op2 {
+                        0x1a => Cc::Le,
+                        0x1b => Cc::Be,
+                        0x18 => Cc::G,
+                        _ => Cc::A,
+                    };
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    asm.cmp32_rr(Reg::Rax, Reg::Rcx);
+                    asm.cmovcc32(cc, Reg::Rax, Reg::Rcx);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                _ => false,
+            }
+        }
+        0x37 => {
+            // EXTR / EXTR.U / INSERT (skip IMASK=1)
+            let pos = bits(w, 23, 27);
+            let width = bits(w, 16, 20);
+            match bits(w, 21, 22) {
+                2 => {
+                    if width == 0 {
+                        asm.mov32_mi(Reg::Rbp, cpu_d(d), 0);
+                    } else if pos + width <= 32 {
+                        asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                        let shl = (32 - pos - width) as u8;
+                        let sar = (32 - width) as u8;
+                        if shl > 0 { asm.shl32_ri(Reg::Rax, shl); }
+                        if sar > 0 { asm.sar32_ri(Reg::Rax, sar); }
+                        asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    }
+                    true
+                }
+                3 => {
+                    if width == 0 {
+                        asm.mov32_mi(Reg::Rbp, cpu_d(d), 0);
+                    } else {
+                        let w_eff = if pos + width > 32 { 32 - pos } else { width };
+                        asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                        if pos > 0 { asm.shr32_ri(Reg::Rax, pos as u8); }
+                        if w_eff < 32 {
+                            asm.and32_ri(Reg::Rax, ((1u32 << w_eff) - 1) as i32);
+                        }
+                        asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    }
+                    true
+                }
+                0 => {
+                    if width == 0 {
+                        asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                        asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    } else if pos + width <= 32 {
+                        let mask = if width == 32 { u32::MAX } else { ((1u32 << width) - 1) << pos };
+                        let val_mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
+                        asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                        asm.and32_ri(Reg::Rax, (!mask) as i32);
+                        asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                        if val_mask != u32::MAX {
+                            asm.and32_ri(Reg::Rcx, val_mask as i32);
+                        }
+                        if pos > 0 {
+                            asm.shl32_ri(Reg::Rcx, pos as u8);
+                        }
+                        asm.or32_rr(Reg::Rax, Reg::Rcx);
+                        asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        0x77 => {
+            // DEXTR D[d], D[s1], D[s2], pos
+            let pos = bits(w, 23, 27);
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            if pos != 0 {
+                asm.shl32_ri(Reg::Rax, pos as u8);
+                asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                asm.shr32_ri(Reg::Rcx, (32 - pos) as u8);
+                asm.or32_rr(Reg::Rax, Reg::Rcx);
+            }
+            asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+            true
+        }
+        0x2b => {
+            // CADD / CADDN / CSUB / CSUBN / SEL / SELN (RRR)
+            let s3 = bits(w, 24, 27) as usize;
+            let op2 = bits(w, 20, 23);
+            match op2 {
+                0..=3 => {
+                    let l_else = asm.label();
+                    let l_done = asm.label();
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s3));
+                    asm.test32_rr(Reg::Rcx, Reg::Rcx);
+                    asm.jcc(if op2 & 1 == 0 { Cc::E } else { Cc::Ne }, l_else);
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+                    if op2 < 2 {
+                        emit_add_d_regs(asm, d);
+                    } else {
+                        emit_sub_d_regs(asm, d);
+                    }
+                    asm.jmp(l_done);
+                    asm.bind(l_else);
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    asm.bind(l_done);
+                    true
+                }
+                4 | 5 => {
+                    let cc = if op2 == 4 { Cc::Ne } else { Cc::E };
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s2));
+                    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s3));
+                    asm.test32_rr(Reg::Rcx, Reg::Rcx);
+                    asm.cmovcc32(cc, Reg::Rax, Reg::Rdx);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                _ => false,
+            }
+        }
+        0xab => {
+            // CADD / CADDN / SEL / SELN (RCR const9s)
+            let s3 = bits(w, 24, 27) as usize;
+            let c = sbits(w, 12, 20);
+            let op2 = bits(w, 21, 23);
+            match op2 {
+                0 | 1 => {
+                    let l_else = asm.label();
+                    let l_done = asm.label();
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s3));
+                    asm.test32_rr(Reg::Rcx, Reg::Rcx);
+                    asm.jcc(if op2 == 0 { Cc::E } else { Cc::Ne }, l_else);
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.add32_ri(Reg::Rax, c);
+                    emit_psw_v_av(asm);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    asm.jmp(l_done);
+                    asm.bind(l_else);
+                    asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    asm.bind(l_done);
+                    true
+                }
+                4 | 5 => {
+                    let cc = if op2 == 4 { Cc::Ne } else { Cc::E };
+                    asm.mov32_ri(Reg::Rax, c as u32);
+                    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_d(s1));
+                    asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s3));
+                    asm.test32_rr(Reg::Rcx, Reg::Rcx);
+                    asm.cmovcc32(cc, Reg::Rax, Reg::Rdx);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                    true
+                }
+                _ => false,
+            }
+        }
+        0x53 => {
+            // MUL 32-bit (op2 == 0x01)
+            if bits(w, 21, 27) != 0x01 {
+                return false;
+            }
+            let c = sbits(w, 12, 20) as u32;
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            asm.mov32_ri(Reg::Rcx, c);
+            emit_mul32(asm, d);
+            true
+        }
+        0x47 | 0x87 | 0x67 | 0x07 | 0xc7 | 0x27 | 0xa7 => {
+            // BIT ops
+            let p1 = bits(w, 16, 20) as u8;
+            let p2 = bits(w, 23, 27) as u8;
+            let op2 = bits(w, 21, 22);
+            // Compute b in ECX (bit 0)
+            asm.mov32_rm(Reg::Rcx, Reg::Rbp, cpu_d(s2));
+            if p2 > 0 { asm.shr32_ri(Reg::Rcx, p2); }
+            asm.and32_ri(Reg::Rcx, 1);
+            if op1 == 0x67 {
+                // INS.T / INSN.T
+                if op2 == 1 {
+                    asm.xor32_ri(Reg::Rcx, 1);
+                }
+                if p1 > 0 { asm.shl32_ri(Reg::Rcx, p1); }
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+                asm.and32_ri(Reg::Rax, (!(1u32 << p1)) as i32);
+                asm.or32_rr(Reg::Rax, Reg::Rcx);
+                asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax);
+                return true;
+            }
+            // Compute a in EAX (bit 0)
+            asm.mov32_rm(Reg::Rax, Reg::Rbp, cpu_d(s1));
+            if p1 > 0 { asm.shr32_ri(Reg::Rax, p1); }
+            asm.and32_ri(Reg::Rax, 1);
+            if matches!(op1, 0x47 | 0xc7 | 0x87 | 0x27) {
+                match op2 {
+                    0 => asm.and32_rr(Reg::Rax, Reg::Rcx),
+                    1 => asm.or32_rr(Reg::Rax, Reg::Rcx),
+                    2 => { asm.or32_rr(Reg::Rax, Reg::Rcx); asm.xor32_ri(Reg::Rax, 1); }
+                    _ => { asm.xor32_ri(Reg::Rcx, 1); asm.and32_rr(Reg::Rax, Reg::Rcx); }
+                }
+            } else {
+                match op2 {
+                    0 => { asm.and32_rr(Reg::Rax, Reg::Rcx); asm.xor32_ri(Reg::Rax, 1); }
+                    1 => { asm.xor32_ri(Reg::Rcx, 1); asm.or32_rr(Reg::Rax, Reg::Rcx); }
+                    2 => { asm.xor32_rr(Reg::Rax, Reg::Rcx); asm.xor32_ri(Reg::Rax, 1); }
+                    _ => asm.xor32_rr(Reg::Rax, Reg::Rcx),
+                }
+            }
+            match op1 {
+                0x87 | 0x07 => asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rax),
+                0x47 => {
+                    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_d(d));
+                    asm.mov32_rr(Reg::Rcx, Reg::Rdx);
+                    asm.and32_ri(Reg::Rcx, 1);
+                    asm.and32_rr(Reg::Rcx, Reg::Rax);
+                    asm.and32_ri(Reg::Rdx, !1i32);
+                    asm.or32_rr(Reg::Rdx, Reg::Rcx);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rdx);
+                }
+                0xc7 => {
+                    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_d(d));
+                    asm.or32_rr(Reg::Rdx, Reg::Rax);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rdx);
+                }
+                _ => {
+                    // 0x27 | 0xa7: (D[d] << 1) + t
+                    asm.mov32_rm(Reg::Rdx, Reg::Rbp, cpu_d(d));
+                    asm.shl32_ri(Reg::Rdx, 1);
+                    asm.add32_rr(Reg::Rdx, Reg::Rax);
+                    asm.mov32_mr(Reg::Rbp, cpu_d(d), Reg::Rdx);
+                }
+            }
             true
         }
         0x01 => {
