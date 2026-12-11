@@ -270,6 +270,7 @@ pub struct JitState {
     pub last_ie_reset_now: u64,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl JitState {
     /// Create a new JIT engine with a 128 MB executable code buffer.
     pub fn new() -> Self {
