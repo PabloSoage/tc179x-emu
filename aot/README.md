@@ -28,34 +28,31 @@ cargo build --release --manifest-path aot/Cargo.toml
 # 1. Compile firmware + PCP CMEM into a native shared library (~18–30s)
 ./aot/target/release/tc179x-aot compile \
   --flash /path/to/firmware.hex \
-  --erase 0x80017120..0x800171d4 \
-  --erase 0x800119e0..0x80011a04 \
+  --erase START..END \
   --out /tmp/firmware_aot.so
 
 # 2. Boot and run using the compiled .so
 ./aot/target/release/tc179x-aot boot \
   --aot /tmp/firmware_aot.so \
   --flash /path/to/firmware.hex \
-  --erase 0x80017120..0x800171d4 \
-  --erase 0x800119e0..0x80011a04 \
+  --erase START..END \
   --steps 200000000
 
 # 3. Lockstep bit-exactness verification against the interpreter
 ./aot/target/release/tc179x-aot verify \
   --aot /tmp/firmware_aot.so \
   --flash /path/to/firmware.hex \
-  --erase 0x80017120..0x800171d4 \
-  --erase 0x800119e0..0x80011a04 \
+  --erase START..END \
   --steps 5000000
 ```
 
 Set `AOT_STATS=1` when running `boot` to print `dispatch_miss`, `interp_fallback` (with top 10 PCs/words), and `pspr_miss` counters.
 
-## Benchmarks & Bit-Exactness (WSL, `taskset -c 0`, Ryzen 9 9950X3D)
+## Status
 
-| Firmware / Benchmark | Compile Time | 200M User | Steady-State (600M−200M) | Steady-State Speed | Bit-Exact MD5 (`dspr` / `pram`) |
-|---|---|---|---|---|---|
-| **Bench A** (P1104) | 21.7s (`31,975` regions, `119,433` blocks, `8,149` PCP PCs) | `1.369s` (`146.1 M/s`) | `2.507s` (`87.7` x86 insns/step) | **`159.6 M/s`** | `fd3ec1bc4a6250dcb0937e868606f80e` / `a2a8834549e7f00489ed7ae04a2f8b00` |
-| **Bench B** (P1104 + wheel) | (same `.so`) | `1.440s` (`138.9 M/s`) | `2.764s` (`94.9` x86 insns/step) | **`144.7 M/s`** | `c4294b816c346eede05f7578a5c3123a` / `80714ad1c392a84fc6f31bfbc35cc4e1` |
-| **P1365** (60M) | ~37s | — | — | — | `e42940a31ab3e31abfd42ea14146e8f3` / `a10795861f466591c3dd812e2eb30f2e` |
-| **P1249** (60M) | ~31s | — | — | — | `5addc34243bd299eca1794c6ed58fff1` / `d5c637bbc8ba9003f11d3470606516c0` |
+Experimental. On a P1104 image it runs bit-exact against the interpreter (same DSPR and
+PCP PRAM after 200 M steps) at about 145–160 M instructions per second, which is slower
+than the in-process basic-block JIT (`crates/tricore-jit`, about 170–210 M/s): keep the
+JIT as the default and treat this as a research path. The measurements are in the
+private notebook. The generated C and `.so` derive from the image and are never
+committed.

@@ -105,7 +105,14 @@ fn alloc_rwx(size: usize) -> *mut u8 {
             fl_protect: u32,
         ) -> *mut c_void;
     }
-    unsafe { VirtualAlloc(std::ptr::null_mut(), size, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8 }
+    unsafe {
+        VirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_COMMIT_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        ) as *mut u8
+    }
 }
 
 #[cfg(windows)]
@@ -133,7 +140,16 @@ fn alloc_rwx(size: usize) -> *mut u8 {
             offset: i64,
         ) -> *mut c_void;
     }
-    let p = unsafe { mmap(std::ptr::null_mut(), size, PROT_RWX, MAP_PRIVATE_ANON, -1, 0) };
+    let p = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            size,
+            PROT_RWX,
+            MAP_PRIVATE_ANON,
+            -1,
+            0,
+        )
+    };
     if p as isize == -1 {
         std::ptr::null_mut()
     } else {

@@ -152,8 +152,14 @@ impl PageTables {
     /// Allocate zeroed (all-slow) 8 KB page tables.
     pub fn new() -> Self {
         Self {
-            read: vec![0usize; NUM_PAGES_8K].into_boxed_slice().try_into().unwrap(),
-            write: vec![0usize; NUM_PAGES_8K].into_boxed_slice().try_into().unwrap(),
+            read: vec![0usize; NUM_PAGES_8K]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            write: vec![0usize; NUM_PAGES_8K]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
         }
     }
 
@@ -258,7 +264,10 @@ impl JitState {
             code_lines: FastSet::default(),
             pending_inbounds: FastMap::default(),
             patches: Vec::with_capacity(8),
-            block_table: vec![empty; BLOCK_TABLE_LEN].into_boxed_slice().try_into().unwrap(),
+            block_table: vec![empty; BLOCK_TABLE_LEN]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             pages: PageTables::new(),
             last_ie_reset_now: u64::MAX,
         }
@@ -383,7 +392,10 @@ impl JitState {
                             } else if p.target_pc == pc {
                                 ptr
                             } else {
-                                self.pending_inbounds.entry(p.target_pc).or_default().push(site);
+                                self.pending_inbounds
+                                    .entry(p.target_pc)
+                                    .or_default()
+                                    .push(site);
                                 self.exit_dispatch_ptr
                             };
                             let rel = (target as isize - (site as isize + 4)) as i32;

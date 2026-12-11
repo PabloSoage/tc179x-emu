@@ -86,10 +86,13 @@ is verifiable with nothing proprietary present.
   bit-reverse addressing, FPU), the MCU (latch and mirrors, interrupt delivery from an STM
   compare, SSC frames, MultiCAN, data flash, ADC sources, GPTA cells and multiplexers,
   DMA transactions, ports), the PCP, the engine model and the ISO-TP/UDS client.
-- **Speed.** About 95 M instructions per second on one core of a Ryzen 9 9950X3D with
-  the PCP, peripherals and engine running (0.5× real time at one instruction per clock):
-  a quiet lane runs instructions back to back while no peripheral is due. Pre-decoding
-  the flash would add at most 10–15 %: the cost is in the TriCore semantics and the PCP.
+- **Speed.** A bit-exact x86-64 basic-block JIT (`crates/tricore-jit`, on by default,
+  `--no-jit` turns it off) runs the quiet lane: about 150 M instructions per second on
+  one core of a Ryzen 9 9950X3D with the PCP, peripherals and engine running, and up to
+  about 190–210 M/s with PGO and `target-cpu=native` (real time is 180 M/s at one
+  instruction per clock). The interpreter alone does about 95 M/s. Whatever the JIT does
+  not cover, and every slow-bus access, falls back to the interpreter, so a run with and
+  without it ends in the same RAM. `aot/` holds an experimental ahead-of-time recompiler.
 
 ## Build and run
 

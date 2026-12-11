@@ -776,8 +776,7 @@ impl Machine {
                         self.regs.now = self.jit_start_now + done;
                         if !self.jit_ie_reset {
                             if ie_reset_now != u64::MAX {
-                                self.since_enable =
-                                    (self.regs.now - ie_reset_now).min(255) as u8;
+                                self.since_enable = (self.regs.now - ie_reset_now).min(255) as u8;
                             } else {
                                 self.since_enable =
                                     self.since_enable.saturating_add(done.min(255) as u8);

@@ -132,7 +132,7 @@ impl Asm {
         let needs_disp8 = disp == 0 && b_lo == 5; // RBP or R13 cannot use mod=00 with disp=0
 
         if disp == 0 && !needs_disp8 {
-            self.code.push((0b00 << 6) | (reg << 3) | b_lo);
+            self.code.push((reg << 3) | b_lo); // mod = 00
             if needs_sib {
                 self.code.push(0x24);
             }
@@ -160,7 +160,7 @@ impl Asm {
         let sib = (scale << 6) | (i_lo << 3) | b_lo;
         let needs_disp8 = disp == 0 && b_lo == 5;
         if disp == 0 && !needs_disp8 {
-            self.code.push((0b00 << 6) | (reg << 3) | 0b100);
+            self.code.push((reg << 3) | 0b100); // mod = 00
             self.code.push(sib);
         } else if (-128..=127).contains(&disp) {
             self.code.push((0b01 << 6) | (reg << 3) | 0b100);
@@ -181,7 +181,10 @@ impl Asm {
     fn emit_rel32(&mut self, l: Label) {
         let off = self.code.len();
         self.code.extend_from_slice(&[0, 0, 0, 0]);
-        self.fixups.push(Fixup { offset: off, label: l.0 });
+        self.fixups.push(Fixup {
+            offset: off,
+            label: l.0,
+        });
     }
 
     // ---- Stack / control flow ----------------------------------------------
@@ -507,27 +510,63 @@ impl Asm {
         }
     }
 
-    pub fn add32_rr(&mut self, dst: Reg, src: Reg) { self.alu32_rr(0x01, dst, src); }
-    pub fn or32_rr(&mut self, dst: Reg, src: Reg)  { self.alu32_rr(0x09, dst, src); }
-    pub fn and32_rr(&mut self, dst: Reg, src: Reg) { self.alu32_rr(0x21, dst, src); }
-    pub fn sub32_rr(&mut self, dst: Reg, src: Reg) { self.alu32_rr(0x29, dst, src); }
-    pub fn xor32_rr(&mut self, dst: Reg, src: Reg) { self.alu32_rr(0x31, dst, src); }
-    pub fn cmp32_rr(&mut self, dst: Reg, src: Reg) { self.alu32_rr(0x39, dst, src); }
+    pub fn add32_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x01, dst, src);
+    }
+    pub fn or32_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x09, dst, src);
+    }
+    pub fn and32_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x21, dst, src);
+    }
+    pub fn sub32_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x29, dst, src);
+    }
+    pub fn xor32_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x31, dst, src);
+    }
+    pub fn cmp32_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu32_rr(0x39, dst, src);
+    }
 
-    pub fn add64_rr(&mut self, dst: Reg, src: Reg) { self.alu64_rr(0x01, dst, src); }
-    pub fn sub64_rr(&mut self, dst: Reg, src: Reg) { self.alu64_rr(0x29, dst, src); }
-    pub fn cmp64_rr(&mut self, dst: Reg, src: Reg) { self.alu64_rr(0x39, dst, src); }
+    pub fn add64_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu64_rr(0x01, dst, src);
+    }
+    pub fn sub64_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu64_rr(0x29, dst, src);
+    }
+    pub fn cmp64_rr(&mut self, dst: Reg, src: Reg) {
+        self.alu64_rr(0x39, dst, src);
+    }
 
-    pub fn add32_ri(&mut self, dst: Reg, imm: i32) { self.alu32_ri(0, dst, imm); }
-    pub fn or32_ri(&mut self, dst: Reg, imm: i32)  { self.alu32_ri(1, dst, imm); }
-    pub fn and32_ri(&mut self, dst: Reg, imm: i32) { self.alu32_ri(4, dst, imm); }
-    pub fn sub32_ri(&mut self, dst: Reg, imm: i32) { self.alu32_ri(5, dst, imm); }
-    pub fn xor32_ri(&mut self, dst: Reg, imm: i32) { self.alu32_ri(6, dst, imm); }
-    pub fn cmp32_ri(&mut self, dst: Reg, imm: i32) { self.alu32_ri(7, dst, imm); }
+    pub fn add32_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu32_ri(0, dst, imm);
+    }
+    pub fn or32_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu32_ri(1, dst, imm);
+    }
+    pub fn and32_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu32_ri(4, dst, imm);
+    }
+    pub fn sub32_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu32_ri(5, dst, imm);
+    }
+    pub fn xor32_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu32_ri(6, dst, imm);
+    }
+    pub fn cmp32_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu32_ri(7, dst, imm);
+    }
 
-    pub fn add64_ri(&mut self, dst: Reg, imm: i32) { self.alu64_ri(0, dst, imm); }
-    pub fn sub64_ri(&mut self, dst: Reg, imm: i32) { self.alu64_ri(5, dst, imm); }
-    pub fn cmp64_ri(&mut self, dst: Reg, imm: i32) { self.alu64_ri(7, dst, imm); }
+    pub fn add64_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu64_ri(0, dst, imm);
+    }
+    pub fn sub64_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu64_ri(5, dst, imm);
+    }
+    pub fn cmp64_ri(&mut self, dst: Reg, imm: i32) {
+        self.alu64_ri(7, dst, imm);
+    }
 
     pub fn test32_rr(&mut self, a: Reg, b: Reg) {
         self.emit_rex(false, b.hi(), 0, a.hi());
@@ -613,13 +652,25 @@ impl Asm {
         }
     }
 
-    pub fn shl32_ri(&mut self, dst: Reg, imm: u8) { self.shift32_imm(4, dst, imm); }
-    pub fn shr32_ri(&mut self, dst: Reg, imm: u8) { self.shift32_imm(5, dst, imm); }
-    pub fn sar32_ri(&mut self, dst: Reg, imm: u8) { self.shift32_imm(7, dst, imm); }
+    pub fn shl32_ri(&mut self, dst: Reg, imm: u8) {
+        self.shift32_imm(4, dst, imm);
+    }
+    pub fn shr32_ri(&mut self, dst: Reg, imm: u8) {
+        self.shift32_imm(5, dst, imm);
+    }
+    pub fn sar32_ri(&mut self, dst: Reg, imm: u8) {
+        self.shift32_imm(7, dst, imm);
+    }
 
-    pub fn shl64_ri(&mut self, dst: Reg, imm: u8) { self.shift64_imm(4, dst, imm); }
-    pub fn shr64_ri(&mut self, dst: Reg, imm: u8) { self.shift64_imm(5, dst, imm); }
-    pub fn sar64_ri(&mut self, dst: Reg, imm: u8) { self.shift64_imm(7, dst, imm); }
+    pub fn shl64_ri(&mut self, dst: Reg, imm: u8) {
+        self.shift64_imm(4, dst, imm);
+    }
+    pub fn shr64_ri(&mut self, dst: Reg, imm: u8) {
+        self.shift64_imm(5, dst, imm);
+    }
+    pub fn sar64_ri(&mut self, dst: Reg, imm: u8) {
+        self.shift64_imm(7, dst, imm);
+    }
 
     pub fn shl32_cl(&mut self, dst: Reg) {
         self.emit_rex(false, 0, 0, dst.hi());
