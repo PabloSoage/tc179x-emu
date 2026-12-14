@@ -120,9 +120,10 @@ firmware's variables by name; `--req HEX` sends UDS requests after the run and
 
 `tc179x gui <boot options>` boots for `--steps` and opens a window on the running ECU,
 paused: run, pause and single-step it, at full speed or following the wall clock; the
-CPU registers, the firmware's variables by name (`--a2l FILE --show NAME ...`), the
-engine model, the CAN bus, memory, an ELM327 console on the bus, and sliders for the ADC
-inputs given with `--adc`.
+CPU registers, the firmware's variables by name (`--a2l FILE --show NAME ...`, or added
+in the window) and a plot of them over ECU time, the fault checks that are not healthy,
+the engine model, the CAN bus, memory, an ELM327 console on the bus, and sliders for the
+ADC inputs given with `--adc`.
 
 ### Talking to the emulated ECU
 

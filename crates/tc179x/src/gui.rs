@@ -30,6 +30,10 @@ pub enum Cmd {
     Adc(usize, usize, f64),
     /// Show memory from this address.
     Memory(u32),
+    /// Watch one more firmware variable: an A2L name, or the first that contains it.
+    Watch(String),
+    /// Stop watching a variable.
+    Unwatch(String),
     /// One ELM327 line onto the bus, answered in virtual time.
     Elm(String),
     /// End the emulation thread.
@@ -40,6 +44,8 @@ pub enum Cmd {
 const CAN_KEEP: usize = 400;
 /// Bytes of memory shown.
 const MEM_LEN: usize = 256;
+/// Samples kept per variable for the plot (one per snapshot while running).
+const HISTORY: usize = 2000;
 
 /// What the window shows, published by the emulation thread.
 #[derive(Clone, Debug, Default)]
@@ -64,6 +70,14 @@ pub struct Snapshot {
     pub a: [u32; 16],
     /// Firmware variables: name, value with unit.
     pub vars: Vec<(String, String)>,
+    /// The numeric variables over time: name, then (ECU seconds, value), oldest first.
+    pub history: Vec<(String, VecDeque<(f64, f64)>)>,
+    /// Fault checks not healthy and not unused: name and status byte.
+    pub faults: Vec<(String, u8)>,
+    /// Fault checks healthy (`0x28`).
+    pub healthy: usize,
+    /// The last message for the window (a variable not found…).
+    pub note: String,
     /// Engine model quantities.
     pub engine: Vec<(&'static str, f64)>,
     /// Latest CAN frames: microseconds since power-on, and the frame.
@@ -82,7 +96,22 @@ pub struct Snapshot {
 /// `shared` until told to quit or the window goes away.
 pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     let a2l = load_a2l(o).ok().flatten();
-    let vars = shown(a2l.as_ref(), &o.show).unwrap_or_default();
+    let mut vars = shown(a2l.as_ref(), &o.show).unwrap_or_default();
+    // The fault checks' status bytes, by name.
+    let dfcs: Vec<(String, u32)> = a2l.as_ref().map_or_else(Vec::new, |a| {
+        let mut v: Vec<(String, u32)> = a
+            .measurements
+            .values()
+            .filter_map(|m| {
+                m.name
+                    .strip_prefix("DFC_st.")
+                    .map(|n| (n.to_string(), m.address))
+            })
+            .collect();
+        v.sort();
+        v
+    });
+    let mut last_faults = Instant::now() - Duration::from_secs(2);
     let mut rig = match Rig::new(o) {
         Ok(r) => r,
         Err(e) => {
@@ -137,6 +166,28 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                 }
             }
             Ok(Cmd::Memory(a)) => snap.mem.0 = a,
+            Ok(Cmd::Watch(name)) => match a2l.as_ref().and_then(|a| {
+                a.measurements.get(&name).cloned().or_else(|| {
+                    let mut hits: Vec<_> = a
+                        .measurements
+                        .values()
+                        .filter(|m| m.name.contains(&name))
+                        .collect();
+                    hits.sort_by(|x, y| x.name.cmp(&y.name));
+                    hits.first().map(|m| (*m).clone())
+                })
+            }) {
+                Some(m) if !vars.iter().any(|v| v.name == m.name) => {
+                    snap.note = format!("watching {}", m.name);
+                    vars.push(m);
+                }
+                Some(m) => snap.note = format!("{} is already watched", m.name),
+                None => snap.note = format!("no variable matches {name:?} (needs --a2l)"),
+            },
+            Ok(Cmd::Unwatch(name)) => {
+                vars.retain(|v| v.name != name);
+                snap.history.retain(|(n, _)| *n != name);
+            }
             Ok(Cmd::Elm(line)) => {
                 let mut link = VirtualLink::new(&mut rig);
                 let answer = elm.line(&line, &mut link);
@@ -192,6 +243,43 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                 .iter()
                 .map(|v| (v.name.clone(), show_value(m, a2l.as_ref(), v)))
                 .collect();
+            let secs = m.cycles() as f64 / CYCLES_PER_US as f64 / 1e6;
+            if let Some(a) = a2l.as_ref() {
+                for v in &vars {
+                    let n = v.dtype.size();
+                    let bytes: Option<Vec<u8>> =
+                        (0..n as u32).map(|i| m.peek(v.address + i)).collect();
+                    let Some(a2l::Value::Number(x, _)) = bytes.map(|b| a.value(v, &b)) else {
+                        continue;
+                    };
+                    let i = match snap.history.iter().position(|(h, _)| *h == v.name) {
+                        Some(i) => i,
+                        None => {
+                            snap.history.push((v.name.clone(), VecDeque::new()));
+                            snap.history.len() - 1
+                        }
+                    };
+                    let h = &mut snap.history[i].1;
+                    if h.back().is_none_or(|&(t, _)| secs > t) {
+                        if h.len() == HISTORY {
+                            h.pop_front();
+                        }
+                        h.push_back((secs, x));
+                    }
+                }
+            }
+            if last_faults.elapsed() >= Duration::from_secs(1) {
+                last_faults = Instant::now();
+                snap.faults = dfcs
+                    .iter()
+                    .filter_map(|(n, a)| m.peek(*a).map(|b| (n.clone(), b)))
+                    .filter(|&(_, b)| b != 0 && b != 0x28)
+                    .collect();
+                snap.healthy = dfcs
+                    .iter()
+                    .filter(|(_, a)| m.peek(*a) == Some(0x28))
+                    .count();
+            }
             snap.engine = rig.engine().map_or_else(Vec::new, |e| {
                 engine::Engine::QUANTITIES
                     .iter()
@@ -222,6 +310,8 @@ enum Tab {
     Can,
     Memory,
     Console,
+    Faults,
+    Plot,
 }
 
 /// The window.
@@ -231,6 +321,7 @@ pub struct App {
     tab: Tab,
     mem_text: String,
     elm_text: String,
+    watch_text: String,
     can_filter: String,
 }
 
@@ -244,6 +335,7 @@ impl App {
             mem_text: "D0000000".into(),
             elm_text: "0100".into(),
             can_filter: String::new(),
+            watch_text: String::new(),
         }
     }
 
@@ -333,6 +425,8 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Variables, "Variables");
                 ui.selectable_value(&mut self.tab, Tab::Can, "CAN");
                 ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
+                ui.selectable_value(&mut self.tab, Tab::Plot, "Plot");
+                ui.selectable_value(&mut self.tab, Tab::Faults, "Faults");
                 ui.selectable_value(&mut self.tab, Tab::Console, "ELM327 console");
             });
             ui.separator();
@@ -341,18 +435,34 @@ impl App {
                 Tab::Can => self.can(ui, &s),
                 Tab::Memory => self.memory(ui, &s),
                 Tab::Console => self.console(ui, &s),
+                Tab::Faults => faults(ui, &s),
+                Tab::Plot => plot(ui, &s),
             }
         });
     }
 
-    fn variables(&self, ui: &mut egui::Ui, s: &Snapshot) {
+    fn variables(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        ui.horizontal(|ui| {
+            ui.label("watch:");
+            let r = ui.text_edit_singleline(&mut self.watch_text);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Add").clicked() || enter) && !self.watch_text.trim().is_empty() {
+                self.send(Cmd::Watch(self.watch_text.trim().to_string()));
+            }
+            ui.label(&s.note);
+        });
         if s.vars.is_empty() {
-            ui.label("Start with --a2l FILE --show NAME ... to watch the firmware's variables.");
+            ui.label(
+                "Start with --a2l FILE (and --show NAME ...) to watch the firmware's variables.",
+            );
             return;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("vars").striped(true).show(ui, |ui| {
                 for (n, v) in &s.vars {
+                    if ui.small_button("✕").clicked() {
+                        self.send(Cmd::Unwatch(n.clone()));
+                    }
                     ui.monospace(n);
                     ui.monospace(v);
                     ui.end_row();
@@ -477,6 +587,83 @@ pub fn main(o: Opts) -> Result<(), String> {
     r
 }
 
+/// The fault checks that are not healthy, by status.
+fn faults(ui: &mut egui::Ui, s: &Snapshot) {
+    ui.label(format!(
+        "{} healthy, {} not (status byte; 0xDB a defect, 0x9B stored, 0x07 not yet tested)",
+        s.healthy,
+        s.faults.len()
+    ));
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("faults").striped(true).show(ui, |ui| {
+            for (n, b) in &s.faults {
+                let colour = match b {
+                    0xDB | 0xBB | 0xFB => egui::Color32::LIGHT_RED,
+                    0x07 => egui::Color32::GRAY,
+                    _ => egui::Color32::LIGHT_YELLOW,
+                };
+                ui.monospace(egui::RichText::new(format!("{b:#04X}")).color(colour));
+                ui.monospace(n);
+                ui.end_row();
+            }
+        });
+    });
+}
+
+/// Each watched numeric variable over ECU time, one strip each, scaled to its range.
+fn plot(ui: &mut egui::Ui, s: &Snapshot) {
+    if s.history.is_empty() {
+        ui.label("Watch numeric variables (Variables tab) and run: they are drawn here.");
+        return;
+    }
+    let colours = [
+        egui::Color32::from_rgb(0x4e, 0xa1, 0xd3),
+        egui::Color32::from_rgb(0xe8, 0x8b, 0x3a),
+        egui::Color32::from_rgb(0x5c, 0xb8, 0x5c),
+        egui::Color32::from_rgb(0xd9, 0x53, 0x4f),
+        egui::Color32::from_rgb(0xa5, 0x7f, 0xd1),
+    ];
+    let (t0, t1) = s
+        .history
+        .iter()
+        .flat_map(|(_, h)| h.iter().map(|p| p.0))
+        .fold((f64::MAX, f64::MIN), |(a, b), t| (a.min(t), b.max(t)));
+    let span = (t1 - t0).max(1e-6);
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (k, (name, h)) in s.history.iter().enumerate() {
+            let (lo, hi) = h
+                .iter()
+                .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+            let last = h.back().map_or(0.0, |p| p.1);
+            ui.monospace(format!("{name} = {last:.3}   [{lo:.3} … {hi:.3}]"));
+            let (rect, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 90.0), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                egui::StrokeKind::Inside,
+            );
+            let range = (hi - lo).max(1e-9);
+            let pts: Vec<egui::Pos2> = h
+                .iter()
+                .map(|&(t, v)| {
+                    egui::pos2(
+                        rect.left() + ((t - t0) / span) as f32 * rect.width(),
+                        rect.bottom() - 4.0 - ((v - lo) / range) as f32 * (rect.height() - 8.0),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                pts,
+                egui::Stroke::new(1.5, colours[k % colours.len()]),
+            ));
+        }
+        ui.monospace(format!("ECU time {t0:.3} s … {t1:.3} s"));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,8 +701,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
+        tx.send(Cmd::Watch("Epm_nEng".into())).unwrap();
         tx.send(Cmd::Run).unwrap();
-        wait(&|s| s.cycles > 180_000_000 && !s.can.is_empty());
+        wait(&|s| s.cycles > 180_000_000 && !s.can.is_empty() && !s.faults.is_empty());
         tx.send(Cmd::Pause).unwrap();
         tx.send(Cmd::Elm("ATSH7E0".into())).unwrap();
         tx.send(Cmd::Elm("22F189".into())).unwrap();
@@ -531,6 +719,22 @@ mod tests {
         h.run_steps(3);
         let can = shot.replace(".png", "-can.png");
         h.render().unwrap().save(&can).unwrap();
+        for (tab, name) in [(Tab::Plot, "plot"), (Tab::Faults, "faults")] {
+            h.state_mut().tab = tab;
+            h.run_steps(3);
+            let f = shot.replace(".png", &format!("-{name}.png"));
+            h.render().unwrap().save(&f).unwrap();
+            eprintln!("{f}");
+        }
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .history
+                .iter()
+                .any(|(n, h)| n == "Epm_nEng" && h.len() > 3),
+            "the added variable is plotted"
+        );
         eprintln!("{shot}\n{can}");
         tx.send(Cmd::Quit).unwrap();
         t.join().unwrap();
