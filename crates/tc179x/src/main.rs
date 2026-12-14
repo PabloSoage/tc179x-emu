@@ -57,13 +57,13 @@ fn main() -> ExitCode {
   tc179x hex2bin --flash <image> --out <file>
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
-              [--break ADDR] [--probe ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
+              [--break ADDR] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -148,6 +148,8 @@ pub(crate) struct Opts {
     steps: u64,
     run_traps: bool,
     no_ssw: bool,
+    /// Measure every GPTA input line and report the ones that switched.
+    duty_scan: bool,
     no_jit: bool,
     mli_adc: Vec<(usize, board::extadc::Config)>,
     pins: Vec<(usize, u32, bool)>,
@@ -275,6 +277,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         steps: 1_000_000,
         run_traps: false,
         no_ssw: false,
+        duty_scan: false,
         no_jit: false,
         mli_adc: Vec::new(),
         pins: Vec::new(),
@@ -345,6 +348,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--run-traps" => o.run_traps = true,
             "--no-ssw" => o.no_ssw = true,
+            "--duty-scan" => o.duty_scan = true,
             "--no-jit" => o.no_jit = true,
             "--pin" => {
                 let v = it.next().ok_or("--pin needs P.N=0|1")?;
@@ -1204,6 +1208,14 @@ fn boot(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|(n, legs)| (n.clone(), legs.map(|(u, line)| m.add_meter(u, line))))
         .collect();
+    let scan: Vec<(usize, u8, usize)> = if o.duty_scan {
+        (0..2)
+            .flat_map(|u| (0..56u8).map(move |l| (u, l)))
+            .map(|(u, l)| (u, l, m.add_meter(u, l)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut next_sample = o.sample;
     let t = if window > 0 {
         let mut done = 0;
@@ -1395,6 +1407,16 @@ fn boot(args: &[String]) -> Result<(), String> {
                 .collect();
             println!("      {}", line.join(" "));
         }
+    }
+    if !scan.is_empty() {
+        // Share of the run each input line spent high, for the lines that switched.
+        let mut line = String::new();
+        for &(u, l, i) in &scan {
+            if let Some(d) = m.take_duty(i).filter(|d| *d > 0.001 && *d < 0.999) {
+                line += &format!(" {u}.{l}={d:.3}");
+            }
+        }
+        println!("  duty scan (high share):{line}");
     }
     if let Some(p) = o.probe {
         // Calls grouped by return address and first argument, most first.

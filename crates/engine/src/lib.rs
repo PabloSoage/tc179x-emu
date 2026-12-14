@@ -187,6 +187,10 @@ pub struct Engine {
     /// −1..1, positive opening.
     throttle: (f64, f64),
     switch: (f64, f64),
+    /// The turbocharger's variable-geometry actuator (`[SUP]`: an electric motor against
+    /// a spring like the valves, resting at 0 %): position 0–1 and drive −1..1, positive
+    /// towards 100 %.
+    vgt: (f64, f64),
 }
 
 /// Where a valve motor against a spring settles under `drive` (−1..1, positive opening):
@@ -214,6 +218,7 @@ impl Engine {
             egr_drive: 0.0,
             throttle: (p.throttle_rest, 0.0),
             switch: (0.0, 0.0),
+            vgt: (0.0, 0.0),
         }
     }
 
@@ -243,6 +248,7 @@ impl Engine {
             // burnt (`[SUP]`: lean-mixture approximation, 0 at stoichiometry).
             "o2_pct" => 20.9 * (1.0 - 1.0 / self.lambda()).max(0.0),
             "vsw_pos" => self.switch.0 * 100.0,
+            "vgt_pos" => self.vgt.0 * 100.0,
             "battery_v" => {
                 if self.rpm() > 400.0 {
                     14.0
@@ -255,7 +261,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 18] = [
+    pub const QUANTITIES: [&'static str; 19] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -272,6 +278,7 @@ impl Engine {
         "egr_pos",
         "throttle_pos",
         "vsw_pos",
+        "vgt_pos",
         "lambda",
         "o2_pct",
     ];
@@ -288,16 +295,17 @@ impl Engine {
     }
 
     /// The valves [`Engine::set_valve_drive`] drives.
-    pub const VALVES: [&'static str; 3] = ["egr", "throttle", "vsw"];
+    pub const VALVES: [&'static str; 4] = ["egr", "throttle", "vsw", "vgt"];
 
-    /// Set the drive on a valve's motor (`egr`, `throttle` or `vsw`), −1..1, positive
-    /// opening; false for an unknown valve.
+    /// Set the drive on a valve's motor (`egr`, `throttle`, `vsw` or the turbocharger's
+    /// `vgt`), −1..1, positive opening; false for an unknown valve.
     pub fn set_valve_drive(&mut self, valve: &str, d: f64) -> bool {
         let d = d.clamp(-1.0, 1.0);
         match valve {
             "egr" => self.egr_drive = d,
             "throttle" => self.throttle.1 = d,
             "vsw" => self.switch.1 = d,
+            "vgt" => self.vgt.1 = d,
             _ => return false,
         }
         true
@@ -389,6 +397,8 @@ impl Engine {
         self.throttle.0 += (t - self.throttle.0) * k;
         let t = valve_target(0.0, self.switch.1, &p);
         self.switch.0 += (t - self.switch.0) * k;
+        let t = valve_target(0.0, self.vgt.1, &p);
+        self.vgt.0 += (t - self.vgt.0) * k;
         if self.omega <= 0.0 {
             return;
         }
@@ -496,12 +506,15 @@ mod tests {
         assert_eq!(Engine::new(p, 800.0).quantity("throttle_pos"), Some(0.0));
         assert!(e.set_valve_drive("throttle", -0.4));
         assert!(e.set_valve_drive("vsw", 0.4));
+        assert!(e.set_valve_drive("vgt", 0.4));
         assert!(!e.set_valve_drive("nothing", 1.0));
         e.run(0.5);
         let t = e.quantity("throttle_pos").unwrap();
         let v = e.quantity("vsw_pos").unwrap();
+        let g = e.quantity("vgt_pos").unwrap();
         assert!((t - 50.0).abs() < 0.5, "{t}");
         assert!((v - 50.0).abs() < 0.5, "{v}");
+        assert!((g - 50.0).abs() < 0.5, "{g}");
     }
 
     #[test]
