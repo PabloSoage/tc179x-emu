@@ -546,6 +546,11 @@ impl Machine {
         (&self.regs.ssc_frames, self.regs.ssc_count)
     }
 
+    /// Connect `dev` to the far end of MLI module `module` (0 or 1).
+    pub fn attach_mli(&mut self, module: usize, dev: Box<dyn crate::mli::MliPeer>) {
+        self.regs.mlis[module].peer = Some(dev);
+    }
+
     /// Attach a device to SSC module `module` (0 or 1).
     pub fn attach_ssc(&mut self, module: usize, dev: Box<dyn crate::periph::SscDevice>) {
         self.regs.ssc_ports.0[module] = Some(dev);
@@ -610,6 +615,9 @@ impl Machine {
         self.regs.tick();
         if !self.regs.dma.queue.is_empty() {
             self.dma_service();
+        }
+        if !self.regs.mli_mem.is_empty() {
+            self.mli_mem_service();
         }
         let k = self.since_enable;
         let shadow = k < 32 && self.regs.timing.irq_shadow_mask & (1u32 << k) != 0;
@@ -1115,6 +1123,21 @@ impl Machine {
         }
         self.unmapped.entry(a).or_default().reads += 1;
         0
+    }
+
+    /// Make the memory writes the MLI move engines received.
+    #[inline(never)]
+    fn mli_mem_service(&mut self) {
+        for (addr, value, width) in std::mem::take(&mut self.regs.mli_mem) {
+            for (k, b) in value
+                .to_le_bytes()
+                .into_iter()
+                .take(usize::from(width))
+                .enumerate()
+            {
+                self.write8_slow(addr.wrapping_add(k as u32), b);
+            }
+        }
     }
 
     #[inline(never)]

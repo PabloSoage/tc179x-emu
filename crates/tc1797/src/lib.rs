@@ -20,6 +20,7 @@ pub mod gpta_io;
 pub mod ihex;
 mod machine;
 pub mod map;
+pub mod mli;
 pub mod periph;
 pub mod pmu;
 mod ports;

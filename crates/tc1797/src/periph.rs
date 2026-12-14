@@ -631,6 +631,11 @@ pub struct Regs {
     pub(crate) wdt: crate::wdt::Wdt,
     /// The DMA controller's state.
     pub dma: crate::dma::Dma,
+    /// MLI0 and MLI1 receivers and the devices on their links.
+    pub(crate) mlis: [crate::mli::Mli; 2],
+    /// Writes the MLI move engines have to make to memory (the machine owns it):
+    /// address, value, width in bytes.
+    pub(crate) mli_mem: Vec<(u32, u32, u8)>,
 }
 
 impl Regs {
@@ -788,6 +793,9 @@ impl Regs {
                 self.stm_schedule(i, s);
             }
         }
+        if self.now >= self.mli_due() {
+            self.mli_service();
+        }
         self.update_next_event();
     }
 
@@ -801,14 +809,15 @@ impl Regs {
         self.stm_match[i] = stm_next_match(from, cmp, (cmcon >> 8) & 0x1f, cmcon & 0x1f);
     }
 
-    fn update_next_event(&mut self) {
+    pub(crate) fn update_next_event(&mut self) {
         // STM = now / 2, so the match at STM value v is due at cycle 2 * v.
         self.next_event = self
             .stm_match
             .iter()
             .map(|&v| v * 2)
             .min()
-            .unwrap_or(u64::MAX);
+            .unwrap_or(u64::MAX)
+            .min(self.mli_due());
     }
 
     /// A compare match on comparator `i`: set CMPxIR and, if CMPxEN, raise the node chosen
@@ -897,6 +906,11 @@ impl Regs {
         }
         if Self::is_dma(a) {
             if let Some(b) = self.dma_read(a) {
+                return b;
+            }
+        }
+        if Self::is_mli(a) {
+            if let Some(b) = self.mli_read(a) {
                 return b;
             }
         }
@@ -1033,6 +1047,9 @@ impl Regs {
             return;
         }
         if Self::is_dma(a) && self.dma_write(a, value) {
+            return;
+        }
+        if Self::is_mli(a) && self.mli_write(a, value) {
             return;
         }
         if (MCHK_IR..MCHK_IR + 4).contains(&a) {

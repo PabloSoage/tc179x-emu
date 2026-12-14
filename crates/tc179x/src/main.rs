@@ -48,7 +48,8 @@ fn main() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
-              [--no-jit] [--aot LIBRARY]
+              [--no-jit] [--aot LIBRARY] [--census FROM]
+              [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
@@ -123,6 +124,7 @@ struct Opts {
     run_traps: bool,
     no_ssw: bool,
     no_jit: bool,
+    mli_adc: Vec<(usize, board::extadc::Config)>,
     census: Option<u64>,
     aot: Option<String>,
     out: Option<String>,
@@ -229,6 +231,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         run_traps: false,
         no_ssw: false,
         no_jit: false,
+        mli_adc: Vec::new(),
         census: None,
         aot: None,
         out: None,
@@ -290,6 +293,12 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--run-traps" => o.run_traps = true,
             "--no-ssw" => o.no_ssw = true,
             "--no-jit" => o.no_jit = true,
+            "--mli-adc" => {
+                let v = it
+                    .next()
+                    .ok_or("--mli-adc needs M:base=ADDR;values=V,...")?;
+                o.mli_adc.push(parse_mli_adc(v)?);
+            }
             "--census" => {
                 o.census = Some(
                     it.next()
@@ -743,6 +752,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
             mm.set_answers(t);
         }
         m.attach_ssc(1, Box::new(mm));
+    }
+    for (k, cfg) in &o.mli_adc {
+        m.attach_mli(*k, Box::new(board::extadc::ExtAdc::new(cfg.clone())));
     }
     for &(k, ssoc, word) in &o.ssc_reply {
         m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
@@ -1905,4 +1917,62 @@ fn print_census(
             pcs(r)
         );
     }
+}
+
+/// `M:base=ADDR;values=V,V,...;counter=ADDR;ready=CODE;delay_us=N;period_us=N`: an
+/// analogue front end on the far end of MLI module M. Values are raw 16-bit
+/// conversions, `V*N` repeats one; missing channels repeat the last value given.
+fn parse_mli_adc(v: &str) -> Result<(usize, board::extadc::Config), String> {
+    let bad = |why: &str| format!("--mli-adc {v:?}: {why}");
+    let (m, rest) = v
+        .split_once(':')
+        .ok_or_else(|| bad("expected M:key=value;..."))?;
+    let m: usize = m.parse().map_err(|_| bad("module must be 0 or 1"))?;
+    if m > 1 {
+        return Err(bad("module must be 0 or 1"));
+    }
+    let mut cfg = board::extadc::Config {
+        base: 0,
+        values: [0; board::extadc::CHANNELS],
+        counter: None,
+        ready: 0,
+        delay: 20 * 180,
+        period: 10_000 * 180,
+    };
+    let mut have_base = false;
+    for kv in rest.split(';').filter(|s| !s.is_empty()) {
+        let (k, val) = kv
+            .split_once('=')
+            .ok_or_else(|| bad("expected key=value"))?;
+        let num = |s: &str| parse_u32(s).map_err(|e| bad(&e));
+        match k {
+            "base" => {
+                cfg.base = num(val)?;
+                have_base = true;
+            }
+            "counter" => cfg.counter = Some(num(val)?),
+            "ready" => cfg.ready = num(val)? as u8,
+            "delay_us" => cfg.delay = u64::from(num(val)?) * 180,
+            "period_us" => cfg.period = u64::from(num(val)?) * 180,
+            "values" => {
+                let mut vals: Vec<u16> = Vec::new();
+                for item in val.split(',') {
+                    let (x, n) = item
+                        .split_once('*')
+                        .map_or((item, 1), |(x, n)| (x, n.parse::<usize>().unwrap_or(0)));
+                    let x = num(x)? as u16;
+                    vals.extend(std::iter::repeat_n(x, n));
+                }
+                let last = *vals.last().ok_or_else(|| bad("no values"))?;
+                for (i, slot) in cfg.values.iter_mut().enumerate() {
+                    *slot = vals.get(i).copied().unwrap_or(last);
+                }
+            }
+            _ => return Err(bad(&format!("unknown key {k:?}"))),
+        }
+    }
+    if !have_base {
+        return Err(bad("base=ADDR is required"));
+    }
+    Ok((m, cfg))
 }
