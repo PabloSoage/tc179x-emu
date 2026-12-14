@@ -238,6 +238,10 @@ impl Engine {
             "air_kgh" => self.air_kgh(),
             "egr_pos" => self.egr_pos * 100.0,
             "throttle_pos" => self.throttle.0 * 100.0,
+            "lambda" => self.lambda(),
+            // Oxygen left in the exhaust, % by volume: air's 20.9 % less what the fuel
+            // burnt (`[SUP]`: lean-mixture approximation, 0 at stoichiometry).
+            "o2_pct" => 20.9 * (1.0 - 1.0 / self.lambda()).max(0.0),
             "vsw_pos" => self.switch.0 * 100.0,
             "battery_v" => {
                 if self.rpm() > 400.0 {
@@ -251,7 +255,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 16] = [
+    pub const QUANTITIES: [&'static str; 18] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -268,7 +272,20 @@ impl Engine {
         "egr_pos",
         "throttle_pos",
         "vsw_pos",
+        "lambda",
+        "o2_pct",
     ];
+
+    /// Air–fuel ratio over the stoichiometric 14.5 of diesel; 20 (`[SUP]`, as lean as
+    /// a running diesel gets) with no fuel.
+    #[must_use]
+    pub fn lambda(&self) -> f64 {
+        let fuel_kgh = self.flow_mgs * 3.6e-3;
+        if fuel_kgh <= 1e-6 {
+            return 20.0;
+        }
+        (self.air_kgh() / (fuel_kgh * 14.5)).clamp(0.5, 20.0)
+    }
 
     /// The valves [`Engine::set_valve_drive`] drives.
     pub const VALVES: [&'static str; 3] = ["egr", "throttle", "vsw"];
@@ -454,6 +471,20 @@ mod tests {
 
     /// At 1000 rpm unboosted the 3 L engine draws about 90 kg/h (some 500 mg per
     /// cylinder and cycle); recirculated exhaust takes its share off the fresh air.
+    #[test]
+    fn lambda_and_oxygen_follow_air_and_fuel() {
+        let mut e = Engine::new(Params::default(), 800.0);
+        assert_eq!(e.quantity("lambda"), Some(20.0), "no fuel yet");
+        for _ in 0..200 {
+            e.inject(400.0);
+            e.run(0.01);
+        }
+        let l = e.quantity("lambda").unwrap();
+        let o2 = e.quantity("o2_pct").unwrap();
+        assert!(l > 1.0 && l < 20.0, "{l}");
+        assert!((o2 - 20.9 * (1.0 - 1.0 / l)).abs() < 1e-9);
+    }
+
     #[test]
     fn valves_rest_against_their_springs_and_move_past_the_preload() {
         let mut e = Engine::new(Params::default(), 800.0);
