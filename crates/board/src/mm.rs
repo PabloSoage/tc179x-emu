@@ -32,6 +32,13 @@
 //!   the transfer ahead (`3000`, command `0x18`). With the bit clear the system control
 //!   reads the key as off and runs the power-down path of its pre-drive phase instead of
 //!   going to drive ([`T15`], [`MonitoringModule::t15`]).
+//! - The same chip supplies the 5 V sensor rails: the firmware's driver for it is `Cy320`
+//!   in the A2L, which also owns the sensor-supply monitors `DFC_SSpMon1..3`. It reads
+//!   them from the reply that the spare frame `CC00` (command `0x66`) clocks out at the
+//!   start of the next transfer (`C600 CE00 C800`; PCP channel 27 stores the three
+//!   replies): two bits per rail in bits 0..5, set when the rail is good, rail 1 lowest
+//!   ([`SUPPLIES`], [`MonitoringModule::supplies`]). With a rail's bits clear its
+//!   monitor reports a defect after its debounce time.
 //! - [`MonitoringModule::set_reply`] overrides the reply to a command, for exploring the
 //!   rest of the protocol.
 
@@ -60,6 +67,11 @@ pub const RESP_TIME_VALUE: u16 = 1;
 /// firmware reads it, see the module notes).
 pub const T15: u8 = 0x18;
 
+/// Command whose reply carries the sensor-supply status: two bits per rail in bits 0..5
+/// (`[SUP]`: from the checks of the firmware's `Cy320` driver, which wants both bits of
+/// a rail set).
+pub const SUPPLIES: u8 = 0x66;
+
 /// The monitoring module.
 #[derive(Debug, Clone)]
 pub struct MonitoringModule {
@@ -73,6 +85,8 @@ pub struct MonitoringModule {
     pub question: u8,
     /// Terminal 15 (ignition) as the module sees it; on after power-up.
     pub t15: bool,
+    /// The three 5 V sensor rails it supplies, good (`true`) or failing.
+    pub supplies: [bool; 3],
     answer: u32,
     answer_bytes: u8,
     reply: u16,
@@ -95,6 +109,7 @@ impl MonitoringModule {
             err_cnt: ERR_CNT_START,
             question: 0,
             t15: true,
+            supplies: [true; 3],
             answer: 0,
             answer_bytes: 0,
             reply: IDLE,
@@ -163,6 +178,14 @@ impl SscDevice for MonitoringModule {
             (Some(r), _) => r,
             (None, QUESTION) => STATUS_OK | u16::from(self.err_cnt) << 4 | u16::from(self.question),
             (None, T15) => IDLE | u16::from(self.t15),
+            (None, SUPPLIES) => {
+                let good = self
+                    .supplies
+                    .iter()
+                    .enumerate()
+                    .fold(0, |b, (k, &ok)| b | if ok { 3 << (2 * k) } else { 0 });
+                IDLE | good
+            }
             (None, _) => IDLE,
         };
         std::mem::replace(&mut self.reply, next)
@@ -192,7 +215,21 @@ mod tests {
         );
         m.set_reply(0x60, 0x1F);
         m.exchange(0x4000, 0xC000);
-        assert_eq!(m.exchange(0x4000, 0xCC00), STATUS_OK | 0x1F);
+        assert_eq!(m.exchange(0x4000, 0xC600), STATUS_OK | 0x1F);
+    }
+
+    #[test]
+    fn the_spare_frame_clocks_out_the_sensor_supplies() {
+        let mut m = MonitoringModule::new(0x4000);
+        let rx = |m: &mut MonitoringModule| {
+            m.exchange(0x4000, 0xCC00);
+            m.exchange(0x4000, 0xC600)
+        };
+        assert_eq!(rx(&mut m), IDLE | 0x3F, "all three rails good");
+        m.supplies[2] = false;
+        assert_eq!(rx(&mut m), IDLE | 0x0F, "rail 3 failing");
+        m.supplies = [false, true, true];
+        assert_eq!(rx(&mut m) & 0x3F, 0x3C);
     }
 
     #[test]

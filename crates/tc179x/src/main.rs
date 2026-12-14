@@ -58,7 +58,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -180,6 +180,8 @@ pub(crate) struct Opts {
     mm_answers: Option<[u32; 16]>,
     /// Terminal 15 as the monitoring module reads it (`--t15 off` for key off).
     t15: bool,
+    /// The monitoring module's three 5 V sensor rails, good or failing.
+    supplies: [bool; 3],
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
@@ -283,6 +285,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         mm_reply: Vec::new(),
         mm_answers: None,
         t15: true,
+        supplies: [true; 3],
         ssc_reply: Vec::new(),
         watch: None,
         history: 24,
@@ -378,6 +381,22 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 }
             }
             "--psic" => o.psic = true,
+            "--mm-supply" => {
+                let v = it.next().ok_or("--mm-supply needs RAIL=on|off")?;
+                let bad = || format!("--mm-supply {v:?}: expected RAIL=on|off with RAIL 1-3");
+                let (r, s) = v.split_once('=').ok_or_else(bad)?;
+                let r: usize = r
+                    .parse()
+                    .ok()
+                    .filter(|r| (1..=3).contains(r))
+                    .ok_or_else(bad)?;
+                o.supplies[r - 1] = match s {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(bad()),
+                };
+                o.mm = true;
+            }
             "--mm" => o.mm = true,
             "--mm-answers" => {
                 let f = it.next().ok_or("--mm-answers needs FILE")?;
@@ -798,6 +817,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     if o.mm {
         let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
         mm.t15 = o.t15;
+        mm.supplies = o.supplies;
         for &(c, l) in &o.mm_reply {
             mm.set_reply(c, l);
         }
@@ -1260,7 +1280,8 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!("      {}", line.join(" "));
         }
     }
-    for (pc, a, v) in &m.watch_hits {
+    for h in &m.watch_hits {
+        let (pc, a, v) = (h.pc, h.addr, h.value);
         if pc & 0xFF00_0000 == tc1797::PCP_PC_TAG {
             println!(
                 "  watch: pcp ch {} pc {:#06x} wrote {v:#04x} to {a:#010x}",
@@ -1268,7 +1289,12 @@ fn boot(args: &[String]) -> Result<(), String> {
                 pc & 0xffff
             );
         } else {
-            println!("  watch: pc {pc:#010x} wrote {v:#04x} to {a:#010x}");
+            let calls: Vec<String> = h.calls.iter().map(|r| format!("{r:08x}")).collect();
+            println!(
+                "  watch: pc {pc:#010x} wrote {v:#04x} to {a:#010x} at cycle {}; calls {}",
+                h.cycle,
+                calls.join("<")
+            );
         }
     }
     let (progs, erases) = m.dflash_ops();

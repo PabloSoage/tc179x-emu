@@ -45,6 +45,22 @@ const IRQ_LOG_MAX: usize = 100_000;
 /// covers the `ret`.
 pub const IRQ_SHADOW: u8 = 3;
 
+/// A write to the watched word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchHit {
+    /// The writing instruction (a PCP one carries [`PCP_PC_TAG`]).
+    pub pc: u32,
+    /// Byte written.
+    pub addr: u32,
+    /// Its new value.
+    pub value: u8,
+    /// CPU cycle.
+    pub cycle: u64,
+    /// Return addresses, innermost first: A11, then the A11 saved in each context of
+    /// the PCXI chain (at most eight).
+    pub calls: Vec<u32>,
+}
+
 /// A TC1797 with a flash image, the on-chip RAMs and peripheral space.
 ///
 /// Peripheral registers are not modelled yet: each byte written is kept and read back
@@ -88,10 +104,15 @@ pub struct Machine {
     pub read_trace: Option<std::collections::BTreeMap<u32, u8>>,
     /// Census of peripheral accesses, while `Some` ([`crate::census`]).
     pub census: Option<crate::census::Census>,
-    /// Writes seen to the watched word: (pc, byte address, value), the last 1024.
-    pub watch_hits: Vec<(u32, u32, u8)>,
+    /// Writes seen to the watched word, the last 1024.
+    pub watch_hits: Vec<WatchHit>,
     /// PC of the instruction being executed (for the watchpoint).
     cur_pc: u32,
+    /// A11 (the return address) of the instruction being executed, while a watchpoint
+    /// is set.
+    cur_ra: u32,
+    /// PCXI of the instruction being executed, while a watchpoint is set.
+    cur_pcxi: u32,
     /// Instructions run since the interrupt system was last enabled (saturating).
     since_enable: u8,
     /// Thousandths of a cycle carried between instructions (see `Timing::cpi_milli`).
@@ -264,6 +285,8 @@ impl Machine {
             census: None,
             watch_hits: Vec::new(),
             cur_pc: 0,
+            cur_ra: 0,
+            cur_pcxi: 0,
             since_enable: u8::MAX,
             cycle_frac: 0,
             last_cycles: 1,
@@ -645,6 +668,10 @@ impl Machine {
         }
         let ie_before = cpu.icr & tricore::ICR_IE != 0;
         self.cur_pc = cpu.pc;
+        if self.watch.is_some() {
+            self.cur_ra = cpu.a[11];
+            self.cur_pcxi = cpu.pcxi;
+        }
         if let Some(h) = &mut self.prio_profile {
             h[(cpu.icr & 0xff) as usize] += 1;
         }
@@ -827,6 +854,10 @@ impl Machine {
                     since_enable = since_enable.saturating_add(1);
                     let ie_before = cpu.icr & tricore::ICR_IE != 0;
                     self.cur_pc = pc;
+                    if self.watch.is_some() {
+                        self.cur_ra = cpu.a[11];
+                        self.cur_pcxi = cpu.pcxi;
+                    }
                     let r = cpu.step(self);
                     if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
                         since_enable = 0;
@@ -1160,6 +1191,32 @@ impl Machine {
     }
 
     #[inline(never)]
+    /// The return addresses of the running code: A11, then those the saved contexts hold
+    /// (an upper context keeps A11 in its fourth word, a lower one in its second).
+    fn call_chain(&self) -> Vec<u32> {
+        const UL: u32 = 1 << 22;
+        let mut calls = vec![self.cur_ra];
+        let mut pcxi = self.cur_pcxi;
+        for _ in 0..8 {
+            if pcxi & 0xF_FFFF == 0 {
+                break;
+            }
+            let ea = ((pcxi >> 16) & 0xF) << 28 | (pcxi & 0xFFFF) << 6;
+            let word = |o: u32| {
+                (0..4).try_fold(0u32, |w, k| {
+                    self.peek(ea + o + k).map(|b| w | u32::from(b) << (8 * k))
+                })
+            };
+            let (Some(link), Some(ra)) = (word(0), word(if pcxi & UL != 0 { 12 } else { 4 }))
+            else {
+                break;
+            };
+            calls.push(ra);
+            pcxi = link;
+        }
+        calls
+    }
+
     fn write8_slow(&mut self, addr: u32, value: u8) {
         self.touched = true;
         if let Some((bank, off)) = crate::pmu::locate(addr) {
@@ -1177,7 +1234,14 @@ impl Machine {
             if self.watch_hits.len() == 1024 {
                 self.watch_hits.remove(0);
             }
-            self.watch_hits.push((self.cur_pc, addr, value));
+            let calls = self.call_chain();
+            self.watch_hits.push(WatchHit {
+                pc: self.cur_pc,
+                addr,
+                value,
+                cycle: self.regs.now,
+                calls,
+            });
         }
         if let Some((i, off)) = self.ram_slot(addr) {
             if self.aot.is_some() || self.aot_active {
