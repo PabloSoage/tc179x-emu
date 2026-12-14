@@ -27,6 +27,13 @@ pub const CONV_CYCLES: u64 = 360;
 pub const VAREF: f64 = 5.0;
 /// Channels per kernel.
 pub const CHANNELS: usize = 16;
+/// Fraction of the channel 7 voltage left while `GLOBCFG.MTM7` connects its grounding
+/// resistor (§23.2.17, p. 2295; the firmware checks the input wiring with it). `[SUP]`:
+/// the resistor's value is in an AC/DC table the V1.1 data sheet does not carry, and the
+/// result depends on the sensor's source impedance; 0.1 pulls a few-volt signal well
+/// under a quarter volt, which is what a connected sensor behind the usual input filter
+/// does.
+pub const MTM7_RATIO: f64 = 0.1;
 
 /// Register offsets inside a kernel.
 pub mod reg {
@@ -34,6 +41,8 @@ pub mod reg {
     pub const RSIR0: u32 = 0x010;
     /// Global control.
     pub const GLOBCTR: u32 = 0x030;
+    /// Global configuration (MTM7 bit 4: multiplexer test of channel 7).
+    pub const GLOBCFG: u32 = 0x034;
     /// Global status.
     pub const GLOBSTR: u32 = 0x038;
     /// Arbitration slot enable.
@@ -509,8 +518,13 @@ impl Regs {
             2 => 0xff0,
             _ => 0xffc,
         };
+        let mtm7 = r.ch == 7 && self.adc_word(k, reg::GLOBCFG) & (1 << 4) != 0;
         let kn = &mut self.adc.kernels[k];
-        let code = u32::from(kn.input[r.ch]) & mask;
+        let mut raw = u32::from(kn.input[r.ch]);
+        if mtm7 {
+            raw = (f64::from(raw) * MTM7_RATIO).round() as u32;
+        }
+        let code = raw & mask;
         kn.results[res] = code | ((r.src as u32) << 20) | ((r.ch as u32) << 24);
         kn.vfr |= 1 << res;
         kn.conversions += 1;
@@ -634,5 +648,27 @@ mod tests {
         assert_ne!(r32(&mut r, b + reg::EVFR) & (1 << 13), 0, "FR13");
         w32(&mut r, b + reg::EVFCR, 1 << 13);
         assert_eq!(r32(&mut r, b + reg::EVFR) & (1 << 13), 0, "cleared");
+    }
+
+    /// GLOBCFG.MTM7 grounds channel 7 through a resistor while it is set.
+    #[test]
+    fn multiplexer_test_pulls_channel_7_down() {
+        let mut r = Regs::default();
+        let b = ADC_BASES[0];
+        r.adc.set_input(0, 7, 2.0);
+        w32(&mut r, b + reg::GLOBCTR, 0x300);
+        w32(&mut r, b + reg::ASENR, 0x10); // slot 4
+        w32(&mut r, b + reg::INPCR0, 0x100); // 12-bit
+        w32(&mut r, b + reg::CHCTR0 + 7 * 4, 0x7000); // CH7 → RESR7
+        w32(&mut r, b + 0xC0, 0x1); // QMR4: ENGT=01
+        w32(&mut r, b + 0xCC, 0x27); // QINR4: CH7, refill
+        run(&mut r, CONV_CYCLES + 2);
+        assert_eq!(r.adc.kernels[0].results[7] & 0xfff, 1638);
+        w32(&mut r, b + reg::GLOBCFG, 0x10);
+        run(&mut r, CONV_CYCLES + 2);
+        assert_eq!(r.adc.kernels[0].results[7] & 0xfff, 164);
+        w32(&mut r, b + reg::GLOBCFG, 0);
+        run(&mut r, CONV_CYCLES + 2);
+        assert_eq!(r.adc.kernels[0].results[7] & 0xfff, 1638);
     }
 }
