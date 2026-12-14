@@ -40,12 +40,20 @@ extern "C" fn shim_write16(m: *mut c_void, addr: u32, val: u16) {
     let bus = unsafe { &mut *(m as *mut &mut dyn JitBus) };
     (*bus).write16_slow(addr, val);
 }
+extern "C" fn shim_interp_one(m: *mut c_void, cpu: *mut Cpu, now: u64) -> u32 {
+    let bus = unsafe { &mut *(m as *mut &mut dyn JitBus) };
+    let cpu = unsafe { &mut *cpu };
+    (*bus).interp_one(cpu, now)
+}
 extern "C" fn shim_write32(m: *mut c_void, addr: u32, val: u32) {
     let bus = unsafe { &mut *(m as *mut &mut dyn JitBus) };
     (*bus).write32_slow(addr, val);
 }
 
 pub struct AotRuntime {
+    /// The host block for the PCP, built on first use (the runtime no longer moves by
+    /// then) and reused: only the machine pointer changes between calls.
+    pcp_host: Option<Box<AotHost>>,
     lib: AotLibrary,
     pages: PageTables,
     fn_table: Box<[AotSlot]>,
@@ -113,6 +121,7 @@ impl AotRuntime {
             pspr_line_valid: [0u8; 640],
             cmem_valid: false,
             cmem_dirty: true,
+            pcp_host: None,
             flash_ptr,
             dspr_ptr,
             pspr_ptr,
@@ -155,6 +164,7 @@ impl AotRuntime {
             write8_slow: shim_write8,
             write16_slow: shim_write16,
             write32_slow: shim_write32,
+            interp_one: shim_interp_one,
         }
     }
 }
@@ -294,7 +304,11 @@ impl AotEngine for AotRuntime {
 
         let mut bus_ref: &mut dyn JitBus = bus;
         let bus_ptr = (&mut bus_ref) as *mut &mut dyn JitBus as *mut c_void;
-        let mut host = self.make_host(bus_ptr, 0, 0);
+        if self.pcp_host.is_none() {
+            self.pcp_host = Some(Box::new(self.make_host(bus_ptr, 0, 0)));
+        }
+        let host: *mut AotHost = &mut **self.pcp_host.as_mut().unwrap();
+        unsafe { (*host).machine = bus_ptr };
         let mut st = AotPcpState {
             r: pcp.r,
             pc: pcp.pc,
@@ -314,7 +328,7 @@ impl AotEngine for AotRuntime {
             fault_opcode: 0,
         };
 
-        let rc = unsafe { (self.lib.pcp_step)(&mut st, &mut host) };
+        let rc = unsafe { (self.lib.pcp_step)(&mut st, host) };
         match rc {
             PCP_RES_FALLBACK => None,
             PCP_RES_IDLE => Some(Step::Idle),
@@ -396,7 +410,7 @@ impl Drop for AotRuntime {
                 .map(|(&k, &(c, w))| (k, c, w))
                 .collect();
             top.sort_by_key(|e| std::cmp::Reverse(e.1));
-            for (pc, cnt, w) in top.into_iter().take(10) {
+            for (pc, cnt, w) in top.into_iter().take(60) {
                 eprintln!("  interp_fallback pc={pc:#010x} word={w:#010x} count={cnt}");
             }
         }

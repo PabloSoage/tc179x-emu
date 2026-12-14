@@ -107,8 +107,9 @@ pub fn emit_common_h(d: &Discovery) -> String {
 #define EXIT_SLOW 4u
 /* The clock as the interpreter has it while running the instruction `count_before`
    instructions into the current block: one tick per instruction, this one included. */
-#define AOT_SYNC(count_before, pc) \
-    host->sync_now(host->machine, host->base_now + host->initial_budget - rem + (count_before) + 1u, (pc))
+#define AOT_NOW(count_before) \
+    (host->base_now + host->initial_budget - rem + (count_before) + 1u)
+#define AOT_SYNC(count_before, pc) host->sync_now(host->machine, AOT_NOW(count_before), (pc))
 #define AOT_PROBES 32u
 #define EXIT_DISPATCH 2u
 #define EXIT_PSPR_VALIDATE 3u
@@ -187,6 +188,7 @@ typedef struct {{
     void (*write8_slow)(void *, uint32_t, uint8_t);
     void (*write16_slow)(void *, uint32_t, uint16_t);
     void (*write32_slow)(void *, uint32_t, uint32_t);
+    uint32_t (*interp_one)(void *, Cpu *, uint64_t);
 }} AotHost;
 
 typedef struct {{
@@ -708,6 +710,21 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    /// An instruction this generator does not translate: the interpreter runs it in
+    /// place, at its instant. Native code goes on with the next one unless the step
+    /// ended the quiet lane (back to the machine) or went elsewhere (dispatch).
+    fn emit_interp(&mut self, insn_pc: u32, next_pc: u32, count_before: usize) {
+        let after = count_before + 1;
+        writeln!(
+            self.out,
+            "    cpu->pc = 0x{insn_pc:08x}u;\n\
+                 if (UNLIKELY(host->interp_one(host->machine, cpu, AOT_NOW({count_before}u)) != 0u)) {{ host->exit_reason = EXIT_SLOW; return rem - {after}u; }}\n\
+                 if (UNLIKELY(cpu->pc != 0x{next_pc:08x}u)) {{ rem -= {after}u; __attribute__((musttail)) return aot_dispatch(cpu, host, rem); }}"
+        )
+        .unwrap();
+    }
+
+    #[allow(dead_code)]
     fn emit_fallback(&mut self, insn_pc: u32, count_before: usize) {
         writeln!(
             self.out,
@@ -2524,7 +2541,7 @@ pub fn emit_tricore_shards(
                 };
                 if !ok {
                     ctx.out.truncate(mark);
-                    ctx.emit_fallback(insn.pc, count);
+                    ctx.emit_interp(insn.pc, insn.pc.wrapping_add(u32::from(insn.len)), count);
                     ended = false;
                 }
                 if ctx.out[mark..].contains("host->slow_hit = 1u") && !ended {

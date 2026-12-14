@@ -5,7 +5,7 @@ use std::path::Path;
 use tricore::Cpu;
 
 /// Version of the C ABI; a library built for another version is refused.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// Exit reasons written by generated C code into `AotHost::exit_reason`.
 pub const EXIT_BUDGET: u32 = 0;
@@ -69,6 +69,8 @@ pub struct AotHost {
     pub write8_slow: extern "C" fn(*mut c_void, u32, u8),
     pub write16_slow: extern "C" fn(*mut c_void, u32, u16),
     pub write32_slow: extern "C" fn(*mut c_void, u32, u32),
+    /// Run one instruction in the interpreter at the given instant; nonzero ends the lane.
+    pub interp_one: extern "C" fn(*mut c_void, *mut Cpu, u64) -> u32,
 }
 
 /// C-compatible PCP state passed to `aot_pcp_step`.

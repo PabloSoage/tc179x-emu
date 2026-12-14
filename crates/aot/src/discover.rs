@@ -399,9 +399,9 @@ pub fn discover_firmware(m: &Machine, entry: u32, warmup_pcs: &[u32]) -> Discove
     let mut assigned = BTreeSet::new();
     let mut regions = Vec::new();
     let mut pc_to_region = BTreeMap::new();
-    let all_starts: Vec<u32> = blocks.keys().copied().collect();
+    let mut seeds: VecDeque<u32> = blocks.keys().copied().collect();
 
-    for seed in all_starts {
+    while let Some(seed) = seeds.pop_front() {
         if assigned.contains(&seed) {
             continue;
         }
@@ -419,6 +419,12 @@ pub fn discover_firmware(m: &Machine, entry: u32, warmup_pcs: &[u32]) -> Discove
             pc_to_region.insert(bpc, reg_id);
             reg_blocks.push(blk.clone());
             if reg_blocks.len() >= 16 {
+                // The region is full: the blocks still queued for it start regions of
+                // their own (left marked as assigned, they would never be compiled).
+                for left in q.drain(..) {
+                    assigned.remove(&left);
+                    seeds.push_front(left);
+                }
                 break;
             }
             if !blk.ends_with_call {
