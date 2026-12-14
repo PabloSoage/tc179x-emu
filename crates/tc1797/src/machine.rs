@@ -627,6 +627,20 @@ impl Machine {
         &mut self.regs.timing
     }
 
+    /// The data flash (both banks, EEPROM emulation), as the firmware left it.
+    #[must_use]
+    pub fn dflash(&self) -> &[u8] {
+        &self.regs.dflash.mem
+    }
+
+    /// Load the data flash (both banks) from `bytes`, as a real ECU's read gives it; a
+    /// shorter image fills the start.
+    pub fn load_dflash(&mut self, bytes: &[u8]) {
+        let mem = &mut self.regs.dflash.mem;
+        let n = bytes.len().min(mem.len());
+        mem[..n].copy_from_slice(&bytes[..n]);
+    }
+
     /// Data flash programs and erases so far.
     #[must_use]
     pub fn dflash_ops(&self) -> (u64, u64) {

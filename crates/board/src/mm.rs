@@ -85,6 +85,9 @@ pub struct MonitoringModule {
     pub question: u8,
     /// Terminal 15 (ignition) as the module sees it; on after power-up.
     pub t15: bool,
+    /// A line that sets terminal 15 from outside while the machine runs (the key turned
+    /// mid-run); when present it overrides [`MonitoringModule::t15`].
+    pub t15_line: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The three 5 V sensor rails it supplies, good (`true`) or failing.
     pub supplies: [bool; 3],
     answer: u32,
@@ -109,6 +112,7 @@ impl MonitoringModule {
             err_cnt: ERR_CNT_START,
             question: 0,
             t15: true,
+            t15_line: None,
             supplies: [true; 3],
             answer: 0,
             answer_bytes: 0,
@@ -177,7 +181,13 @@ impl SscDevice for MonitoringModule {
         let next = match (self.replies[usize::from(cmd)], cmd) {
             (Some(r), _) => r,
             (None, QUESTION) => STATUS_OK | u16::from(self.err_cnt) << 4 | u16::from(self.question),
-            (None, T15) => IDLE | u16::from(self.t15),
+            (None, T15) => {
+                let on = self
+                    .t15_line
+                    .as_ref()
+                    .map_or(self.t15, |l| l.load(std::sync::atomic::Ordering::Relaxed));
+                IDLE | u16::from(on)
+            }
             (None, SUPPLIES) => {
                 let good = self
                     .supplies

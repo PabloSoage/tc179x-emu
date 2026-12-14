@@ -58,7 +58,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -184,6 +184,12 @@ pub(crate) struct Opts {
     t15: bool,
     /// The monitoring module's three 5 V sensor rails, good or failing.
     supplies: [bool; 3],
+    /// Turn the key off (terminal 15) after this many instructions, through this line.
+    t15_off_at: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// Data flash image to start from (a real ECU's read, or a previous run's).
+    dflash_in: Option<String>,
+    /// Where to write the data flash at the end of the run.
+    dflash_out: Option<String>,
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
@@ -291,6 +297,9 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         mm_answers: None,
         t15: true,
         supplies: [true; 3],
+        t15_off_at: None,
+        dflash_in: None,
+        dflash_out: None,
         ssc_reply: Vec::new(),
         watch: None,
         probe: None,
@@ -387,6 +396,19 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 }
             }
             "--psic" => o.psic = true,
+            "--t15-off-at" => {
+                let v = it.next().ok_or("--t15-off-at needs N (instructions)")?;
+                let n: u64 = v.parse().map_err(|e| format!("--t15-off-at {v:?}: {e}"))?;
+                o.t15_off_at = Some((
+                    n,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                ));
+                o.mm = true;
+            }
+            "--dflash" => o.dflash_in = Some(it.next().ok_or("--dflash needs FILE")?.clone()),
+            "--dflash-out" => {
+                o.dflash_out = Some(it.next().ok_or("--dflash-out needs FILE")?.clone());
+            }
             "--cj125" => {
                 let v = it.next().ok_or("--cj125 needs M/SSOC, e.g. 1/0x0400")?;
                 let (m, ss) = v.split_once('/').ok_or("--cj125 takes M/SSOC")?;
@@ -838,6 +860,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
         mm.t15 = o.t15;
         mm.supplies = o.supplies;
+        mm.t15_line = o.t15_off_at.as_ref().map(|(_, l)| l.clone());
         for &(c, l) in &o.mm_reply {
             mm.set_reply(c, l);
         }
@@ -859,6 +882,14 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
     }
     m.use_jit = !o.no_jit && o.probe.is_none();
+    if let Some(f) = &o.dflash_in {
+        let bytes = std::fs::read(f).map_err(|e| format!("--dflash {f}: {e}"))?;
+        m.load_dflash(&bytes);
+        println!(
+            "dflash: {} byte(s) from {f}",
+            bytes.len().min(m.dflash().len())
+        );
+    }
     if !o.no_ssw {
         m.ssw_handoff();
     }
@@ -1099,8 +1130,11 @@ fn boot(args: &[String]) -> Result<(), String> {
     // Hold needs the bytes re-pinned periodically, sampling needs the run cut at each
     // sample: the window is the shorter of the two, and samples print when they come due.
     // The engine model also needs the run cut regularly, to follow the injections.
-    let windowed =
-        !o.hold.is_empty() || !o.engine.is_empty() || !o.can_rx.is_empty() || o.census.is_some();
+    let windowed = !o.hold.is_empty()
+        || !o.engine.is_empty()
+        || !o.can_rx.is_empty()
+        || o.census.is_some()
+        || o.t15_off_at.is_some();
     let mut can_next: Vec<u64> = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
     let window = match (sampling, windowed) {
         (true, false) => o.sample,
@@ -1137,6 +1171,15 @@ fn boot(args: &[String]) -> Result<(), String> {
             }
             if sampling {
                 chunk = chunk.min(next_sample - done);
+            }
+            if let Some((at, line)) = &o.t15_off_at {
+                if done >= *at {
+                    if line.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        println!("  @{done:>11}  terminal 15 off");
+                    }
+                } else {
+                    chunk = chunk.min(at - done);
+                }
             }
             let t = run(&mut m, chunk);
             done += t.steps;
@@ -1344,6 +1387,10 @@ fn boot(args: &[String]) -> Result<(), String> {
     let (progs, erases) = m.dflash_ops();
     if progs + erases > 0 {
         println!("  dflash: {progs} page program(s), {erases} sector erase(s)");
+    }
+    if let Some(f) = &o.dflash_out {
+        std::fs::write(f, m.dflash()).map_err(|e| format!("--dflash-out {f}: {e}"))?;
+        println!("  dflash -> {f}");
     }
     let out = m.can_outbox();
     if !out.is_empty() {
