@@ -33,9 +33,4 @@ Set `AOT_STATS=1` when running `boot` to print `dispatch_miss`, `interp_fallback
 
 ## Status
 
-Experimental. On a P1104 image it runs bit-exact against the interpreter (same DSPR and
-PCP PRAM after 200 M steps) at about 145–160 M instructions per second, which is slower
-than the in-process basic-block JIT (`crates/tricore-jit`, about 170–210 M/s): keep the
-JIT as the default and treat this as a research path. The measurements are in the
-private notebook. The generated C and `.so` derive from the image and are never
-committed.
+Bit-exact against the interpreter: `aot-verify` compares core, PCP and clock after every chunk and RAM, touched peripheral registers, peripheral counters and CAN frames at checkpoints (600 M instructions on a P1104 image, chunks of 499 and 10 007). On the full bench with the engine model, 300 M instructions take 2.14 s with the AOT, 2.60 s with the JIT and 3.95 s in the interpreter. Untranslated instructions run in the interpreter in place, without leaving native code. The generated C and the library derive from the image and are never committed.

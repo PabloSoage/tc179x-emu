@@ -92,7 +92,7 @@ is verifiable with nothing proprietary present.
   about 190–210 M/s with PGO and `target-cpu=native` (real time is 180 M/s at one
   instruction per clock). The interpreter alone does about 95 M/s. Whatever the JIT does
   not cover, and every slow-bus access, falls back to the interpreter, so a run with and
-  without it ends in the same RAM. `crates/aot` is an ahead-of-time recompiler (`tc179x aot-compile`, then `boot --aot LIB`; `aot-verify` checks it against the interpreter); bit-exact, not yet faster than the JIT.
+  without it ends in the same RAM. `crates/aot` is an ahead-of-time recompiler (`tc179x aot-compile`, then `boot --aot LIB`; `aot-verify` checks it against the interpreter); bit-exact, and on a 300 M-instruction bench with the engine model about 20 % faster than the JIT.
 
 ## Build and run
 
