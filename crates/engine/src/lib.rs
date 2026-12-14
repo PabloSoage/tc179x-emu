@@ -72,6 +72,8 @@ pub struct Params {
     pub egr_gain: f64,
     /// EGR valve: time constant of its position, s.
     pub egr_tau: f64,
+    /// Where the intake throttle's spring holds it with no drive (0 shut – 1 open).
+    pub throttle_rest: f64,
 }
 
 impl Default for Params {
@@ -103,6 +105,7 @@ impl Default for Params {
             egr_preload: 0.10,
             egr_gain: 0.60,
             egr_tau: 0.03,
+            throttle_rest: 1.0,
         }
     }
 }
@@ -111,7 +114,7 @@ impl Params {
     /// Set one figure from `key=value`: `inertia`, `load`, `dead`, `mgus`, `jmg`,
     /// `fmep0`, `fmep1`, `fmep2`, `displacement`, `ambient`, `pambient`, `start`,
     /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `exhaust`, `voleff`,
-    /// `egr`, `egrmax`, `egrpreload`, `egrgain`, `egrtau`.
+    /// `egr`, `egrmax`, `egrpreload`, `egrgain`, `egrtau`, `throttlerest`.
     ///
     /// # Errors
     /// An unknown key or a value that is not a number.
@@ -149,6 +152,7 @@ impl Params {
             "egrpreload" => self.egr_preload = v,
             "egrgain" => self.egr_gain = v,
             "egrtau" => self.egr_tau = v,
+            "throttlerest" => self.throttle_rest = v.clamp(0.0, 1.0),
             other => return Err(format!("unknown engine key {other:?}")),
         }
         Ok(())
@@ -177,6 +181,20 @@ pub struct Engine {
     /// opening).
     egr_pos: f64,
     egr_drive: f64,
+    /// The intake throttle and the switch valve (`[SUP]`: both motors against a spring
+    /// like the EGR valve's; the throttle rests where [`Params::throttle_rest`] says, open
+    /// by default as a diesel's fails safe, the switch valve shut): position 0–1 and drive
+    /// −1..1, positive opening.
+    throttle: (f64, f64),
+    switch: (f64, f64),
+}
+
+/// Where a valve motor against a spring settles under `drive` (−1..1, positive opening):
+/// it stays at `rest` until the drive passes the preload, then moves `gain` of the way
+/// per unit of drive beyond it.
+fn valve_target(rest: f64, drive: f64, p: &Params) -> f64 {
+    let beyond = (drive.abs() - p.egr_preload).max(0.0) / p.egr_gain.max(1e-6);
+    (rest + beyond * drive.signum()).clamp(0.0, 1.0)
 }
 
 impl Engine {
@@ -194,6 +212,8 @@ impl Engine {
             flow_mgs: 0.0,
             egr_pos: 0.0,
             egr_drive: 0.0,
+            throttle: (p.throttle_rest, 0.0),
+            switch: (0.0, 0.0),
         }
     }
 
@@ -217,6 +237,8 @@ impl Engine {
             "fuel_mgs" => self.flow_mgs,
             "air_kgh" => self.air_kgh(),
             "egr_pos" => self.egr_pos * 100.0,
+            "throttle_pos" => self.throttle.0 * 100.0,
+            "vsw_pos" => self.switch.0 * 100.0,
             "battery_v" => {
                 if self.rpm() > 400.0 {
                     14.0
@@ -229,7 +251,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 14] = [
+    pub const QUANTITIES: [&'static str; 16] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -244,7 +266,25 @@ impl Engine {
         "battery_v",
         "air_kgh",
         "egr_pos",
+        "throttle_pos",
+        "vsw_pos",
     ];
+
+    /// The valves [`Engine::set_valve_drive`] drives.
+    pub const VALVES: [&'static str; 3] = ["egr", "throttle", "vsw"];
+
+    /// Set the drive on a valve's motor (`egr`, `throttle` or `vsw`), −1..1, positive
+    /// opening; false for an unknown valve.
+    pub fn set_valve_drive(&mut self, valve: &str, d: f64) -> bool {
+        let d = d.clamp(-1.0, 1.0);
+        match valve {
+            "egr" => self.egr_drive = d,
+            "throttle" => self.throttle.1 = d,
+            "vsw" => self.switch.1 = d,
+            _ => return false,
+        }
+        true
+    }
 
     /// Set the drive on the EGR valve's motor: the mean voltage across it over the
     /// supply, −1..1, positive opening.
@@ -268,7 +308,9 @@ impl Engine {
         let t = self.quantity("charge_air_c").unwrap_or(p.ambient_c) + 273.15;
         let rho = pa / (287.05 * t);
         let m3s = p.displacement * self.rpm() / 120.0 * p.vol_eff;
-        m3s * rho * (1.0 - self.egr_share()) * 3600.0
+        // A closing throttle chokes the intake (`[SUP]`: linear, 10 % left when shut).
+        let throttle = 0.1 + 0.9 * self.throttle.0;
+        m3s * rho * (1.0 - self.egr_share()) * throttle * 3600.0
     }
 
     /// Speed, rpm.
@@ -324,7 +366,12 @@ impl Engine {
         // EGR valve: a motor against a spring; drive beyond the preload sets where it
         // settles, reached with a first-order lag.
         let to = ((self.egr_drive - p.egr_preload) / p.egr_gain.max(1e-6)).clamp(0.0, 1.0);
-        self.egr_pos += (to - self.egr_pos) * (dt / p.egr_tau.max(1e-6)).min(1.0);
+        let k = (dt / p.egr_tau.max(1e-6)).min(1.0);
+        self.egr_pos += (to - self.egr_pos) * k;
+        let t = valve_target(p.throttle_rest, self.throttle.1, &p);
+        self.throttle.0 += (t - self.throttle.0) * k;
+        let t = valve_target(0.0, self.switch.1, &p);
+        self.switch.0 += (t - self.switch.0) * k;
         if self.omega <= 0.0 {
             return;
         }
@@ -407,6 +454,25 @@ mod tests {
 
     /// At 1000 rpm unboosted the 3 L engine draws about 90 kg/h (some 500 mg per
     /// cylinder and cycle); recirculated exhaust takes its share off the fresh air.
+    #[test]
+    fn valves_rest_against_their_springs_and_move_past_the_preload() {
+        let mut e = Engine::new(Params::default(), 800.0);
+        e.run(0.5);
+        assert_eq!(e.quantity("throttle_pos"), Some(100.0), "open at rest");
+        assert_eq!(e.quantity("vsw_pos"), Some(0.0), "shut at rest");
+        let mut p = Params::default();
+        p.set("throttlerest=0").unwrap();
+        assert_eq!(Engine::new(p, 800.0).quantity("throttle_pos"), Some(0.0));
+        assert!(e.set_valve_drive("throttle", -0.4));
+        assert!(e.set_valve_drive("vsw", 0.4));
+        assert!(!e.set_valve_drive("nothing", 1.0));
+        e.run(0.5);
+        let t = e.quantity("throttle_pos").unwrap();
+        let v = e.quantity("vsw_pos").unwrap();
+        assert!((t - 50.0).abs() < 0.5, "{t}");
+        assert!((v - 50.0).abs() < 0.5, "{v}");
+    }
+
     #[test]
     fn fresh_air_follows_speed_density_and_egr() {
         let mut p = Params::default();

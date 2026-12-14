@@ -17,7 +17,7 @@ pub struct Rig {
     can_next: Vec<u64>,
     eng: Option<(engine::Engine, u64)>,
     sensors: Vec<EngineSensor>,
-    egr: Option<[usize; 2]>,
+    egr: Vec<(String, [usize; 2])>,
     ring: Vec<u32>,
     head: usize,
 }
@@ -36,8 +36,10 @@ impl Rig {
             Some((engine::Engine::new(o.engine_params, rpm), m.cycles()))
         };
         let egr = o
-            .engine_egr
-            .map(|legs| legs.map(|(u, line)| m.add_meter(u, line)));
+            .engine_valves
+            .iter()
+            .map(|(n, legs)| (n.clone(), legs.map(|(u, line)| m.add_meter(u, line))))
+            .collect();
         let can_next = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
         let mut r = Self {
             m,
@@ -80,7 +82,7 @@ impl Ecu for Rig {
                 }
             }
             if let Some((e, at)) = &mut self.eng {
-                step_engine(&mut self.m, e, at, &self.sensors, self.egr);
+                step_engine(&mut self.m, e, at, &self.sensors, &self.egr);
             }
         }
         Ok(())

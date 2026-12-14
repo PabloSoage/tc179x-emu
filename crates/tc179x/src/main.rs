@@ -63,7 +63,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -219,9 +219,9 @@ pub(crate) struct Opts {
     /// Engine quantities wired to ADC inputs (or, as a frequency, to GPTA input lines)
     /// through a sensor curve.
     engine_sensors: Vec<EngineSensor>,
-    /// The EGR valve motor's two legs, as the GPTA input lines their pins are read back
-    /// on: (opening leg, closing leg).
-    engine_egr: Option<[(usize, u8); 2]>,
+    /// Valve motors (`egr`, `throttle`, `vsw`) and their two legs, as the GPTA input
+    /// lines their pins are read back on: (opening leg, closing leg).
+    engine_valves: Vec<(String, [(usize, u8); 2])>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -322,7 +322,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         engine: Vec::new(),
         engine_params: engine::Params::default(),
         engine_sensors: Vec::new(),
-        engine_egr: None,
+        engine_valves: Vec::new(),
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
@@ -554,9 +554,20 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .ok_or("--engine-sensor needs QUANTITY=K.CH@PHYS:VOLTS,...")?;
                 o.engine_sensors.push(parse_engine_sensor(v, false)?);
             }
-            "--engine-egr" => {
-                let v = it.next().ok_or("--engine-egr needs U.IN,U.IN")?;
-                let bad = || format!("--engine-egr {v:?}: expected U.IN,U.IN, e.g. 0.45,0.46");
+            "--engine-egr" | "--engine-valve" => {
+                let arg = it.next().ok_or(format!("{a} needs [VALVE=]U.IN,U.IN"))?;
+                let (name, v) = match (a.as_str(), arg.split_once('=')) {
+                    ("--engine-valve", Some((n, v))) => (n.to_string(), v),
+                    ("--engine-egr", None) => ("egr".to_string(), arg.as_str()),
+                    _ => return Err(format!("{a} {arg:?}: expected VALVE=U.IN,U.IN")),
+                };
+                if !engine::Engine::VALVES.contains(&name.as_str()) {
+                    return Err(format!(
+                        "{a}: unknown valve {name:?}; known: {}",
+                        engine::Engine::VALVES.join(", ")
+                    ));
+                }
+                let bad = || format!("{a} {arg:?}: expected U.IN,U.IN, e.g. 0.45,0.46");
                 let mut legs = [(0usize, 0u8); 2];
                 let parts: Vec<&str> = v.split(',').collect();
                 if parts.len() != 2 {
@@ -569,7 +580,8 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                         return Err(bad());
                     }
                 }
-                o.engine_egr = Some(legs);
+                o.engine_valves.retain(|(n, _)| *n != name);
+                o.engine_valves.push((name, legs));
             }
             "--engine-freq" => {
                 let v = it
@@ -1022,11 +1034,11 @@ pub(crate) fn step_engine(
     e: &mut engine::Engine,
     at: &mut u64,
     sensors: &[EngineSensor],
-    egr: Option<[usize; 2]>,
+    valves: &[(String, [usize; 2])],
 ) {
-    if let Some([open, close]) = egr {
-        if let (Some(a), Some(b)) = (m.take_duty(open), m.take_duty(close)) {
-            e.set_egr_drive(a - b);
+    for (name, [open, close]) in valves {
+        if let (Some(a), Some(b)) = (m.take_duty(*open), m.take_duty(*close)) {
+            e.set_valve_drive(name, a - b);
         }
     }
     let mut pulses = m.take_pulses();
@@ -1157,9 +1169,11 @@ fn boot(args: &[String]) -> Result<(), String> {
         let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
         Some((engine::Engine::new(o.engine_params, rpm), m.cycles()))
     };
-    let egr = o
-        .engine_egr
-        .map(|legs| legs.map(|(u, line)| m.add_meter(u, line)));
+    let egr: Vec<(String, [usize; 2])> = o
+        .engine_valves
+        .iter()
+        .map(|(n, legs)| (n.clone(), legs.map(|(u, line)| m.add_meter(u, line))))
+        .collect();
     let mut next_sample = o.sample;
     let t = if window > 0 {
         let mut done = 0;
@@ -1196,7 +1210,7 @@ fn boot(args: &[String]) -> Result<(), String> {
                 }
             }
             if let Some((e, at)) = &mut eng {
-                step_engine(&mut m, e, at, &o.engine_sensors, egr);
+                step_engine(&mut m, e, at, &o.engine_sensors, &egr);
             }
             for &(pc, n) in &t.profile {
                 *prof.entry(pc).or_default() += n;

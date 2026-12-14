@@ -39,6 +39,11 @@
 //!   replies): two bits per rail in bits 0..5, set when the rail is good, rail 1 lowest
 //!   ([`SUPPLIES`], [`MonitoringModule::supplies`]). With a rail's bits clear its
 //!   monitor reports a defect after its debounce time.
+//! - The reply to `C800` (command `0x64`) is the diagnosis of the two starter-relay
+//!   outputs it drives (`DFC_StrtSCG`, `DFC_StrtSCG2`, `DFC_StrtOL`…): two bits per output
+//!   in bits 0..3, `11` healthy, `00` short to ground, `01` and `10` the other faults; bits
+//!   4 and 5 set when healthy ([`OUTPUTS`], [`MonitoringModule::outputs`]; `[SUP]`, read
+//!   off the firmware's checks).
 //! - [`MonitoringModule::set_reply`] overrides the reply to a command, for exploring the
 //!   rest of the protocol.
 
@@ -72,6 +77,9 @@ pub const T15: u8 = 0x18;
 /// a rail set).
 pub const SUPPLIES: u8 = 0x66;
 
+/// Command whose reply carries the diagnosis of the two starter-relay outputs.
+pub const OUTPUTS: u8 = 0x64;
+
 /// The monitoring module.
 #[derive(Debug, Clone)]
 pub struct MonitoringModule {
@@ -90,6 +98,9 @@ pub struct MonitoringModule {
     pub t15_line: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The three 5 V sensor rails it supplies, good (`true`) or failing.
     pub supplies: [bool; 3],
+    /// The two starter-relay outputs' diagnosis codes: 3 healthy, 0 short to ground, 1
+    /// and 2 the other faults.
+    pub outputs: [u8; 2],
     answer: u32,
     answer_bytes: u8,
     reply: u16,
@@ -114,6 +125,7 @@ impl MonitoringModule {
             t15: true,
             t15_line: None,
             supplies: [true; 3],
+            outputs: [3; 2],
             answer: 0,
             answer_bytes: 0,
             reply: IDLE,
@@ -188,6 +200,9 @@ impl SscDevice for MonitoringModule {
                     .map_or(self.t15, |l| l.load(std::sync::atomic::Ordering::Relaxed));
                 IDLE | u16::from(on)
             }
+            (None, OUTPUTS) => {
+                IDLE | 0x30 | u16::from(self.outputs[0] & 3) | u16::from(self.outputs[1] & 3) << 2
+            }
             (None, SUPPLIES) => {
                 let good = self
                     .supplies
@@ -226,6 +241,20 @@ mod tests {
         m.set_reply(0x60, 0x1F);
         m.exchange(0x4000, 0xC000);
         assert_eq!(m.exchange(0x4000, 0xC600), STATUS_OK | 0x1F);
+    }
+
+    #[test]
+    fn the_starter_outputs_report_healthy_unless_told() {
+        let mut m = MonitoringModule::new(0x4000);
+        m.exchange(0x4000, 0xC800);
+        assert_eq!(m.exchange(0x4000, 0xCA00), IDLE | 0x3F);
+        m.outputs[1] = 0;
+        m.exchange(0x4000, 0xC800);
+        assert_eq!(
+            m.exchange(0x4000, 0xCA00) & 0x3F,
+            0x33,
+            "output 2 shorted to ground"
+        );
     }
 
     #[test]
