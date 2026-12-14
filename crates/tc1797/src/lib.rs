@@ -13,6 +13,7 @@
 pub mod adc;
 pub mod boot;
 pub mod can;
+pub mod census;
 pub mod dma;
 pub mod gpta;
 pub mod gpta_io;

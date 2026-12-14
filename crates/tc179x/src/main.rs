@@ -123,6 +123,7 @@ struct Opts {
     run_traps: bool,
     no_ssw: bool,
     no_jit: bool,
+    census: Option<u64>,
     aot: Option<String>,
     out: Option<String>,
     warmup_steps: u64,
@@ -228,6 +229,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         run_traps: false,
         no_ssw: false,
         no_jit: false,
+        census: None,
         aot: None,
         out: None,
         warmup_steps: 50_000_000,
@@ -288,6 +290,15 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--run-traps" => o.run_traps = true,
             "--no-ssw" => o.no_ssw = true,
             "--no-jit" => o.no_jit = true,
+            "--census" => {
+                o.census = Some(
+                    it.next()
+                        .ok_or("--census needs FROM (instructions)")?
+                        .replace('_', "")
+                        .parse()
+                        .map_err(|e| format!("--census: {e}"))?,
+                );
+            }
             "--aot" => o.aot = Some(it.next().ok_or("--aot needs LIBRARY")?.clone()),
             "--out" => o.out = Some(it.next().ok_or("--out needs a path")?.clone()),
             "--warmup-steps" => {
@@ -976,7 +987,8 @@ fn boot(args: &[String]) -> Result<(), String> {
     // Hold needs the bytes re-pinned periodically, sampling needs the run cut at each
     // sample: the window is the shorter of the two, and samples print when they come due.
     // The engine model also needs the run cut regularly, to follow the injections.
-    let windowed = !o.hold.is_empty() || !o.engine.is_empty() || !o.can_rx.is_empty();
+    let windowed =
+        !o.hold.is_empty() || !o.engine.is_empty() || !o.can_rx.is_empty() || o.census.is_some();
     let mut can_next: Vec<u64> = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
     let window = match (sampling, windowed) {
         (true, false) => o.sample,
@@ -1004,6 +1016,13 @@ fn boot(args: &[String]) -> Result<(), String> {
         loop {
             apply_hold(&mut m);
             let mut chunk = window.min(o.steps - done);
+            if let Some(from) = o.census {
+                if done >= from && m.census.is_none() {
+                    m.census = Some(tc1797::census::Census::default());
+                } else if done < from {
+                    chunk = chunk.min(from - done);
+                }
+            }
             if sampling {
                 chunk = chunk.min(next_sample - done);
             }
@@ -1333,6 +1352,9 @@ fn boot(args: &[String]) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(" ")
     );
+    if let Some(c) = &m.census {
+        print_census(c, o.census.unwrap_or(0), &m.peripherals);
+    }
     println!("  peripheral addresses touched: {}", m.peripherals.len());
     let sorted: std::collections::BTreeMap<_, _> = m.peripherals.iter().collect();
     let (lo, hi, cap) = o
@@ -1737,4 +1759,150 @@ fn aot_bisect(o: &Opts, lib: &str, log: &[u64], n: u64) -> Result<String, String
         a.cpu.pc, a.cpu.psw, a.cpu.d, a.cpu.a
     ));
     Ok(out)
+}
+
+/// Peripheral modules of segment 15, from the TC1797 User's Manual V1.1, Table 8-3
+/// (SPB address map of segment 15, PDF pp. 562-566).
+const PERIPH_MODULES: &[(u32, u32, &str)] = &[
+    (0xf0000100, 0xf00001ff, "SBCU"),
+    (0xf0000200, 0xf00002ff, "STM"),
+    (0xf0000400, 0xf00004ff, "On-Chip Debug Support (Cerberus)"),
+    (0xf0000500, 0xf00006ff, "SCU"),
+    (0xf0000800, 0xf00008ff, "MSC0"),
+    (0xf0000900, 0xf00009ff, "MSC1"),
+    (0xf0000a00, 0xf0000aff, "ASC0"),
+    (0xf0000b00, 0xf0000bff, "ASC1"),
+    (0xf0000c00, 0xf0000cff, "Port 0"),
+    (0xf0000d00, 0xf0000dff, "Port 1"),
+    (0xf0000e00, 0xf0000eff, "Port 2"),
+    (0xf0000f00, 0xf0000fff, "Port 3"),
+    (0xf0001000, 0xf00010ff, "Port 4"),
+    (0xf0001100, 0xf00011ff, "Port 5"),
+    (0xf0001200, 0xf00012ff, "Port 6"),
+    (0xf0001300, 0xf00013ff, "Port 7"),
+    (0xf0001400, 0xf00014ff, "Port 8"),
+    (0xf0001500, 0xf00015ff, "Port 9"),
+    (0xf0001600, 0xf00016ff, "Port 10"),
+    (0xf0001700, 0xf00017ff, "Port 11"),
+    (0xf0001800, 0xf0001fff, "GPTA0"),
+    (0xf0002000, 0xf00027ff, "GPTA1"),
+    (0xf0002800, 0xf0002fff, "LTCA2"),
+    (0xf0003c00, 0xf0003eff, "DMA"),
+    (0xf0004000, 0xf0007fff, "CAN"),
+    (
+        0xf0010000,
+        0xf0017fff,
+        "FlexRayTM Protocol Controller (E-Ray)",
+    ),
+    (0xf0043f00, 0xf0043fff, "PCP Registers"),
+    (0xf0050000, 0xf0053fff, "PRAM"),
+    (0xf0060000, 0xf0067fff, "CMEM"),
+    (0xf0100100, 0xf01001ff, "SSC0"),
+    (0xf0100200, 0xf01002ff, "SSC1"),
+    (0xf0100400, 0xf01005ff, "FADC"),
+    (0xf0101000, 0xf01013ff, "ADC0"),
+    (0xf0101400, 0xf01017ff, "ADC1"),
+    (0xf0101800, 0xf0101bff, "ADC2"),
+    (0xf010c000, 0xf010c0ff, "MLI0"),
+    (0xf010c100, 0xf010c1ff, "MLI1"),
+    (0xf010c200, 0xf010c2ff, "MCHK"),
+    (0xf01e0000, 0xf01e7fff, "MLI0 Small Transfer Windows"),
+    (0xf01e8000, 0xf01effff, "MLI1 Small Transfer Windows"),
+    (0xf0240000, 0xf027ffff, "MLI1 Large Transfer Windows"),
+    (0xf0300000, 0xf03000ff, "Port 12"),
+    (0xf0300100, 0xf03001ff, "Port 13"),
+    (0xf0300200, 0xf03002ff, "Port 14"),
+    (0xf0300300, 0xf03003ff, "Port 15"),
+    (0xf0300400, 0xf03004ff, "Port 16"),
+];
+
+/// `MODULE+offset` for a peripheral address, or the bare address.
+fn periph_name(a: u32) -> String {
+    PERIPH_MODULES
+        .iter()
+        .find(|(lo, hi, _)| (*lo..=*hi).contains(&a))
+        .map_or_else(
+            || format!("{a:#010x}"),
+            |(lo, _, n)| format!("{n}+{:#x}", a - lo),
+        )
+}
+
+/// A PC as the census records it: TriCore address, or PCP channel and PC.
+fn census_pc(pc: u32) -> String {
+    if pc & 0xff00_0000 == tc1797::PCP_PC_TAG {
+        format!("pcp{}:{:#06x}", (pc >> 16) & 0xff, pc & 0xffff)
+    } else {
+        format!("{pc:#010x}")
+    }
+}
+
+/// The census of `--census FROM`: per module, then the registers the firmware reads at
+/// run time that never change and that it never writes (a status nobody drives), then
+/// the ones it polls that do change.
+fn print_census(
+    c: &tc1797::census::Census,
+    from: u64,
+    since_boot: &tc1797::periph::AddrMap<tc1797::Access>,
+) {
+    // Written at any time since boot (configuration set up at init counts as written).
+    let written = |a: u32| (0..4).any(|k| since_boot.get(&(a + k)).is_some_and(|x| x.writes > 0));
+    let regs = c.registers();
+    println!(
+        "  census of peripheral accesses from instruction {from}: {} register(s)",
+        regs.len()
+    );
+    let mut by_mod: std::collections::BTreeMap<String, (usize, u64, u64)> =
+        std::collections::BTreeMap::new();
+    for r in &regs {
+        let m = periph_name(r.addr);
+        let m = m.split('+').next().unwrap_or("").to_string();
+        let e = by_mod.entry(m).or_default();
+        e.0 += 1;
+        e.1 += r.reads;
+        e.2 += r.writes;
+    }
+    println!("    by module (registers, reads, writes):");
+    for (m, (n, rd, wr)) in &by_mod {
+        println!("      {m:<40} {n:>4} {rd:>12} {wr:>10}");
+    }
+    let pcs = |r: &tc1797::census::RegisterUse| {
+        let mut v: Vec<(&u32, &u64)> = r.pcs.iter().collect();
+        v.sort_by_key(|e| std::cmp::Reverse(*e.1));
+        v.iter()
+            .take(3)
+            .map(|(pc, n)| format!("{}x{n}", census_pc(**pc)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut still: Vec<&tc1797::census::RegisterUse> = regs
+        .iter()
+        .filter(|r| r.reads > 0 && r.constant && !written(r.addr))
+        .collect();
+    still.sort_by_key(|r| std::cmp::Reverse(r.reads));
+    println!(
+        "    read, constant, never written by the firmware (status nobody drives?): {}",
+        still.len()
+    );
+    for r in still.iter().take(40) {
+        println!(
+            "      {:<26} r{:<10} = {:#010x}  {}",
+            periph_name(r.addr),
+            r.reads,
+            r.value,
+            pcs(r)
+        );
+    }
+    let mut polled: Vec<&tc1797::census::RegisterUse> =
+        regs.iter().filter(|r| r.reads > 0 && !r.constant).collect();
+    polled.sort_by_key(|r| std::cmp::Reverse(r.reads));
+    println!("    read and changing: {}", polled.len());
+    for r in polled.iter().take(20) {
+        println!(
+            "      {:<26} r{:<10} w{:<8} {}",
+            periph_name(r.addr),
+            r.reads,
+            r.writes,
+            pcs(r)
+        );
+    }
 }

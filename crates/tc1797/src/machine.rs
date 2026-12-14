@@ -86,6 +86,8 @@ pub struct Machine {
     pub watch: Option<u32>,
     /// RAM reads to record ([`Machine::trace_reads`]): canonical byte addresses read.
     pub read_trace: Option<std::collections::BTreeMap<u32, u8>>,
+    /// Census of peripheral accesses, while `Some` ([`crate::census`]).
+    pub census: Option<crate::census::Census>,
     /// Writes seen to the watched word: (pc, byte address, value), the last 1024.
     pub watch_hits: Vec<(u32, u32, u8)>,
     /// PC of the instruction being executed (for the watchpoint).
@@ -259,6 +261,7 @@ impl Machine {
             pcp_sources: BTreeMap::new(),
             watch: None,
             read_trace: None,
+            census: None,
             watch_hits: Vec::new(),
             cur_pc: 0,
             since_enable: u8::MAX,
@@ -1105,6 +1108,9 @@ impl Machine {
             self.peripherals.entry(a).or_default().reads += 1;
             let v = self.regs.read(a);
             self.regs.adc_after_read(a);
+            if let Some(c) = &mut self.census {
+                c.read(a, v, self.cur_pc);
+            }
             return v;
         }
         self.unmapped.entry(a).or_default().reads += 1;
@@ -1167,6 +1173,9 @@ impl Machine {
         let a = map::canonical(addr);
         if map::is_peripheral(a) {
             self.peripherals.entry(a).or_default().writes += 1;
+            if let Some(c) = &mut self.census {
+                c.write(a, value, self.cur_pc);
+            }
             self.regs.write(a, value);
             if !self.regs.dma.queue.is_empty() {
                 self.dma_service();

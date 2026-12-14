@@ -294,6 +294,24 @@ pub const SSC_TRACE: usize = 8192;
 
 /// STM base address. `[CIT]` §14 STM register table (PDF p. 1132).
 pub const STM_BASE: u32 = 0xF000_0200;
+/// Memory checker input and result registers. `[CIT]` §11.5.2, Table 11-19 (PDF p. 971).
+pub const MCHK_IR: u32 = 0xF010_C210;
+/// See [`MCHK_IR`].
+pub const MCHK_RR: u32 = 0xF010_C214;
+/// The taps of the memory checker: the result bits the figure ANDs with g0..g26 (bit 31
+/// is g0, bit 5 is g26), i.e. the Ethernet polynomial bit-reversed.
+const MCHK_TAPS: u32 = 0xEDB8_8320;
+
+/// One memory-checker step: the result shifts up by one, bit 0 takes the parity of the
+/// tapped result bits, and the input is XORed in. `[CIT]` §11.5.1 and Figure 11-32 (PDF
+/// pp. 969-970): every result bit `i` is `IR[i] ^ RR[i-1]`, bit 0 gets the XOR of the
+/// result bits ANDed with the polynomial. `[SUP]`: the direction of the shift is read off
+/// the figure (the taps then form 0xEDB88320, which is what makes it consistent).
+#[must_use]
+pub fn mchk_step(rr: u32, input: u32) -> u32 {
+    let fb = (rr & MCHK_TAPS).count_ones() & 1;
+    ((rr << 1) | fb) ^ input
+}
 
 /// STM register offsets.
 pub mod stm {
@@ -927,7 +945,8 @@ impl Regs {
                 return Some(0);
             }
         }
-        if reg == STM_BASE + stm::ISRR {
+        if reg == STM_BASE + stm::ISRR || reg == MCHK_IR {
+            // MCHK_IR is write-only: it reads 0 (§11.5.2, PDF p. 973).
             return Some(0);
         }
         if a == PCP_REGS + pcp_reg::CS {
@@ -1014,6 +1033,18 @@ impl Regs {
             return;
         }
         if Self::is_dma(a) && self.dma_write(a, value) {
+            return;
+        }
+        if (MCHK_IR..MCHK_IR + 4).contains(&a) {
+            // `[SUP]`: the bus hands a word write over byte by byte, low byte first; the
+            // step runs on the high byte, with the whole word. The firmware writes words.
+            self.latch.insert(a, value);
+            if a == MCHK_IR + 3 {
+                let rr = mchk_step(self.word_u32(MCHK_RR), self.word_u32(MCHK_IR));
+                for (k, b) in rr.to_le_bytes().into_iter().enumerate() {
+                    self.latch.insert(MCHK_RR + k as u32, b);
+                }
+            }
             return;
         }
         if self.msc_write(a, value) || self.stm_write(a, value) {
@@ -1125,5 +1156,37 @@ mod tests {
             );
             assert_eq!(a.addr & 3, 0, "{}", a.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod mchk_tests {
+    use super::*;
+
+    #[test]
+    fn memory_checker_shifts_in_the_tapped_parity_and_the_input() {
+        // Zero in, zero state: stays zero.
+        assert_eq!(mchk_step(0, 0), 0);
+        // The input lands as is on a zero state.
+        assert_eq!(mchk_step(0, 0x1234_5678), 0x1234_5678);
+        // Bit 31 is a tap: shifting it out feeds a 1 into bit 0.
+        assert_eq!(mchk_step(0x8000_0000, 0), 1);
+        // Bit 4 is not a tap, bit 5 is.
+        assert_eq!(mchk_step(0x10, 0), 0x20);
+        assert_eq!(mchk_step(0x20, 0), 0x41);
+    }
+
+    #[test]
+    fn word_writes_to_the_input_register_update_the_result() {
+        let mut r = Regs::default();
+        for (k, b) in 0xFFFF_FFFFu32.to_le_bytes().into_iter().enumerate() {
+            r.write(MCHK_RR + k as u32, b);
+        }
+        for (k, b) in 0x0000_0001u32.to_le_bytes().into_iter().enumerate() {
+            r.write(MCHK_IR + k as u32, b);
+        }
+        let rr = u32::from_le_bytes([0, 1, 2, 3].map(|k| r.read(MCHK_RR + k)));
+        assert_eq!(rr, mchk_step(0xFFFF_FFFF, 1));
+        assert_eq!(r.read(MCHK_IR), 0);
     }
 }
