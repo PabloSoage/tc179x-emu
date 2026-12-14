@@ -44,6 +44,14 @@
 //!   in bits 0..3, `11` healthy, `00` short to ground, `01` and `10` the other faults; bits
 //!   4 and 5 set when healthy ([`OUTPUTS`], [`MonitoringModule::outputs`]; `[SUP]`, read
 //!   off the firmware's checks).
+//! - It owns the shut-off line (WDA) that disables the injector power stages: active
+//!   while its error counter is at [`WDA_ON`] or above, so after power-up (the counter
+//!   starts at [`ERR_CNT_START`]) until the function computer's right answers bring it
+//!   down, and again when the firmware answers wrong on purpose for its shut-off path
+//!   test. The same reply that carries terminal 15 reads the line back in bit 1, set
+//!   while the line is released; the firmware's `OCWDA` monitor sees it drop at
+//!   power-up and wants it back soon after (`DFC_OCWDACom` otherwise). `[SUP]`: the
+//!   threshold fits the test's waits (counter 5 or more, then below 4).
 //! - [`MonitoringModule::set_reply`] overrides the reply to a command, for exploring the
 //!   rest of the protocol.
 
@@ -71,6 +79,9 @@ pub const RESP_TIME_VALUE: u16 = 1;
 /// Command whose reply carries terminal 15 in bit 0 (`[SUP]`: inferred from where the
 /// firmware reads it, see the module notes).
 pub const T15: u8 = 0x18;
+
+/// Error counter at and above which the shut-off line (WDA) is active (`[SUP]`).
+pub const WDA_ON: u8 = 4;
 
 /// Command whose reply carries the sensor-supply status: two bits per rail in bits 0..5
 /// (`[SUP]`: from the checks of the firmware's `Cy320` driver, which wants both bits of
@@ -142,6 +153,12 @@ impl MonitoringModule {
         self.replies[usize::from(cmd & 0x7f)] = Some(STATUS_OK | (low & 0x1ff));
     }
 
+    /// Is the shut-off line (WDA) active, cutting the injector power stages?
+    #[must_use]
+    pub fn wda(&self) -> bool {
+        self.err_cnt >= WDA_ON
+    }
+
     /// The chip's table of right answers, by question.
     pub fn set_answers(&mut self, table: [u32; 16]) {
         self.answers = Some(table);
@@ -198,7 +215,7 @@ impl SscDevice for MonitoringModule {
                     .t15_line
                     .as_ref()
                     .map_or(self.t15, |l| l.load(std::sync::atomic::Ordering::Relaxed));
-                IDLE | u16::from(on)
+                IDLE | u16::from(!self.wda()) << 1 | u16::from(on)
             }
             (None, OUTPUTS) => {
                 IDLE | 0x30 | u16::from(self.outputs[0] & 3) | u16::from(self.outputs[1] & 3) << 2
@@ -241,6 +258,20 @@ mod tests {
         m.set_reply(0x60, 0x1F);
         m.exchange(0x4000, 0xC000);
         assert_eq!(m.exchange(0x4000, 0xC600), STATUS_OK | 0x1F);
+    }
+
+    #[test]
+    fn terminal_15_reply_reads_back_the_shut_off_line() {
+        let mut m = MonitoringModule::new(0x4000);
+        let rx = |m: &mut MonitoringModule| {
+            m.exchange(0x4000, 0x3000);
+            m.exchange(0x4000, 0xC800) & 3
+        };
+        assert_eq!(rx(&mut m), 1, "after power-up the line cuts");
+        m.err_cnt = WDA_ON - 1;
+        assert_eq!(rx(&mut m), 3, "released");
+        m.t15 = false;
+        assert_eq!(rx(&mut m), 2);
     }
 
     #[test]
