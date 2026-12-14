@@ -20,6 +20,7 @@ use tricore::{Cpu, FlatMem, csfr};
 
 /// Instructions between re-pins of `--hold` bytes when not sampling. Small enough that the
 /// firmware cannot run far on an unheld value, large enough not to slow the run.
+mod gui;
 mod rig;
 
 const HOLD_WINDOW: u64 = 50_000;
@@ -41,6 +42,10 @@ fn main() -> ExitCode {
         Some("obd") => obd(rest),
         Some("serve") => serve(rest),
         Some("sm3") => sm3(rest),
+        Some("gui") => opts(rest).and_then(|o| {
+            no_args(&o)?;
+            gui::main(o)
+        }),
         Some("a2l") => a2l_find(rest),
         Some("aot-compile") => aot_compile(rest),
         Some("aot-verify") => aot_verify(rest),
@@ -62,6 +67,7 @@ fn main() -> ExitCode {
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
+  tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]
   tc179x aot-compile <boot options> --out LIBRARY [--warmup-steps N]

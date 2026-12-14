@@ -116,6 +116,14 @@ peripheral address the firmware touched. Options: `--profile` (hottest code bloc
 firmware's variables by name; `--req HEX` sends UDS requests after the run and
 `--req-reads FILE` lists the RAM each answer read.
 
+### Watching it run
+
+`tc179x gui <boot options>` boots for `--steps` and opens a window on the running ECU,
+paused: run, pause and single-step it, at full speed or following the wall clock; the
+CPU registers, the firmware's variables by name (`--a2l FILE --show NAME ...`), the
+engine model, the CAN bus, memory, an ELM327 console on the bus, and sliders for the ADC
+inputs given with `--adc`.
+
 ### Talking to the emulated ECU
 
 ```sh

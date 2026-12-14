@@ -56,6 +56,13 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// The engine model, when the run has one.
+    pub fn engine(&self) -> Option<&engine::Engine> {
+        self.eng.as_ref().map(|(e, _)| e)
+    }
+}
+
 impl Ecu for Rig {
     fn advance(&mut self, steps: u64) -> Result<(), String> {
         let mut left = steps;
