@@ -5,6 +5,16 @@
 //! The transport is the ordinary normal-addressing form with 8-byte padded frames:
 //! single frames, first + consecutive frames with flow control both ways. Timing is in
 //! emulated instructions, since the firmware only advances when the core is stepped.
+//!
+//! For diagnostic apps there is an ELM327 ([`elm`], served over TCP by [`server`]) and a
+//! Scanmatik SM3 as opendash talks to it ([`sm3`]), both on a bus link that runs the ECU
+//! in virtual or real time ([`link`]).
+
+pub mod elm;
+pub mod isotp;
+pub mod link;
+pub mod server;
+pub mod sm3;
 
 use tc1797::can::Frame;
 

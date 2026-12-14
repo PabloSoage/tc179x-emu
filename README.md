@@ -116,6 +116,26 @@ peripheral address the firmware touched. Options: `--profile` (hottest code bloc
 firmware's variables by name; `--req HEX` sends UDS requests after the run and
 `--req-reads FILE` lists the RAM each answer read.
 
+### Talking to the emulated ECU
+
+```sh
+# ELM327 lines in virtual time (deterministic, no wall clock); @wait=MS lets it run:
+tc179x obd --flash your.hex --steps 200000000 0100 ATSH7E0 22F189 1003 @wait=50 3E00
+
+# An ELM327 on 127.0.0.1:35000 for diagnostic apps, with the ECU in real time:
+tc179x serve --flash your.hex [--port N] [--flat-out]
+
+# A Scanmatik SM3 as opendash talks to it (port 777 on all interfaces):
+tc179x sm3 --flash your.hex [--bind ADDR] [--port N]
+```
+
+All three take the `boot` options (bench inputs, engine model, `--hold`, `--can-rx`), boot
+for `--steps` first and put the tool on MultiCAN node 0 (`--node N` for another). The SM3
+pushes the ECU's periodic frames as the adapter does and carries diagnostics; set
+opendash's adapter address to this machine. Real time is 180 M instructions per second;
+a stderr line every ten seconds says how close the run keeps to it (about 0.9 with the
+JIT on a Ryzen 9 9950X3D).
+
 ## Layout
 
 | Path | What |
@@ -124,7 +144,7 @@ firmware's variables by name; `--req HEX` sends UDS requests after the run and
 | `crates/pcp/` | PCP2 peripheral control processor: channel programs, contexts in PRAM, instruction set |
 | `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, peripherals, Intel HEX loader, start-up entry |
 | `crates/board/` | The EDC17CP44 board (placeholder) |
-| `crates/bridge/` | CAN port, ISO-TP transport and a UDS client |
+| `crates/bridge/` | CAN port, ISO-TP transport, a UDS client, an ELM327 and a Scanmatik SM3, in virtual or real time |
 | `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, EGR valve |
 | `crates/a2l/` | Reader for ASAM MCD-2 MC (A2L) files: measurements and their conversions |
 | `crates/session/` | Drives the ECU and records a boot trace |

@@ -20,6 +20,8 @@ use tricore::{Cpu, FlatMem, csfr};
 
 /// Instructions between re-pins of `--hold` bytes when not sampling. Small enough that the
 /// firmware cannot run far on an unheld value, large enough not to slow the run.
+mod rig;
+
 const HOLD_WINDOW: u64 = 50_000;
 
 fn main() -> ExitCode {
@@ -36,6 +38,9 @@ fn main() -> ExitCode {
         Some("hex2bin") => hex2bin(rest),
         Some("boot") => boot(rest),
         Some("uds") => uds(rest),
+        Some("obd") => obd(rest),
+        Some("serve") => serve(rest),
+        Some("sm3") => sm3(rest),
         Some("a2l") => a2l_find(rest),
         Some("aot-compile") => aot_compile(rest),
         Some("aot-verify") => aot_verify(rest),
@@ -54,6 +59,9 @@ fn main() -> ExitCode {
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
               [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+  tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
+  tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
+  tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
   tc179x a2l  --a2l FILE --show TEXT
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]
   tc179x aot-compile <boot options> --out LIBRARY [--warmup-steps N]
@@ -117,7 +125,18 @@ fn selftest() -> Result<(), String> {
     }
 }
 
-struct Opts {
+#[derive(Clone)]
+pub(crate) struct Opts {
+    /// MultiCAN node the diagnostic links are on.
+    node: u8,
+    /// TCP port for `serve` / `sm3`.
+    port: Option<u16>,
+    /// Address `sm3` listens on.
+    bind: String,
+    /// Run the ECU as fast as it goes instead of in real time.
+    flat_out: bool,
+    /// Arguments that are not options (ELM327 lines for `obd`).
+    args: Vec<String>,
     flash: Option<String>,
     entry: Option<u32>,
     steps: u64,
@@ -226,6 +245,11 @@ fn parse_u32(s: &str) -> Result<u32, String> {
 
 fn opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
+        node: 0,
+        port: None,
+        bind: "0.0.0.0".into(),
+        flat_out: false,
+        args: Vec::new(),
         flash: None,
         entry: None,
         steps: 1_000_000,
@@ -573,6 +597,21 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 let (a, b) = v.split_once("..").ok_or("--erase takes START..END")?;
                 o.erase.push((parse_u32(a)?, parse_u32(b)?));
             }
+            "--node" => {
+                let v = it.next().ok_or("--node needs 0-3")?;
+                o.node = v
+                    .parse()
+                    .ok()
+                    .filter(|&n: &u8| n < 4)
+                    .ok_or("--node needs 0-3")?;
+            }
+            "--port" => {
+                let v = it.next().ok_or("--port needs a value")?;
+                o.port = Some(v.parse().map_err(|_| format!("bad --port {v:?}"))?);
+            }
+            "--bind" => o.bind = it.next().ok_or("--bind needs an address")?.clone(),
+            "--flat-out" => o.flat_out = true,
+            other if !other.starts_with("--") => o.args.push(other.to_string()),
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
@@ -697,7 +736,7 @@ const PSIC_SELECT: u16 = 0x0100;
 /// Slave select of the monitoring module on SSC1.
 const MM_SELECT: u16 = 0x4000;
 
-fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
+pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     let path = o
         .flash
         .clone()
@@ -813,7 +852,7 @@ fn uds(args: &[String]) -> Result<(), String> {
 /// An engine quantity on an ADC input, or as a square wave on a GPTA input line: the
 /// sensor's curve as (physical, volts or Hz) points.
 #[derive(Clone, Debug)]
-struct EngineSensor {
+pub(crate) struct EngineSensor {
     quantity: String,
     /// ADC kernel, or GPTA unit when `freq`.
     kernel: usize,
@@ -898,7 +937,7 @@ const F_CPU: f64 = 180.0e6;
 
 /// Bring the engine model up to the machine's clock: friction and load between the
 /// injections, each injection's work when its pulse ended; then set the wheel's speed.
-fn step_engine(
+pub(crate) fn step_engine(
     m: &mut Machine,
     e: &mut engine::Engine,
     at: &mut u64,
@@ -990,6 +1029,7 @@ fn send_requests(m: &mut Machine, reqs: &[Vec<u8>], reads: Option<&str>) -> Resu
 
 fn boot(args: &[String]) -> Result<(), String> {
     let o = opts(args)?;
+    no_args(&o)?;
     let (mut m, path, img_len, entry) = machine(&o)?;
     println!("boot: {path} ({img_len} bytes of flash), entry {entry:#010x}");
     let a2l = load_a2l(&o)?;
@@ -1992,4 +2032,128 @@ fn parse_mli_adc(v: &str) -> Result<(usize, board::extadc::Config), String> {
         return Err(bad("base=ADDR is required"));
     }
     Ok((m, cfg))
+}
+
+fn no_args(o: &Opts) -> Result<(), String> {
+    match o.args.first() {
+        Some(a) => Err(format!("unexpected argument {a:?}")),
+        None => Ok(()),
+    }
+}
+
+/// Boot for `--steps`, then put each ELM327 line to an emulated adapter on the bus, in
+/// virtual time, and print the answers. `@wait=MS` lets the ECU run between lines;
+/// `@peek=ADDR` prints a byte of memory.
+fn obd(args: &[String]) -> Result<(), String> {
+    use bridge::link::{CanLink, VirtualLink};
+    let o = opts(args)?;
+    if o.args.is_empty() {
+        return Err("obd needs at least one ELM327 line, like 0100 or ATSH7E0".into());
+    }
+    let mut r = rig::Rig::new(&o)?;
+    let mut link = VirtualLink::new(&mut r);
+    let mut elm = bridge::elm::Elm327::new();
+    elm.echo = false;
+    for a in &o.args {
+        if let Some(ms) = a.strip_prefix("@wait=") {
+            let ms: u64 = ms.parse().map_err(|_| format!("bad {a}"))?;
+            let end = link.now_us() + ms * 1000;
+            while link.now_us() < end && link.stopped.is_none() {
+                let left = end - link.now_us();
+                let _ = link.recv(left);
+            }
+            println!("{a}");
+            continue;
+        }
+        if let Some(addr) = a.strip_prefix("@peek=") {
+            let addr = parse_u32(addr)?;
+            match link.ecu.m.peek(addr) {
+                Some(b) => println!("{a}\n    {b:02X}"),
+                None => println!("{a}\n    --"),
+            }
+            continue;
+        }
+        let answer = elm.line(a, &mut link);
+        println!("> {a}");
+        for l in answer
+            .trim_end_matches('>')
+            .split(['\r', '\n'])
+            .filter(|l| !l.is_empty())
+        {
+            println!("  {l}");
+        }
+        if let Some(e) = &link.stopped {
+            return Err(format!("ECU stopped: {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// Prints, every ten seconds, how the emulation keeps up with the wall clock.
+fn report_speed(ecu: &bridge::link::RealTimeEcu) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (stats, stopped) = (ecu.stats.clone(), ecu.stopped.clone());
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            if let Some(e) = stopped.lock().ok().and_then(|s| s.clone()) {
+                eprintln!("ECU stopped: {e}");
+                return;
+            }
+            let c = stats.cycles.load(Relaxed) as f64;
+            let w = stats.wall_us.load(Relaxed) as f64;
+            let lag = stats.worst_lag_us.load(Relaxed);
+            if w > 0.0 {
+                eprintln!(
+                    "real-time factor {:.2}, worst lag {:.1} ms",
+                    c / bridge::link::CYCLES_PER_US as f64 / w,
+                    lag as f64 / 1000.0
+                );
+            }
+        }
+    });
+}
+
+/// Runs the rig in its own thread, paced to the wall clock unless `--flat-out`.
+fn spawn_rig(o: &Opts, paced: bool) -> bridge::link::RealTimeEcu {
+    let o2 = o.clone();
+    let ecu = bridge::link::RealTimeEcu::spawn(move || rig::Rig::new(&o2), paced);
+    report_speed(&ecu);
+    ecu
+}
+
+/// An ELM327 on 127.0.0.1 for diagnostic apps, on the ECU running in real time.
+fn serve(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    no_args(&o)?;
+    o.flash.as_ref().ok_or("--flash <image> is required")?;
+    let port = o.port.unwrap_or(35000);
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| format!("port {port}: {e}"))?;
+    eprintln!(
+        "ELM327 on 127.0.0.1:{port}; ECU running {}",
+        if o.flat_out {
+            "flat out"
+        } else {
+            "in real time"
+        }
+    );
+    let mut ecu = spawn_rig(&o, !o.flat_out);
+    bridge::server::serve(listener, &mut ecu, &mut |s| eprintln!("{s}")).map_err(|e| e.to_string())
+}
+
+/// A Scanmatik SM3 as opendash talks to it, on the ECU running in real time.
+fn sm3(args: &[String]) -> Result<(), String> {
+    let o = opts(args)?;
+    no_args(&o)?;
+    o.flash.as_ref().ok_or("--flash <image> is required")?;
+    let port = o.port.unwrap_or(777);
+    let listener = std::net::TcpListener::bind((o.bind.as_str(), port))
+        .map_err(|e| format!("{}:{port}: {e}", o.bind))?;
+    eprintln!(
+        "emulated SM3 on {}:{port}; point opendash's adapter address here",
+        o.bind
+    );
+    let mut ecu = spawn_rig(&o, !o.flat_out);
+    bridge::sm3::serve(listener, &mut ecu, &mut |s| eprintln!("{s}")).map_err(|e| e.to_string())
 }

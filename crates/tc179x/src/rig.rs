@@ -1,0 +1,96 @@
+//! The bench around the machine for the diagnostic links: `--hold` bytes, frames from
+//! other bus nodes and the engine model, advanced together the way `boot` does in its
+//! windowed loop, behind [`bridge::link::Ecu`].
+
+use crate::{EngineSensor, HOLD_WINDOW, Opts, step_engine};
+use bridge::link::{Ecu, Frame, advance_machine};
+use tc1797::Machine;
+
+/// The machine and what drives its inputs.
+pub struct Rig {
+    /// The machine.
+    pub m: Machine,
+    /// MultiCAN node the diagnostic tool is on.
+    pub node: u8,
+    hold: Vec<(u32, u8)>,
+    can_rx: Vec<(tc1797::can::Frame, u64)>,
+    can_next: Vec<u64>,
+    eng: Option<(engine::Engine, u64)>,
+    sensors: Vec<EngineSensor>,
+    egr: Option<[usize; 2]>,
+    ring: Vec<u32>,
+    head: usize,
+}
+
+impl Rig {
+    /// The rig `o` describes, booted for `--steps` instructions.
+    pub fn new(o: &Opts) -> Result<Self, String> {
+        let (mut m, _, _, _) = crate::machine(o)?;
+        let eng = if o.engine.is_empty() {
+            None
+        } else {
+            for &(u, k) in &o.engine {
+                m.add_probe(tc1797::gpta_io::Probe::new((u, k), true));
+            }
+            let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
+            Some((engine::Engine::new(o.engine_params, rpm), m.cycles()))
+        };
+        let egr = o
+            .engine_egr
+            .map(|legs| legs.map(|(u, line)| m.add_meter(u, line)));
+        let can_next = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
+        let mut r = Self {
+            m,
+            node: o.node,
+            hold: o.hold.clone(),
+            can_rx: o.can_rx.clone(),
+            can_next,
+            eng,
+            sensors: o.engine_sensors.clone(),
+            egr,
+            ring: vec![0; 64],
+            head: 0,
+        };
+        r.advance(o.steps)?;
+        Ok(r)
+    }
+}
+
+impl Ecu for Rig {
+    fn advance(&mut self, steps: u64) -> Result<(), String> {
+        let mut left = steps;
+        while left > 0 {
+            for &(a, b) in &self.hold {
+                self.m.poke_ram(tc1797::map::canonical(a), b);
+            }
+            let chunk = left.min(HOLD_WINDOW);
+            advance_machine(&mut self.m, chunk, &mut self.ring, &mut self.head)?;
+            left -= chunk;
+            for ((f, period), next) in self.can_rx.iter().zip(self.can_next.iter_mut()) {
+                while self.m.cycles() >= *next {
+                    self.m.can_receive(f);
+                    *next += period;
+                }
+            }
+            if let Some((e, at)) = &mut self.eng {
+                step_engine(&mut self.m, e, at, &self.sensors, self.egr);
+            }
+        }
+        Ok(())
+    }
+    fn cycles(&self) -> u64 {
+        self.m.cycles()
+    }
+    fn deliver(&mut self, f: &Frame) {
+        self.m.can_receive(&f.to_node(self.node));
+    }
+    fn take_sent(&mut self) -> Vec<Frame> {
+        let node = self.node;
+        self.m
+            .can_outbox()
+            .iter()
+            .filter(|f| f.node == node)
+            .map(Frame::from_node)
+            .collect()
+    }
+}
