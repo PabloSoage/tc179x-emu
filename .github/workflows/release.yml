@@ -1,0 +1,94 @@
+# On a version tag (v0.1.0-beta, ...): builds the Windows programs (the command line with
+# its window, and the J2534 DLL for 32- and 64-bit tools), checks that they carry their C
+# runtime (.cargo/config.toml), builds the Linux command line, and puts both on a draft
+# release of that tag. Run by hand instead (workflow_dispatch), it builds and checks the
+# same and keeps the archives as the run's artifacts. No firmware goes into any of them.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          cargo build --release -p tc179x -p j2534
+          cargo build --release -p j2534 --target i686-pc-windows-msvc
+      - name: Check they need no Visual C++ runtime
+        shell: pwsh
+        run: |
+          foreach ($f in 'target/release/tc179x.exe', 'target/release/tc179x_j2534.dll',
+                         'target/i686-pc-windows-msvc/release/tc179x_j2534.dll') {
+            if (Select-String -Path $f -Pattern 'VCRUNTIME140.dll' -SimpleMatch -Quiet) {
+              throw "$f imports VCRUNTIME140.dll: the C runtime is not linked in"
+            }
+          }
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "tc179x-${{ github.ref_name }}-windows-x86_64" -replace '/', '-'
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/release/tc179x.exe, LICENSE, README.md, crates/j2534/register.ps1 $name
+          Copy-Item target/release/tc179x_j2534.dll "$name/tc179x_j2534_x64.dll"
+          Copy-Item target/i686-pc-windows-msvc/release/tc179x_j2534.dll "$name/tc179x_j2534_x86.dll"
+          Compress-Archive $name "$name.zip"
+      - name: Keep the zip (run by hand)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: ./*.zip
+      - name: Draft release
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" ./*.zip --clobber
+          else
+            gh release create "$tag" ./*.zip --draft --title "$tag" --generate-notes
+          fi
+
+  linux:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p tc179x
+      - name: Package
+        run: |
+          name="tc179x-${GITHUB_REF_NAME//\//-}-linux-x86_64"
+          mkdir "$name"
+          cp target/release/tc179x LICENSE README.md "$name"
+          tar czf "$name.tar.gz" "$name"
+      - name: Keep the archive (run by hand)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: ./*.tar.gz
+      - name: Add to the draft release
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" ./*.tar.gz --clobber

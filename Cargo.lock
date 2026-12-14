@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a2l"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "accesskit"
@@ -185,14 +185,14 @@ dependencies = [
 
 [[package]]
 name = "board"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "tc1797",
 ]
 
 [[package]]
 name = "bridge"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "tc1797",
  "tricore",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "epaint"
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "j2534"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bridge",
 ]
@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "pcp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "tricore",
 ]
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "session"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bridge",
  "tc1797",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "tc1797"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pcp",
  "tricore",
@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "tc179x"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "a2l",
  "board",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "tc179x-aot"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "pcp",
  "tc1797",
@@ -2471,11 +2471,11 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tricore"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "tricore-jit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "tricore",
 ]

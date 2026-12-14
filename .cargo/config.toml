@@ -1,0 +1,7 @@
+# The Windows builds carry the C runtime inside them, so tc179x.exe and the J2534 DLLs run
+# on a PC without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
