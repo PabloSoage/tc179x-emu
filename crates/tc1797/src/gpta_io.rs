@@ -897,6 +897,11 @@ impl Regs {
 
     /// Microticks the PLL has emitted up to f_GPTA tick `t`.
     pub(crate) fn pll_emitted(&self, u: usize, t: u64) -> u64 {
+        if let Some((cu, n)) = self.gpta.pll_cursor {
+            if cu == u {
+                return n;
+            }
+        }
         let p = self.gpta.units[u].io.pll;
         if !p.running || p.len == 0 {
             return p.before;

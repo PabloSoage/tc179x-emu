@@ -464,6 +464,11 @@ pub struct Gpta {
     pub ltc_trace_cap: usize,
     /// Cells (unit, cell) the trace keeps; empty keeps them all.
     pub ltc_trace_only: Vec<(u8, u8)>,
+    /// While the effects of one pulse of a chain counting microticks are worked out: that
+    /// PLL (unit) and the microtick the pulse is. Everything that reads the microtick
+    /// count meanwhile (a GTC capturing GT1, a capture event resetting a timer) sees the
+    /// instant of the pulse, not the end of the batch `gpta_tick` is catching up on.
+    pub(crate) pll_cursor: Option<(usize, u64)>,
 }
 
 impl Default for Gpta {
@@ -486,6 +491,7 @@ impl Default for Gpta {
             ltc_trace: std::collections::VecDeque::new(),
             ltc_trace_cap: 0,
             ltc_trace_only: Vec::new(),
+            pll_cursor: None,
         }
     }
 }
@@ -733,8 +739,20 @@ impl Regs {
                     for k in (0..CELLS).filter(|k| new >> k & 1 != 0) {
                         self.set_srr(BASES[u] + 0x7FC - 4 * (22 + k as u32 / 4), true);
                     }
-                    for (k, v) in changes {
-                        self.gpta_output(u, k, v);
+                    if !changes.is_empty() {
+                        // The outputs act at this pulse: store the chain where it is, let
+                        // what they trigger (a capture event may reset this very timer) see
+                        // this microtick, and carry on from what they left.
+                        self.gpta.units[u].chains[ci] = c;
+                        let outer = self.gpta.pll_cursor;
+                        if pll {
+                            self.gpta.pll_cursor = Some((Self::pll_unit(u), c.pulses));
+                        }
+                        for (k, v) in changes {
+                            self.gpta_output(u, k, v);
+                        }
+                        self.gpta.pll_cursor = outer;
+                        c = self.gpta.units[u].chains[ci];
                     }
                 }
                 self.gpta.units[u].chains[ci] = c;
