@@ -57,6 +57,30 @@ fn pin_of(line: u8) -> Option<(u32, u32)> {
     })
 }
 
+/// A chip on general-purpose pins of one port, such as a bit-banged serial device. After
+/// every software write to its port it sees the pins as the MCU drives them and says
+/// which of its own pins it drives, and to what.
+pub trait PinDevice: Send {
+    /// The port it hangs on (0-11).
+    fn port(&self) -> usize;
+    /// The pins it may drive (a mask of the port's 16).
+    fn owned(&self) -> u16;
+    /// The port's pins changed: `levels` as the MCU drives them, `driven` the pins the
+    /// MCU drives (outputs). Returns the pins the device drives now and their levels,
+    /// both within [`PinDevice::owned`].
+    fn update(&mut self, levels: u16, driven: u16) -> (u16, u16);
+}
+
+/// The chips on general-purpose pins.
+#[derive(Default)]
+pub struct PinDevices(pub Vec<Box<dyn PinDevice>>);
+
+impl std::fmt::Debug for PinDevices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PinDevices({})", self.0.len())
+    }
+}
+
 impl Regs {
     /// Put the reset value of `Pn_IOCRx` (every pin an input with pull-up) in the latch.
     pub(crate) fn port_reset(&mut self) {
@@ -159,7 +183,29 @@ impl Regs {
             _ => return false,
         }
         self.port_drive(port);
+        self.pin_devices_update(port as usize);
         true
+    }
+
+    /// Let the chips on `port` see its pins and drive theirs.
+    fn pin_devices_update(&mut self, port: usize) {
+        if self.pin_devices.0.is_empty() {
+            return;
+        }
+        let base = PORT_BASE + 0x100 * port as u32;
+        let out = u16::from_le_bytes([self.byte(base + OUT), self.byte(base + OUT + 1)]);
+        let driven = (0..16u32)
+            .filter(|&b| self.pin_control(port as u32, b) & 0b1011 == 0b1000)
+            .fold(0u16, |m, b| m | 1 << b);
+        let mut devs = std::mem::take(&mut self.pin_devices.0);
+        for d in devs.iter_mut().filter(|d| d.port() == port) {
+            let owned = d.owned();
+            let (mask, lv) = d.update(out & driven, driven);
+            let (m, l) = &mut self.pin_ext[port];
+            *m = (*m & !owned) | (mask & owned);
+            *l = (*l & !owned) | (lv & owned);
+        }
+        self.pin_devices.0 = devs;
     }
 
     /// Carry every output pin of `port` that is a GPTA line onto that line's input.

@@ -63,7 +63,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -182,6 +182,8 @@ pub(crate) struct Opts {
     mm: bool,
     /// Attach a CJ125 lambda-sensor interface: (SSC module, slave select).
     cj125: Option<(usize, u16)>,
+    /// An LM74 thermometer on general-purpose pins: port, (clock, data, CS), °C.
+    lm74: Option<(usize, (u32, u32, u32), f64)>,
     /// Extra replies for the monitoring module: (command, low bits).
     mm_reply: Vec<(u8, u16)>,
     /// The monitoring module's answer table (16 words), from a file.
@@ -299,6 +301,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         psic: false,
         mm: false,
         cj125: None,
+        lm74: None,
         mm_reply: Vec::new(),
         mm_answers: None,
         t15: true,
@@ -414,6 +417,23 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--dflash" => o.dflash_in = Some(it.next().ok_or("--dflash needs FILE")?.clone()),
             "--dflash-out" => {
                 o.dflash_out = Some(it.next().ok_or("--dflash-out needs FILE")?.clone());
+            }
+            "--lm74" => {
+                let v = it
+                    .next()
+                    .ok_or("--lm74 needs PORT:SC,SIO,CS@C, e.g. 1:13,14,15@40")?;
+                let bad = || format!("--lm74 {v:?}: expected PORT:SC,SIO,CS@C, e.g. 1:13,14,15@40");
+                let (port, rest) = v.split_once(':').ok_or_else(bad)?;
+                let (pins, t) = rest.split_once('@').ok_or_else(bad)?;
+                let p: Vec<u32> = pins
+                    .split(',')
+                    .map(|x| x.parse().map_err(|_| bad()))
+                    .collect::<Result<_, _>>()?;
+                let port: usize = port.parse().map_err(|_| bad())?;
+                if p.len() != 3 || p.iter().any(|&b| b > 15) || port >= tc1797::ports::PORTS {
+                    return Err(bad());
+                }
+                o.lm74 = Some((port, (p[0], p[1], p[2]), t.parse().map_err(|_| bad())?));
             }
             "--cj125" => {
                 let v = it.next().ok_or("--cj125 needs M/SSOC, e.g. 1/0x0400")?;
@@ -893,6 +913,9 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     for (k, cfg) in &o.mli_adc {
         m.attach_mli(*k, Box::new(board::extadc::ExtAdc::new(cfg.clone())));
     }
+    if let Some((port, pins, t)) = o.lm74 {
+        m.attach_pin_device(Box::new(board::lm74::Lm74::new(port, pins, t)));
+    }
     if let Some((k, ss)) = o.cj125 {
         m.attach_ssc(k, Box::new(board::cj125::Cj125::new(ss)));
     }
@@ -1038,6 +1061,13 @@ pub(crate) fn step_engine(
 ) {
     for (name, [open, close]) in valves {
         if let (Some(a), Some(b)) = (m.take_duty(*open), m.take_duty(*close)) {
+            if std::env::var_os("TC179X_VALVE_DEBUG").is_some() && m.cycles() % 90_000_000 < 50_000
+            {
+                eprintln!(
+                    "valve {name} @{}: open leg {a:.3}, closing leg {b:.3}",
+                    m.cycles()
+                );
+            }
             e.set_valve_drive(name, a - b);
         }
     }

@@ -644,6 +644,8 @@ pub struct Regs {
     pub dma: crate::dma::Dma,
     /// Pins of ports 0-11 the board drives: (mask, levels).
     pub(crate) pin_ext: [(u16, u16); crate::ports::PORTS],
+    /// Chips on general-purpose pins (bit-banged buses).
+    pub(crate) pin_devices: crate::ports::PinDevices,
     /// MLI0 and MLI1 receivers and the devices on their links.
     pub(crate) mlis: [crate::mli::Mli; 2],
     /// Writes the MLI move engines have to make to memory (the machine owns it):

@@ -595,6 +595,11 @@ impl Machine {
         (&self.regs.ssc_frames, self.regs.ssc_count)
     }
 
+    /// Hang a chip on general-purpose pins (a bit-banged bus).
+    pub fn attach_pin_device(&mut self, dev: Box<dyn crate::ports::PinDevice>) {
+        self.regs.pin_devices.0.push(dev);
+    }
+
     /// The board drives pin `bit` of port `port` (0-11) to `level`, or lets it go.
     pub fn set_pin(&mut self, port: usize, bit: u32, level: Option<bool>) {
         self.regs.set_pin(port, bit, level);

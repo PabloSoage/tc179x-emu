@@ -12,6 +12,7 @@
 
 pub mod cj125;
 pub mod extadc;
+pub mod lm74;
 pub mod mm;
 pub mod psic;
 
