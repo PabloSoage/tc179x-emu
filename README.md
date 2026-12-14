@@ -143,7 +143,7 @@ application runs:
 
 ```powershell
 cargo build --release -p j2534 --target i686-pc-windows-msvc   # 32-bit tools
-.cratesj2534egister.ps1 -Dll32 targeti686-pc-windows-msvcelease	c179x_j2534.dll -Server <emulator-ip>:777
+.\crates\j2534\register.ps1 -Dll32 target\i686-pc-windows-msvc\release\tc179x_j2534.dll -Server <emulator-ip>:777
 ```
 
 It carries CAN and ISO 15765 (flow control, pass/block filters, padding, loopback,
