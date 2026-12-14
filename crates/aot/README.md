@@ -19,32 +19,15 @@ Standalone static ahead-of-time (AOT) recompiler in `aot/` that translates disco
   - Compiles all shards + `dispatch.c` + `pcp.c` in parallel using `clang -O2 -march=native -fPIC` and links `<out>.so`.
   - `AotRuntime` implements `tc1797::AotEngine` with `dlopen`/`dlsym`, dynamic PSPR 64-byte line validation/invalidation, and CMEM snapshot invalidation.
 
-## CLI Usage (WSL / Linux)
+## Usage
 
-```bash
-# Build the standalone AOT compiler & runner
-cargo build --release --manifest-path aot/Cargo.toml
-
-# 1. Compile firmware + PCP CMEM into a native shared library (~18–30s)
-./aot/target/release/tc179x-aot compile \
-  --flash /path/to/firmware.hex \
-  --erase START..END \
-  --out /tmp/firmware_aot.so
-
-# 2. Boot and run using the compiled .so
-./aot/target/release/tc179x-aot boot \
-  --aot /tmp/firmware_aot.so \
-  --flash /path/to/firmware.hex \
-  --erase START..END \
-  --steps 200000000
-
-# 3. Lockstep bit-exactness verification against the interpreter
-./aot/target/release/tc179x-aot verify \
-  --aot /tmp/firmware_aot.so \
-  --flash /path/to/firmware.hex \
-  --erase START..END \
-  --steps 5000000
+```sh
+tc179x aot-compile <boot options> --out p.so|p.dll [--warmup-steps N]
+tc179x boot <boot options> --aot p.so
+tc179x aot-verify <boot options> --aot p.so [--steps N] [--chunk 499]
 ```
+
+clang: `TC179X_CLANG`, else `PATH`, else `C:\Program Files\LLVM\bin`. `TC179X_AOT_STATS=1` prints fallbacks, `TC179X_AOT_KEEP=1` keeps the generated C.
 
 Set `AOT_STATS=1` when running `boot` to print `dispatch_miss`, `interp_fallback` (with top 10 PCs/words), and `pspr_miss` counters.
 

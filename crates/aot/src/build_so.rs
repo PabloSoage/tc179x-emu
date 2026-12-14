@@ -1,6 +1,6 @@
-//! Parallel C99 shard compilation and `.so` linking via `clang`.
+//! Parallel C99 shard compilation and linking of the native library with `clang`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -8,8 +8,50 @@ use std::time::Instant;
 use crate::discover::Discovery;
 use crate::{emit_pcp, emit_tricore};
 
-pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> {
+/// The `clang` to use: `TC179X_CLANG`, else the one on `PATH`, else (Windows) the default
+/// LLVM install.
+pub fn clang() -> PathBuf {
+    if let Some(p) = std::env::var_os("TC179X_CLANG") {
+        return PathBuf::from(p);
+    }
+    let exe = if cfg!(windows) { "clang.exe" } else { "clang" };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let c = dir.join(exe);
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+    let llvm = PathBuf::from(r"C:\Program Files\LLVM\bin\clang.exe");
+    if cfg!(windows) && llvm.is_file() {
+        return llvm;
+    }
+    PathBuf::from(exe)
+}
+
+/// Flags for compiling one translation unit of the generated code.
+fn cc_flags() -> Vec<&'static str> {
+    let mut f = vec![
+        "-O2",
+        "-march=native",
+        "-std=c11",
+        "-Wno-unused-label",
+        "-Wno-unused-variable",
+        // A variable read in its own initialiser is undefined behaviour that clang may
+        // compile into anything: refuse it.
+        "-Werror=uninitialized",
+    ];
+    if !cfg!(windows) {
+        f.push("-fPIC");
+    }
+    f
+}
+
+/// Generate the C for `d`, compile it and link it into the library `out_so`.
+pub fn build_shared_library(d: &Discovery, rom_hash: u64, out_so: &Path) -> Result<(), String> {
     let t0 = Instant::now();
+    let cc = clang();
     let pid = std::process::id();
     let work_dir = std::env::temp_dir().join(format!("tc179x_aot_{pid}"));
     if work_dir.exists() {
@@ -21,20 +63,24 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
     std::fs::write(work_dir.join("common.h"), &common_h).map_err(|e| e.to_string())?;
 
     let mut c_files = Vec::new();
-    let dispatch_c = emit_tricore::emit_dispatch_c(d);
-    std::fs::write(work_dir.join("dispatch.c"), &dispatch_c).map_err(|e| e.to_string())?;
-    c_files.push("dispatch.c".to_string());
 
     let pcp_c = emit_pcp::emit_pcp_c(d);
     std::fs::write(work_dir.join("pcp_cmem.c"), &pcp_c).map_err(|e| e.to_string())?;
     c_files.push("pcp_cmem.c".to_string());
 
     let num_shards = 32.min(d.regions.len().max(1));
-    let shards = emit_tricore::emit_tricore_shards(d, num_shards);
+    let (shards, resumes) = emit_tricore::emit_tricore_shards(d, num_shards);
     for (name, code) in shards {
         std::fs::write(work_dir.join(&name), &code).map_err(|e| e.to_string())?;
         c_files.push(name);
     }
+    let dispatch_c = emit_tricore::emit_dispatch_c(d, rom_hash, &resumes);
+    std::fs::write(work_dir.join("dispatch.c"), &dispatch_c).map_err(|e| e.to_string())?;
+    c_files.push("dispatch.c".to_string());
+    eprintln!(
+        "aot compile: {} resume point(s) after exits to the interpreter",
+        resumes.len()
+    );
 
     let gen_ms = t0.elapsed().as_millis();
     let t_cc = Instant::now();
@@ -51,6 +97,7 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
         let q = Arc::clone(&queue);
         let es = Arc::clone(&err_slot);
         let wd = work_dir.clone();
+        let cc = cc.clone();
         handles.push(std::thread::spawn(move || {
             loop {
                 if es.lock().unwrap().is_some() {
@@ -59,20 +106,10 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
                 let next = q.lock().unwrap().pop();
                 let Some(cfile) = next else { break };
                 let ofile = cfile.strip_suffix(".c").unwrap().to_string() + ".o";
-                let out = Command::new("clang")
+                let out = Command::new(&cc)
                     .current_dir(&wd)
-                    .args([
-                        "-O2",
-                        "-march=native",
-                        "-fPIC",
-                        "-std=c11",
-                        "-Wno-unused-label",
-                        "-Wno-unused-variable",
-                        "-c",
-                        &cfile,
-                        "-o",
-                        &ofile,
-                    ])
+                    .args(cc_flags())
+                    .args(["-c", &cfile, "-o", &ofile])
                     .output();
                 match out {
                     Ok(o) if o.status.success() => {}
@@ -85,7 +122,7 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
                         break;
                     }
                     Err(e) => {
-                        *es.lock().unwrap() = Some(format!("failed to spawn clang: {e}"));
+                        *es.lock().unwrap() = Some(format!("failed to run {}: {e}", cc.display()));
                         break;
                     }
                 }
@@ -115,12 +152,14 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
             .map_err(|e| e.to_string())?
             .join(out_so)
     };
-    let mut link_cmd = Command::new("clang");
+    let mut link_cmd = Command::new(&cc);
     link_cmd
         .current_dir(&work_dir)
-        .args(["-shared", "-O2", "-march=native", "-o"])
-        .arg(&abs_out)
-        .args(&o_files);
+        .args(["-shared", "-O2", "-march=native"]);
+    if cfg!(windows) {
+        link_cmd.arg("-fuse-ld=lld");
+    }
+    link_cmd.arg("-o").arg(&abs_out).args(&o_files);
     let link_out = link_cmd
         .output()
         .map_err(|e| format!("failed to spawn clang linker: {e}"))?;
@@ -132,7 +171,11 @@ pub fn build_shared_library(d: &Discovery, out_so: &Path) -> Result<(), String> 
     }
 
     let cc_ms = t_cc.elapsed().as_millis();
-    let _ = std::fs::remove_dir_all(&work_dir);
+    if std::env::var_os("TC179X_AOT_KEEP").is_some() {
+        eprintln!("aot compile: generated C kept in {}", work_dir.display());
+    } else {
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
 
     eprintln!(
         "aot compile: {} TriCore regions ({} blocks), {} PCP PCs | codegen {} ms, clang ({} threads) {} ms -> {}",

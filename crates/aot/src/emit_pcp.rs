@@ -44,8 +44,8 @@ static const uint8_t AOT_CMEM_SNAPSHOT[32768] = {{"#
         r#"
 }};
 
-const uint8_t *aot_cmem_snapshot(void) {{ return AOT_CMEM_SNAPSHOT; }}
-uint32_t aot_cmem_used_len(void) {{ return {used}u; }}
+AOT_EXPORT const uint8_t *aot_cmem_snapshot(void) {{ return AOT_CMEM_SNAPSHOT; }}
+AOT_EXPORT uint32_t aot_cmem_used_len(void) {{ return {used}u; }}
 
 static inline uint32_t pcp_pram_read(AotHost * restrict host, uint32_t word) {{
     uint32_t v;
@@ -174,7 +174,7 @@ static inline uint32_t pcp_error(AotPcpState * restrict p, AotHost * restrict ho
     return PCP_RES_ERROR;
 }}
 
-uint32_t aot_pcp_step(AotPcpState * restrict p, AotHost * restrict host) {{
+AOT_EXPORT uint32_t aot_pcp_step(AotPcpState * restrict p, AotHost * restrict host) {{
     if (!p->active) return PCP_RES_IDLE;
     switch (p->pc) {{"#,
         used = d.cmem_used_len
@@ -532,13 +532,13 @@ uint32_t aot_pcp_step(AotPcpState * restrict p, AotHost * restrict host) {{
             }
         }
 
-        writeln!(s, "            p->pc = 0x{next:04x}u; return PCP_RES_RAN;\n        }}").unwrap();
+        writeln!(
+            s,
+            "            p->pc = 0x{next:04x}u; return PCP_RES_RAN;\n        }}"
+        )
+        .unwrap();
     }
 
-    writeln!(
-        s,
-        "        default: return PCP_RES_FALLBACK;\n    }}\n}}"
-    )
-    .unwrap();
+    writeln!(s, "        default: return PCP_RES_FALLBACK;\n    }}\n}}").unwrap();
     s
 }

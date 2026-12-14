@@ -9,8 +9,8 @@ use tricore_jit::{JitBus, PageTables};
 
 use crate::abi::{
     AotHost, AotLibrary, AotPcpState, AotSlot, EXIT_BUDGET, EXIT_DISPATCH, EXIT_INTERP,
-    EXIT_PSPR_VALIDATE, PCP_RES_ERROR, PCP_RES_EXIT, PCP_RES_FALLBACK, PCP_RES_IDLE, PCP_RES_RAN,
-    PCP_RES_STALL,
+    EXIT_PSPR_VALIDATE, EXIT_SLOW, PCP_RES_ERROR, PCP_RES_EXIT, PCP_RES_FALLBACK, PCP_RES_IDLE,
+    PCP_RES_RAN, PCP_RES_STALL,
 };
 
 const FN_TABLE_LEN: usize = 1 << 20;
@@ -62,6 +62,7 @@ pub struct AotRuntime {
     stat_dispatch: u64,
     stat_interp: u64,
     stat_pspr: u64,
+    stat_slow: u64,
     stat_interp_pcs: std::collections::HashMap<u32, (u64, u32)>,
     stat_dispatch_pcs: std::collections::HashMap<u32, u64>,
 }
@@ -117,10 +118,11 @@ impl AotRuntime {
             pspr_ptr,
             pram_ptr,
             cmem_ptr,
-            stats_enabled: std::env::var_os("AOT_STATS").is_some(),
+            stats_enabled: std::env::var_os("TC179X_AOT_STATS").is_some(),
             stat_dispatch: 0,
             stat_interp: 0,
             stat_pspr: 0,
+            stat_slow: 0,
             stat_interp_pcs: std::collections::HashMap::new(),
             stat_dispatch_pcs: std::collections::HashMap::new(),
         }
@@ -139,7 +141,7 @@ impl AotRuntime {
             pspr_code_lines: self.pspr_code_lines.as_ptr(),
             pspr_line_valid: self.pspr_line_valid.as_ptr(),
             exit_reason: EXIT_BUDGET,
-            _pad0: 0,
+            slow_hit: 0,
             initial_budget: budget,
             base_now,
             ie_reset_now: u64::MAX,
@@ -177,8 +179,15 @@ impl AotEngine for AotRuntime {
             rem = unsafe { (self.lib.tricore_run)(cpu, &mut host, rem) };
             match host.exit_reason {
                 EXIT_BUDGET => break,
+                EXIT_SLOW => {
+                    if self.stats_enabled {
+                        self.stat_slow += 1;
+                    }
+                    break;
+                }
                 EXIT_PSPR_VALIDATE => {
-                    if !(cpu.pc == last_pspr_pc && rem == last_pspr_rem) && !self.pspr_ptr.is_null() {
+                    if !(cpu.pc == last_pspr_pc && rem == last_pspr_rem) && !self.pspr_ptr.is_null()
+                    {
                         last_pspr_pc = cpu.pc;
                         last_pspr_rem = rem;
                         let mut any_new = false;
@@ -205,7 +214,9 @@ impl AotEngine for AotRuntime {
                         }
                     }
                     last_pspr_pc = u32::MAX;
-                    if self.stats_enabled { self.stat_pspr += 1; }
+                    if self.stats_enabled {
+                        self.stat_pspr += 1;
+                    }
                     let done_so_far = budget - rem;
                     let stop = bus_ref.interp_one(cpu, base_now + done_so_far + 1);
                     rem -= 1;
@@ -223,10 +234,14 @@ impl AotEngine for AotRuntime {
                             let pc = cpu.pc;
                             let entry = self.stat_interp_pcs.entry(pc).or_insert_with(|| {
                                 let w = unsafe {
-                                    if (0x8000_0000..0x8040_0000).contains(&pc) && !self.flash_ptr.is_null() {
+                                    if (0x8000_0000..0x8040_0000).contains(&pc)
+                                        && !self.flash_ptr.is_null()
+                                    {
                                         let p = self.flash_ptr.add((pc - 0x8000_0000) as usize);
                                         u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
-                                    } else if (0xc000_0000..0xc000_a000).contains(&pc) && !self.pspr_ptr.is_null() {
+                                    } else if (0xc000_0000..0xc000_a000).contains(&pc)
+                                        && !self.pspr_ptr.is_null()
+                                    {
                                         let p = self.pspr_ptr.add((pc - 0xc000_0000) as usize);
                                         u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
                                     } else {
@@ -350,9 +365,7 @@ impl AotEngine for AotRuntime {
             if end > start {
                 let l0 = start >> 6;
                 let l1 = (end - 1) >> 6;
-                for l in l0..=l1.min(639) {
-                    self.pspr_line_valid[l] = 0;
-                }
+                self.pspr_line_valid[l0..=l1.min(639)].fill(0);
             }
         } else if map::PCP_CMEM.contains(a) {
             self.cmem_dirty = true;
@@ -365,16 +378,24 @@ impl Drop for AotRuntime {
     fn drop(&mut self) {
         if self.stats_enabled {
             eprintln!(
-                "aot stats: dispatch_miss={} interp_fallback={} pspr_miss={}",
-                self.stat_dispatch, self.stat_interp, self.stat_pspr
+                "aot stats: dispatch_miss={} interp_fallback={} pspr_miss={} slow_bus={}",
+                self.stat_dispatch, self.stat_interp, self.stat_pspr, self.stat_slow
             );
-            let mut top_d: Vec<(u32, u64)> = self.stat_dispatch_pcs.iter().map(|(&k, &v)| (k, v)).collect();
-            top_d.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut top_d: Vec<(u32, u64)> = self
+                .stat_dispatch_pcs
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            top_d.sort_by_key(|e| std::cmp::Reverse(e.1));
             for (pc, cnt) in top_d.into_iter().take(5) {
                 eprintln!("  dispatch_miss   pc={pc:#010x} count={cnt}");
             }
-            let mut top: Vec<(u32, u64, u32)> = self.stat_interp_pcs.iter().map(|(&k, &(c, w))| (k, c, w)).collect();
-            top.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut top: Vec<(u32, u64, u32)> = self
+                .stat_interp_pcs
+                .iter()
+                .map(|(&k, &(c, w))| (k, c, w))
+                .collect();
+            top.sort_by_key(|e| std::cmp::Reverse(e.1));
             for (pc, cnt, w) in top.into_iter().take(10) {
                 eprintln!("  interp_fallback pc={pc:#010x} word={w:#010x} count={cnt}");
             }

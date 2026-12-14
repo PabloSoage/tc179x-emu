@@ -37,6 +37,8 @@ fn main() -> ExitCode {
         Some("boot") => boot(rest),
         Some("uds") => uds(rest),
         Some("a2l") => a2l_find(rest),
+        Some("aot-compile") => aot_compile(rest),
+        Some("aot-verify") => aot_verify(rest),
         _ => Err("usage:
   tc179x info
   tc179x selftest
@@ -46,12 +48,15 @@ fn main() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
+              [--no-jit] [--aot LIBRARY]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
               [--psic] [--mm] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x a2l  --a2l FILE --show TEXT
-  tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]"
+  tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]
+  tc179x aot-compile <boot options> --out LIBRARY [--warmup-steps N]
+  tc179x aot-verify  <boot options> --aot LIBRARY [--chunk N]"
             .to_string()),
     };
     match r {
@@ -118,6 +123,10 @@ struct Opts {
     run_traps: bool,
     no_ssw: bool,
     no_jit: bool,
+    aot: Option<String>,
+    out: Option<String>,
+    warmup_steps: u64,
+    chunk: u64,
     erase: Vec<(u32, u32)>,
     poke: Vec<(u32, u8)>,
     hold: Vec<(u32, u8)>,
@@ -219,6 +228,10 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         run_traps: false,
         no_ssw: false,
         no_jit: false,
+        aot: None,
+        out: None,
+        warmup_steps: 50_000_000,
+        chunk: 499,
         erase: Vec::new(),
         poke: Vec::new(),
         hold: Vec::new(),
@@ -275,6 +288,22 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--run-traps" => o.run_traps = true,
             "--no-ssw" => o.no_ssw = true,
             "--no-jit" => o.no_jit = true,
+            "--aot" => o.aot = Some(it.next().ok_or("--aot needs LIBRARY")?.clone()),
+            "--out" => o.out = Some(it.next().ok_or("--out needs a path")?.clone()),
+            "--warmup-steps" => {
+                o.warmup_steps = it
+                    .next()
+                    .ok_or("--warmup-steps needs a value")?
+                    .parse()
+                    .map_err(|e| format!("--warmup-steps: {e}"))?;
+            }
+            "--chunk" => {
+                o.chunk = it
+                    .next()
+                    .ok_or("--chunk needs a value")?
+                    .parse()
+                    .map_err(|e| format!("--chunk: {e}"))?;
+            }
             "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
@@ -710,6 +739,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
     m.use_jit = !o.no_jit;
     if !o.no_ssw {
         m.ssw_handoff();
+    }
+    if let Some(lib) = &o.aot {
+        tc179x_aot::attach(&mut m, std::path::Path::new(lib))?;
     }
     Ok((m, path, img.len(), entry))
 }
@@ -1471,4 +1503,238 @@ fn erase(img: &mut [u8], start: u32, end: u32) -> Result<(), String> {
     img[(s - base) as usize..(e - base) as usize].fill(tc1797::ERASED);
     println!("erase: {s:#010x}..{e:#010x} reads as erased flash");
     Ok(())
+}
+
+/// Compile the image into a native library for `--aot`: the machine is built with the
+/// same options as `boot` (so the warm-up run sees the same stimuli), run for
+/// `--warmup-steps` in the interpreter to learn the jump targets, and the reachable code
+/// goes to C and through `clang`.
+fn aot_compile(args: &[String]) -> Result<(), String> {
+    let mut o = opts(args)?;
+    o.aot = None;
+    let out = o.out.clone().ok_or("aot-compile needs --out LIBRARY")?;
+    let (m, path, _, entry) = machine(&o)?;
+    println!(
+        "aot-compile: {path}, warm-up {} instruction(s), clang {}",
+        o.warmup_steps,
+        tc179x_aot::clang().display()
+    );
+    let t = std::time::Instant::now();
+    let c = tc179x_aot::compile(m, entry, o.warmup_steps, std::path::Path::new(&out))?;
+    println!(
+        "aot-compile: {} region(s), {} block(s), {} PCP instruction(s) -> {out} in {:.1} s",
+        c.regions,
+        c.blocks,
+        c.pcp_pcs,
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Everything of a machine that the AOT library must leave as the interpreter would,
+/// cheap enough to compare after every chunk.
+fn aot_state(m: &Machine) -> String {
+    format!(
+        "{:?}|pcp pc={:#x} ch={:?} r={:x?} n={}|now={}|ch={:?}",
+        m.cpu,
+        m.pcp.pc,
+        m.pcp.channel,
+        m.pcp.r,
+        m.pcp.executed,
+        m.cycles(),
+        m.pcp_channels
+    )
+}
+
+/// RAM by region, touched peripheral registers, peripheral counters.
+type DeepState = (Vec<(u32, Vec<u8>)>, Vec<(u32, Option<u8>)>, String);
+
+/// RAM, every peripheral register the firmware touched (as `peek` sees it, no side
+/// effects) and the peripheral counters: compared at checkpoints.
+fn aot_deep_state(m: &Machine) -> DeepState {
+    let ram = m
+        .ram_slices()
+        .into_iter()
+        .map(|(a, s)| (a, s.to_vec()))
+        .collect();
+    let mut regs: Vec<u32> = m.peripherals.keys().copied().collect();
+    regs.sort_unstable();
+    let regs = regs.into_iter().map(|a| (a, m.peek(a))).collect();
+    let counters = format!(
+        "gpta={:?} adc={:?} dma={:?} ssc={:?} dflash={:?} unmapped={}",
+        m.gpta_activity(),
+        m.adc_conversions(),
+        m.dma_stats(),
+        m.ssc_frames().1,
+        m.dflash_ops(),
+        m.unmapped.len()
+    );
+    (ram, regs, counters)
+}
+
+/// Run the image twice side by side, once in the interpreter alone and once with the
+/// library of `--aot`, in chunks of `--chunk` instructions; after every chunk the core,
+/// the PCP and the clock must match, and every 2 000 chunks and at the end also RAM, the
+/// touched peripheral registers, the peripheral counters and the CAN frames sent.
+fn aot_verify(args: &[String]) -> Result<(), String> {
+    let mut o = opts(args)?;
+    let lib = o.aot.take().ok_or("aot-verify needs --aot LIBRARY")?;
+    o.no_jit = true;
+    let (mut r, path, _, _) = machine(&o)?;
+    let (mut a, _, _, _) = machine(&o)?;
+    tc179x_aot::attach(&mut a, std::path::Path::new(&lib))?;
+    println!(
+        "aot-verify: {path}, {} instruction(s) in chunks of {}",
+        o.steps, o.chunk
+    );
+    let chunk = o.chunk.max(1);
+    let (mut ring_r, mut ring_a) = ([0u32; 1], [0u32; 1]);
+    let (mut done, mut calls, mut checks, mut frames) = (0u64, 0u64, 0u64, 0usize);
+    let (mut t_r, mut t_a) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    // The size asked of each chunk, to replay the run up to a divergence.
+    let mut log: Vec<u64> = Vec::new();
+    let deep = |r: &Machine, a: &Machine, done: u64| -> Result<(), String> {
+        let (ram_r, regs_r, cnt_r) = aot_deep_state(r);
+        let (ram_a, regs_a, cnt_a) = aot_deep_state(a);
+        for ((base, x), (_, y)) in ram_r.iter().zip(&ram_a) {
+            if let Some(i) = x.iter().zip(y).position(|(p, q)| p != q) {
+                return Err(format!(
+                    "aot-verify: RAM differs at {:#010x} after {done}: interpreter {:#04x}, aot {:#04x}",
+                    base + i as u32,
+                    x[i],
+                    y[i]
+                ));
+            }
+        }
+        if regs_r != regs_a {
+            let d = regs_r
+                .iter()
+                .zip(&regs_a)
+                .find(|(p, q)| p != q)
+                .map_or_else(
+                    || "a different set".to_string(),
+                    |(p, q)| format!("{p:x?} vs {q:x?}"),
+                );
+            return Err(format!(
+                "aot-verify: peripheral registers differ after {done}: {d}"
+            ));
+        }
+        if cnt_r != cnt_a {
+            return Err(format!(
+                "aot-verify: peripheral counters differ after {done}:\n  interpreter {cnt_r}\n  aot         {cnt_a}"
+            ));
+        }
+        Ok(())
+    };
+    while done < o.steps {
+        let n = chunk.min(o.steps - done);
+        let (mut h1, mut h2) = (0usize, 0usize);
+        let t = std::time::Instant::now();
+        let q1 = r.run_n(n, &mut ring_r, &mut h1);
+        t_r += t.elapsed();
+        let t = std::time::Instant::now();
+        let q2 = a.run_n(n, &mut ring_a, &mut h2);
+        t_a += t.elapsed();
+        calls += 1;
+        let (s1, s2) = (aot_state(&r), aot_state(&a));
+        if q1.steps != q2.steps || format!("{:?}", q1.end) != format!("{:?}", q2.end) || s1 != s2 {
+            let detail = aot_bisect(&o, &lib, &log, n)?;
+            return Err(format!(
+                "aot-verify: diverged in the chunk after {done} instruction(s)\n  interpreter: {} {:?} {s1}\n  aot:         {} {:?} {s2}\n{detail}",
+                q1.steps, q1.end, q2.steps, q2.end
+            ));
+        }
+        log.push(n);
+        done += q1.steps;
+        let (f1, f2) = (r.can_outbox(), a.can_outbox());
+        if f1 != f2 {
+            return Err(format!("aot-verify: CAN frames sent differ after {done}"));
+        }
+        frames += f1.len();
+        if calls % 2000 == 0 {
+            deep(&r, &a, done)?;
+            checks += 1;
+        }
+        match q1.end {
+            tc1797::QuietEnd::Budget | tc1797::QuietEnd::Event(Ok(_)) => {}
+            end => {
+                println!("aot-verify: both runs stopped at {done}: {end:?}");
+                break;
+            }
+        }
+    }
+    deep(&r, &a, done)?;
+    println!(
+        "aot-verify: identical over {done} instruction(s): {calls} chunk(s) compared on core, PCP and clock, \
+         {} full check(s) of RAM, peripheral registers and counters, {frames} CAN frame(s)",
+        checks + 1
+    );
+    println!(
+        "aot-verify: time in chunks: interpreter {:.2} s, aot {:.2} s",
+        t_r.as_secs_f64(),
+        t_a.as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Both machines of `aot-verify`, run through the chunks of `log`.
+fn aot_replay(o: &Opts, lib: &str, log: &[u64]) -> Result<(Machine, Machine), String> {
+    let (mut r, _, _, _) = machine(o)?;
+    let (mut a, _, _, _) = machine(o)?;
+    tc179x_aot::attach(&mut a, std::path::Path::new(lib))?;
+    let (mut ring_r, mut ring_a) = ([0u32; 1], [0u32; 1]);
+    for &n in log {
+        let (mut h1, mut h2) = (0usize, 0usize);
+        r.run_n(n, &mut ring_r, &mut h1);
+        a.run_n(n, &mut ring_a, &mut h2);
+    }
+    Ok((r, a))
+}
+
+/// After a divergence in a chunk of `n`: the shortest budget `k` with which the library
+/// already diverges, and the instructions the interpreter runs in those `k` steps (the
+/// culprit is among the ones the library ran natively, the last ones as a rule).
+fn aot_bisect(o: &Opts, lib: &str, log: &[u64], n: u64) -> Result<String, String> {
+    let diverges = |k: u64| -> Result<bool, String> {
+        let (mut r, mut a) = aot_replay(o, lib, log)?;
+        let (mut ring_r, mut ring_a) = ([0u32; 1], [0u32; 1]);
+        let (mut h1, mut h2) = (0usize, 0usize);
+        let q1 = r.run_n(k, &mut ring_r, &mut h1);
+        let q2 = a.run_n(k, &mut ring_a, &mut h2);
+        Ok(q1.steps != q2.steps || aot_state(&r) != aot_state(&a))
+    };
+    let (mut lo, mut hi) = (1u64, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if diverges(mid)? {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let (mut r, mut a) = aot_replay(o, lib, log)?;
+    let mut out = format!("  shortest diverging budget: {lo}; the interpreter runs:\n");
+    let mut ring = [0u32; 1];
+    let mut h = 0usize;
+    for i in 0..lo {
+        let pc = r.cpu.pc;
+        let word = (0..4).fold(0u32, |w, b| {
+            w | u32::from(r.peek(pc + b).unwrap_or(0)) << (8 * b)
+        });
+        r.run_n(1, &mut ring, &mut h);
+        if lo - i <= 40 {
+            out.push_str(&format!(
+                "    {pc:#010x}  {word:08x}  -> psw {:#010x} d={:x?} a={:x?}\n",
+                r.cpu.psw, r.cpu.d, r.cpu.a
+            ));
+        }
+    }
+    let mut ring_a = [0u32; 1];
+    let mut ha = 0usize;
+    a.run_n(lo, &mut ring_a, &mut ha);
+    out.push_str(&format!(
+        "  aot after {lo}: pc {:#010x} psw {:#010x} d={:x?} a={:x?}",
+        a.cpu.pc, a.cpu.psw, a.cpu.d, a.cpu.a
+    ));
+    Ok(out)
 }

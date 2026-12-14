@@ -154,7 +154,7 @@ fn analyze_flow(pc: u32, w: u32, len: u8) -> (bool, bool, Vec<u32>) {
             // RET / RFE / FRET / JI / DEBUG / SYSCALL / TRAPV
             0x00 => {
                 let op2 = (w >> 12) & 0xf;
-                let is_term = matches!(op2, 7 | 8 | 9 | 10);
+                let is_term = matches!(op2, 7..=10);
                 if op2 == 0xd {
                     // JI Aa
                     (true, false, succs)
@@ -225,7 +225,7 @@ fn analyze_flow(pc: u32, w: u32, len: u8) -> (bool, bool, Vec<u32>) {
             0x2d => {
                 let op2 = (w >> 20) & 0x3f;
                 match op2 {
-                    0 | 1 | 2 | 3 => {
+                    0..=3 => {
                         // CALLI / JLI
                         succs.push(next);
                         (true, true, succs)
@@ -315,8 +315,12 @@ pub fn discover_firmware(m: &Machine, entry: u32, warmup_pcs: &[u32]) -> Discove
         let mut succs = Vec::new();
         let mut ends_with_call = false;
         let mut prev_pspr = map::PSPR.contains(map::canonical(start_pc));
+        // Whether the block ended on its own (a branch, a boundary, unreadable code)
+        // rather than by reaching the length cap.
+        let mut closed = false;
 
         for _ in 0..64 {
+            closed = true;
             let cur_pspr = map::PSPR.contains(map::canonical(pc));
             if cur_pspr != prev_pspr {
                 succs.push(pc);
@@ -348,6 +352,12 @@ pub fn discover_firmware(m: &Machine, entry: u32, warmup_pcs: &[u32]) -> Discove
                 succs.push(pc);
                 break;
             }
+            closed = false;
+        }
+        if !closed {
+            // Cut at the length cap: the code goes on, so the next instruction starts a
+            // block of its own (left out, it would only ever run in the interpreter).
+            succs.push(pc);
         }
         if insns.is_empty() {
             continue;

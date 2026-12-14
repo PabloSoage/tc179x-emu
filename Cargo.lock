@@ -59,7 +59,18 @@ dependencies = [
  "engine",
  "session",
  "tc1797",
+ "tc179x-aot",
  "tricore",
+]
+
+[[package]]
+name = "tc179x-aot"
+version = "0.0.1"
+dependencies = [
+ "pcp",
+ "tc1797",
+ "tricore",
+ "tricore-jit",
 ]
 
 [[package]]

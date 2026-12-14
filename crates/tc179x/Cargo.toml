@@ -20,6 +20,7 @@ bridge.workspace = true
 a2l.workspace = true
 board.workspace = true
 engine.workspace = true
+tc179x-aot.workspace = true
 
 [lints]
 workspace = true
