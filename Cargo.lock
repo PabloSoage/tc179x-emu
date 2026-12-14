@@ -18,6 +18,7 @@ name = "bridge"
 version = "0.0.1"
 dependencies = [
  "tc1797",
+ "tricore",
 ]
 
 [[package]]
