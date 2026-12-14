@@ -5,10 +5,12 @@
 //! Cayenne's sensors and actuators.
 //!
 //! **Status:** the injector power-stage IC on SSC0 ([`psic`]) as a register file and the
-//! monitoring module on SSC1 ([`mm`]) as far as the firmware has needed it, and an
+//! monitoring module on SSC1 ([`mm`]) as far as the firmware has needed it, the CJ125
+//! lambda-sensor interface ([`cj125`]), and an
 //! analogue front end on the far end of an MLI link ([`extadc`]). The
 //! EEPROM and the pin map are still to come.
 
+pub mod cj125;
 pub mod extadc;
 pub mod mm;
 pub mod psic;

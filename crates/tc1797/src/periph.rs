@@ -277,14 +277,25 @@ impl SscDevice for ConstReply {
     }
 }
 
-/// What hangs on each SSC (nothing by default: RB reads 0).
+/// What hangs on each SSC: any number of slaves, each answering only under its own
+/// slave select and shifting back 0 otherwise; the word read back is their OR (nothing
+/// attached: RB reads 0).
 #[derive(Default)]
-pub struct SscPorts(pub [Option<Box<dyn SscDevice>>; 2]);
+pub struct SscPorts(pub [Vec<Box<dyn SscDevice>>; 2]);
+
+impl SscPorts {
+    /// One frame on module `i`: every slave sees it, the selected one answers.
+    pub fn exchange(&mut self, i: usize, ssoc: u16, tx: u16) -> u16 {
+        self.0[i]
+            .iter_mut()
+            .fold(0, |rx, d| rx | d.exchange(ssoc, tx))
+    }
+}
 
 impl std::fmt::Debug for SscPorts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let on = self.0.each_ref().map(Option::is_some);
-        write!(f, "SscPorts({on:?})")
+        let n = self.0.each_ref().map(Vec::len);
+        write!(f, "SscPorts({n:?})")
     }
 }
 
@@ -1099,9 +1110,7 @@ impl Regs {
                 let tx = u16::from_le_bytes([self.byte(b + ssc::TB), self.byte(b + ssc::TB + 1)]);
                 let ssoc =
                     u16::from_le_bytes([self.byte(b + ssc::SSOC), self.byte(b + ssc::SSOC + 1)]);
-                let rx = self.ssc_ports.0[i]
-                    .as_mut()
-                    .map_or(0, |d| d.exchange(ssoc, tx));
+                let rx = self.ssc_ports.exchange(i, ssoc, tx);
                 for (k, v) in rx.to_le_bytes().into_iter().chain([0, 0]).enumerate() {
                     self.latch.insert(b + ssc::RB + k as u32, v);
                 }

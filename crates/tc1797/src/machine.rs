@@ -45,6 +45,22 @@ const IRQ_LOG_MAX: usize = 100_000;
 /// covers the `ret`.
 pub const IRQ_SHADOW: u8 = 3;
 
+/// Most executions of the call probe kept.
+pub const PROBE_MAX: usize = 1 << 16;
+
+/// An execution of the call probe's address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeHit {
+    /// CPU cycle.
+    pub cycle: u64,
+    /// The argument registers D4..D7.
+    pub d: [u32; 4],
+    /// A4, the first address argument.
+    pub a4: u32,
+    /// The return address (A11).
+    pub ra: u32,
+}
+
 /// A write to the watched word.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchHit {
@@ -106,6 +122,12 @@ pub struct Machine {
     pub census: Option<crate::census::Census>,
     /// Writes seen to the watched word, the last 1024.
     pub watch_hits: Vec<WatchHit>,
+    /// An instruction address whose executions are logged with their arguments (a
+    /// function entry, usually); the JIT and AOT lanes do not see it, so set
+    /// [`Machine::use_jit`] off.
+    pub call_probe: Option<u32>,
+    /// Executions of [`Machine::call_probe`], the first [`PROBE_MAX`].
+    pub probe_hits: Vec<ProbeHit>,
     /// PC of the instruction being executed (for the watchpoint).
     cur_pc: u32,
     /// A11 (the return address) of the instruction being executed, while a watchpoint
@@ -284,6 +306,8 @@ impl Machine {
             read_trace: None,
             census: None,
             watch_hits: Vec::new(),
+            call_probe: None,
+            probe_hits: Vec::new(),
             cur_pc: 0,
             cur_ra: 0,
             cur_pcxi: 0,
@@ -581,9 +605,9 @@ impl Machine {
         self.regs.mlis[module].peer = Some(dev);
     }
 
-    /// Attach a device to SSC module `module` (0 or 1).
+    /// Attach a slave to SSC module `module` (0 or 1), next to those already there.
     pub fn attach_ssc(&mut self, module: usize, dev: Box<dyn crate::periph::SscDevice>) {
-        self.regs.ssc_ports.0[module] = Some(dev);
+        self.regs.ssc_ports.0[module].push(dev);
     }
 
     /// Conversions done by each ADC kernel.
@@ -671,6 +695,9 @@ impl Machine {
         if self.watch.is_some() {
             self.cur_ra = cpu.a[11];
             self.cur_pcxi = cpu.pcxi;
+        }
+        if self.call_probe == Some(cpu.pc) {
+            self.probe_call(cpu);
         }
         if let Some(h) = &mut self.prio_profile {
             h[(cpu.icr & 0xff) as usize] += 1;
@@ -857,6 +884,9 @@ impl Machine {
                     if self.watch.is_some() {
                         self.cur_ra = cpu.a[11];
                         self.cur_pcxi = cpu.pcxi;
+                    }
+                    if self.call_probe == Some(pc) {
+                        self.probe_call(&cpu);
                     }
                     let r = cpu.step(self);
                     if !ie_before && cpu.icr & tricore::ICR_IE != 0 {
@@ -1191,6 +1221,17 @@ impl Machine {
     }
 
     #[inline(never)]
+    fn probe_call(&mut self, cpu: &tricore::Cpu) {
+        if self.probe_hits.len() < PROBE_MAX {
+            self.probe_hits.push(ProbeHit {
+                cycle: self.regs.now,
+                d: [cpu.d[4], cpu.d[5], cpu.d[6], cpu.d[7]],
+                a4: cpu.a[4],
+                ra: cpu.a[11],
+            });
+        }
+    }
+
     /// The return addresses of the running code: A11, then those the saved contexts hold
     /// (an upper context keeps A11 in its fourth word, a lower one in its second).
     fn call_chain(&self) -> Vec<u32> {

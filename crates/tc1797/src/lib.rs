@@ -27,6 +27,7 @@ pub mod ports;
 pub mod wdt;
 
 pub use machine::{
-    Access, AotEngine, AotRunResult, ERASED, Machine, PCP_PC_TAG, Quiet, QuietEnd, WatchHit,
+    Access, AotEngine, AotRunResult, ERASED, Machine, PCP_PC_TAG, ProbeHit, Quiet, QuietEnd,
+    WatchHit,
 };
 pub use map::Region;

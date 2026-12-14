@@ -52,13 +52,13 @@ fn main() -> ExitCode {
   tc179x hex2bin --flash <image> --out <file>
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
-              [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
+              [--break ADDR] [--probe ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -174,6 +174,8 @@ pub(crate) struct Opts {
     psic: bool,
     /// Attach the monitoring module model to SSC1.
     mm: bool,
+    /// Attach a CJ125 lambda-sensor interface: (SSC module, slave select).
+    cj125: Option<(usize, u16)>,
     /// Extra replies for the monitoring module: (command, low bits).
     mm_reply: Vec<(u8, u16)>,
     /// The monitoring module's answer table (16 words), from a file.
@@ -185,6 +187,8 @@ pub(crate) struct Opts {
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
+    /// A function entry whose calls are logged with their arguments.
+    probe: Option<u32>,
     history: usize,
     reqs: Vec<Vec<u8>>,
     timing: tc1797::periph::Timing,
@@ -282,12 +286,14 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         irq_trace: Vec::new(),
         psic: false,
         mm: false,
+        cj125: None,
         mm_reply: Vec::new(),
         mm_answers: None,
         t15: true,
         supplies: [true; 3],
         ssc_reply: Vec::new(),
         watch: None,
+        probe: None,
         history: 24,
         reqs: Vec::new(),
         timing: tc1797::periph::Timing::default(),
@@ -381,6 +387,18 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 }
             }
             "--psic" => o.psic = true,
+            "--cj125" => {
+                let v = it.next().ok_or("--cj125 needs M/SSOC, e.g. 1/0x0400")?;
+                let (m, ss) = v.split_once('/').ok_or("--cj125 takes M/SSOC")?;
+                let m: usize = m
+                    .parse()
+                    .ok()
+                    .filter(|&m| m < 2)
+                    .ok_or("--cj125: module 0 or 1")?;
+                let ss =
+                    u16::try_from(parse_u32(ss)?).map_err(|e| format!("--cj125 {v:?}: {e}"))?;
+                o.cj125 = Some((m, ss));
+            }
             "--mm-supply" => {
                 let v = it.next().ok_or("--mm-supply needs RAIL=on|off")?;
                 let bad = || format!("--mm-supply {v:?}: expected RAIL=on|off with RAIL 1-3");
@@ -581,6 +599,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .map_err(|e| format!("--history: {e}"))?;
             }
             "--watch" => o.watch = Some(parse_u32(it.next().ok_or("--watch needs ADDR")?)?),
+            "--probe" => o.probe = Some(parse_u32(it.next().ok_or("--probe needs ADDR")?)?),
             "--req-reads" => {
                 o.req_reads = Some(it.next().ok_or("--req-reads needs FILE")?.clone());
             }
@@ -801,6 +820,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         m.adc_mut().set_input(k, c, v);
     }
     m.watch = o.watch.map(|w| tc1797::map::canonical(w) & !3);
+    m.call_probe = o.probe;
     if o.pcp_profile {
         m.pcp_profile = Some(std::collections::HashMap::new());
     }
@@ -832,10 +852,13 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     for (k, cfg) in &o.mli_adc {
         m.attach_mli(*k, Box::new(board::extadc::ExtAdc::new(cfg.clone())));
     }
+    if let Some((k, ss)) = o.cj125 {
+        m.attach_ssc(k, Box::new(board::cj125::Cj125::new(ss)));
+    }
     for &(k, ssoc, word) in &o.ssc_reply {
         m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
     }
-    m.use_jit = !o.no_jit;
+    m.use_jit = !o.no_jit && o.probe.is_none();
     if !o.no_ssw {
         m.ssw_handoff();
     }
@@ -1278,6 +1301,27 @@ fn boot(args: &[String]) -> Result<(), String> {
                 .map(|(i, v)| format!("{name}{:<2}={v:08x}", row.0 * 8 + i))
                 .collect();
             println!("      {}", line.join(" "));
+        }
+    }
+    if let Some(p) = o.probe {
+        // Calls grouped by return address and first argument, most first.
+        let mut by: std::collections::BTreeMap<(u32, u32), (u64, tc1797::ProbeHit)> =
+            std::collections::BTreeMap::new();
+        for h in &m.probe_hits {
+            by.entry((h.ra, h.d[0])).or_insert((0, *h)).0 += 1;
+        }
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+        println!(
+            "  probe {p:#010x}: {} call(s) from {} (return address, d4) pair(s)",
+            m.probe_hits.len(),
+            v.len()
+        );
+        for ((ra, d4), (n, h)) in v {
+            println!(
+                "    ra {ra:#010x} d4 {d4:#010x} ({d4:>5}) x{n:<6} first @{}: d5 {:#x} d6 {:#x} d7 {:#x} a4 {:#010x}",
+                h.cycle, h.d[1], h.d[2], h.d[3], h.a4
+            );
         }
     }
     for h in &m.watch_hits {
