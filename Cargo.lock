@@ -26,6 +26,13 @@ name = "engine"
 version = "0.0.1"
 
 [[package]]
+name = "j2534"
+version = "0.0.1"
+dependencies = [
+ "bridge",
+]
+
+[[package]]
 name = "pcp"
 version = "0.0.1"
 dependencies = [

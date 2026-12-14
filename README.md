@@ -136,6 +136,20 @@ opendash's adapter address to this machine. Real time is 180 M instructions per 
 a stderr line every ten seconds says how close the run keeps to it (about 0.9 with the
 JIT on a Ryzen 9 9950X3D).
 
+Windows tools that speak J2534 (PIWIS-style testers, GDS2, PCMflash…) reach the same
+emulated SM3 through `tc179x_j2534.dll` (`crates/j2534`), a pass-thru DLL of its own.
+Build it for the application's bitness and register it, as administrator, where the
+application runs:
+
+```powershell
+cargo build --release -p j2534 --target i686-pc-windows-msvc   # 32-bit tools
+.\crates\j2534egister.ps1 -Dll32 target\i686-pc-windows-msvcelease	c179x_j2534.dll -Server <emulator-ip>:777
+```
+
+It carries CAN and ISO 15765 (flow control, pass/block filters, padding, loopback,
+periodic messages); `cargo run -p j2534 --example uds -- HOST:PORT 22F189 1003` talks
+UDS through it to a running `tc179x sm3`.
+
 ## Layout
 
 | Path | What |
@@ -148,6 +162,7 @@ JIT on a Ryzen 9 9950X3D).
 | `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, EGR valve |
 | `crates/a2l/` | Reader for ASAM MCD-2 MC (A2L) files: measurements and their conversions |
 | `crates/session/` | Drives the ECU and records a boot trace |
+| `crates/j2534/` | J2534 pass-thru DLL whose adapter is the emulated SM3 |
 | `crates/tc179x/` | Command-line front end |
 
 ## Provenance of the ISA
