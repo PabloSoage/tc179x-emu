@@ -23,7 +23,7 @@ pub mod map;
 pub mod mli;
 pub mod periph;
 pub mod pmu;
-mod ports;
+pub mod ports;
 pub mod wdt;
 
 pub use machine::{Access, AotEngine, AotRunResult, ERASED, Machine, PCP_PC_TAG, Quiet, QuietEnd};

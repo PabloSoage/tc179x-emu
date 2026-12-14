@@ -631,6 +631,8 @@ pub struct Regs {
     pub(crate) wdt: crate::wdt::Wdt,
     /// The DMA controller's state.
     pub dma: crate::dma::Dma,
+    /// Pins of ports 0-11 the board drives: (mask, levels).
+    pub(crate) pin_ext: [(u16, u16); crate::ports::PORTS],
     /// MLI0 and MLI1 receivers and the devices on their links.
     pub(crate) mlis: [crate::mli::Mli; 2],
     /// Writes the MLI move engines have to make to memory (the machine owns it):
@@ -913,6 +915,9 @@ impl Regs {
             if let Some(b) = self.mli_read(a) {
                 return b;
             }
+        }
+        if let Some(b) = self.port_in_byte(a) {
+            return b;
         }
         if a & !3 == crate::pmu::FSR {
             return (self.dflash.fsr(self.now) >> (8 * (a & 3))) as u8;

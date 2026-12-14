@@ -242,7 +242,7 @@ impl Machine {
             jit.pages
                 .map_region(r.region.start, r.region.len, r.bytes.as_ptr(), true);
         }
-        Self {
+        let mut m = Self {
             flash,
             rams,
             regs: periph::Regs::default(),
@@ -283,7 +283,9 @@ impl Machine {
             jit_dirty_ranges: Vec::new(),
             aot: None,
             aot_active: false,
-        }
+        };
+        m.regs.port_reset();
+        m
     }
 
     /// A machine from an Intel HEX image (only its program-flash window is used).
@@ -544,6 +546,11 @@ impl Machine {
     #[must_use]
     pub fn ssc_frames(&self) -> (&[crate::periph::SscFrame], [u64; 2]) {
         (&self.regs.ssc_frames, self.regs.ssc_count)
+    }
+
+    /// The board drives pin `bit` of port `port` (0-11) to `level`, or lets it go.
+    pub fn set_pin(&mut self, port: usize, bit: u32, level: Option<bool>) {
+        self.regs.set_pin(port, bit, level);
     }
 
     /// Connect `dev` to the far end of MLI module `module` (0 or 1).

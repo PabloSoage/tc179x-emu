@@ -221,7 +221,7 @@ struct Gtc {
 /// The input-side state of one unit.
 #[derive(Clone, Debug, Default)]
 pub struct Io {
-    inputs: u64,
+    pub(crate) inputs: u64,
     fpc_out: u8,
     dcm: [Dcm; 4],
     pll: Pll,

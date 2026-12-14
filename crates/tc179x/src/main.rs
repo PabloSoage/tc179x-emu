@@ -48,7 +48,7 @@ fn main() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR] [--stop-leaving-flash] [--history N] [--no-ssw]
-              [--no-jit] [--aot LIBRARY] [--census FROM]
+              [--no-jit] [--aot LIBRARY] [--census FROM] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
@@ -125,6 +125,7 @@ struct Opts {
     no_ssw: bool,
     no_jit: bool,
     mli_adc: Vec<(usize, board::extadc::Config)>,
+    pins: Vec<(usize, u32, bool)>,
     census: Option<u64>,
     aot: Option<String>,
     out: Option<String>,
@@ -232,6 +233,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         no_ssw: false,
         no_jit: false,
         mli_adc: Vec::new(),
+        pins: Vec::new(),
         census: None,
         aot: None,
         out: None,
@@ -293,6 +295,18 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--run-traps" => o.run_traps = true,
             "--no-ssw" => o.no_ssw = true,
             "--no-jit" => o.no_jit = true,
+            "--pin" => {
+                let v = it.next().ok_or("--pin needs P.N=0|1")?;
+                let bad = || format!("--pin {v:?}: expected P.N=0|1 (port 0-11, pin 0-15)");
+                let (pn, l) = v.split_once('=').ok_or_else(bad)?;
+                let (p, n) = pn.split_once('.').ok_or_else(bad)?;
+                let (p, n): (usize, u32) =
+                    (p.parse().map_err(|_| bad())?, n.parse().map_err(|_| bad())?);
+                if p >= tc1797::ports::PORTS || n > 15 || !(l == "0" || l == "1") {
+                    return Err(bad());
+                }
+                o.pins.push((p, n, l == "1"));
+            }
             "--mli-adc" => {
                 let v = it
                     .next()
@@ -752,6 +766,9 @@ fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
             mm.set_answers(t);
         }
         m.attach_ssc(1, Box::new(mm));
+    }
+    for &(p, n, l) in &o.pins {
+        m.set_pin(p, n, Some(l));
     }
     for (k, cfg) in &o.mli_adc {
         m.attach_mli(*k, Box::new(board::extadc::ExtAdc::new(cfg.clone())));

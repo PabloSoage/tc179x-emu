@@ -9,9 +9,15 @@
 //! IN8–23 = P3.0–15, IN24–39 = P4.0–15, IN40–47 = P8.0–7, IN48–55 = P9.0–7; on the
 //! alternate outputs 1/2/3 of those pins GPTA0/GPTA1/LTCA2 drive OUTn of the same n.
 //!
+//! `Pn_IN` (+24H) reads the pins of ports 0-11: an output pin reads what it drives; an
+//! input pin reads the level the board puts on it ([`Regs::set_pin`]), else the GPTA input
+//! line it carries, else its pull device (Table 9-7: `0X01B` pull-down, `0X10B` pull-up,
+//! the reset state; port 4 has no pull devices). `Pn_IOCRx` reset to `2020 2020H`.
+//!
 //! `[SUP]`: OMR is applied byte by byte as the bus hands it over, so a set and a reset of
 //! the same pin in one write leave it reset; the LTCA2 alternate output is not followed;
-//! input pins are left to the wheel and the board parts that drive them.
+//! a floating input without pull device reads 0; an alternate output that is not a GPTA
+//! line reads back `Pn_OUT`; open-drain outputs read what they drive.
 
 use crate::gpta::Cell;
 use crate::periph::Regs;
@@ -21,6 +27,9 @@ const PORT_BASE: u32 = 0xF000_0C00;
 const OUT: u32 = 0x00;
 const OMR: u32 = 0x04;
 const IOCR0: u32 = 0x10;
+const IN: u32 = 0x24;
+/// Ports 0-11 sit at `PORT_BASE + n·0x100`.
+pub const PORTS: usize = 12;
 
 /// The GPTA input line pin `bit` of port `port` carries, if any.
 fn in_line(port: u32, bit: u32) -> Option<u8> {
@@ -49,8 +58,75 @@ fn pin_of(line: u8) -> Option<(u32, u32)> {
 }
 
 impl Regs {
+    /// Put the reset value of `Pn_IOCRx` (every pin an input with pull-up) in the latch.
+    pub(crate) fn port_reset(&mut self) {
+        for port in 0..PORTS as u32 {
+            for k in 0..16 {
+                self.latch
+                    .insert(PORT_BASE + 0x100 * port + IOCR0 + k, 0x20);
+            }
+        }
+    }
+
+    /// The board drives pin `bit` of port `port` to `level`, or lets it go (`None`).
+    pub fn set_pin(&mut self, port: usize, bit: u32, level: Option<bool>) {
+        let (mask, lv) = &mut self.pin_ext[port];
+        match level {
+            Some(l) => {
+                *mask |= 1 << bit;
+                if l {
+                    *lv |= 1 << bit;
+                } else {
+                    *lv &= !(1 << bit);
+                }
+            }
+            None => *mask &= !(1 << bit),
+        }
+    }
+
+    /// A byte of `Pn_IN`, for addresses in it.
+    pub(crate) fn port_in_byte(&self, a: u32) -> Option<u8> {
+        if !(PORT_BASE..PORT_BASE + 0x100 * PORTS as u32).contains(&a) {
+            return None;
+        }
+        let (port, off) = ((a - PORT_BASE) / 0x100, a & 0xff);
+        if !(IN..IN + 4).contains(&off) {
+            return None;
+        }
+        if off >= IN + 2 {
+            return Some(0);
+        }
+        Some((self.port_in(port) >> (8 * (off - IN))) as u8)
+    }
+
+    /// The level of every pin of `port`, as `Pn_IN` shows it.
+    fn port_in(&self, port: u32) -> u16 {
+        let base = PORT_BASE + 0x100 * port;
+        let out = u16::from_le_bytes([self.byte(base + OUT), self.byte(base + OUT + 1)]);
+        let (mask, lv) = self.pin_ext[port as usize];
+        let mut v = 0u16;
+        for bit in 0..16 {
+            let pc = self.pin_control(port, bit);
+            let line = in_line(port, bit);
+            let level = if pc & 0b1000 != 0 {
+                match (pc & 0b11, line) {
+                    (0, _) | (_, None) => out >> bit & 1 != 0,
+                    (_, Some(l)) => self.gpta.units[0].io.inputs >> l & 1 != 0,
+                }
+            } else if mask >> bit & 1 != 0 {
+                lv >> bit & 1 != 0
+            } else if let Some(l) = line {
+                self.gpta.units[0].io.inputs >> l & 1 != 0
+            } else {
+                pc & 0b11 == 0b10 && port != 4
+            };
+            v |= u16::from(level) << bit;
+        }
+        v
+    }
+
     pub(crate) fn is_port(a: u32) -> bool {
-        (PORT_BASE + 0x200..PORT_BASE + 0xA00).contains(&a)
+        (PORT_BASE..PORT_BASE + 0x100 * PORTS as u32).contains(&a)
     }
 
     /// Pin control PCx of pin `bit` of port `port` (IOCR nibble).
@@ -188,5 +264,33 @@ mod tests {
             let (p, b) = pin_of(line).unwrap();
             assert_eq!(in_line(p, b), Some(line));
         }
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn pin_levels_follow_pulls_outputs_and_the_board() {
+        let mut r = Regs::default();
+        r.port_reset();
+        let p1 = PORT_BASE + 0x100;
+        // Reset: inputs with pull-up read 1; port 4 has no pull devices.
+        assert_eq!(r.read(p1 + IN), 0xFF);
+        assert_eq!(r.read(PORT_BASE + 0x400 + IN), 0);
+        // P1.0 as a general-purpose output driving 0, P1.1 with a pull-down.
+        r.write(p1 + IOCR0, 0x80);
+        r.write(p1 + IOCR0 + 1, 0x10);
+        r.write(p1 + OUT, 0x00);
+        assert_eq!(r.read(p1 + IN) & 3, 0);
+        r.write(p1 + OMR, 0x01); // set P1.0
+        assert_eq!(r.read(p1 + IN) & 3, 1);
+        // The board pulls P1.2 low and P1.1 high.
+        r.set_pin(1, 2, Some(false));
+        r.set_pin(1, 1, Some(true));
+        assert_eq!(r.read(p1 + IN) & 7, 0b011);
+        r.set_pin(1, 1, None);
+        assert_eq!(r.read(p1 + IN) & 2, 0, "back to its pull-down");
     }
 }
