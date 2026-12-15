@@ -111,7 +111,10 @@ pub fn run(m: &mut Machine, opt: RunOptions) -> BootTrace {
             *prof.entry(pc).or_default() += 1;
         }
         if opt.break_at == Some(pc) && steps > 0 {
-            break Stop::Break(pc);
+            if m.break_skip == 0 {
+                break Stop::Break(pc);
+            }
+            m.break_skip -= 1;
         }
         ring[head & (cap - 1)] = pc;
         head = head.wrapping_add(1);

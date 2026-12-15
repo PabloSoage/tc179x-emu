@@ -20,6 +20,7 @@ use tricore::{Cpu, FlatMem, csfr};
 
 /// Instructions between re-pins of `--hold` bytes when not sampling. Small enough that the
 /// firmware cannot run far on an unheld value, large enough not to slow the run.
+mod canrx;
 mod gui;
 mod rig;
 
@@ -57,13 +58,13 @@ fn main() -> ExitCode {
   tc179x hex2bin --flash <image> --out <file>
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
-              [--break ADDR] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
+              [--break ADDR[@SKIP]] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -162,12 +163,13 @@ pub(crate) struct Opts {
     poke: Vec<(u32, u8)>,
     hold: Vec<(u32, u8)>,
     /// Frames other bus nodes send the ECU: (frame, period in CPU cycles).
-    can_rx: Vec<(tc1797::can::Frame, u64)>,
+    can_rx: Vec<canrx::PeriodicFrame>,
     count: Vec<u32>,
     dump: Vec<(u32, u32, String)>,
     /// File for the RAM addresses each `--req` read while it was answered.
     req_reads: Option<String>,
     break_at: Option<u32>,
+    break_skip: u64,
     stop_leaving_flash: bool,
     profile: bool,
     pcp_profile: bool,
@@ -234,34 +236,7 @@ pub(crate) struct Opts {
     cam_low: Option<f64>,
 }
 
-/// `NODE:ID=HEX@MS`: a frame (11-bit id up to 0x7FF, 29-bit above) sent every MS ms.
-fn parse_can_rx(v: &str) -> Result<(tc1797::can::Frame, u64), String> {
-    let bad =
-        || format!("--can-rx {v:?}: expected NODE:ID=HEX@MS, e.g. 0:0x420=0011223344556677@20");
-    let (node, rest) = v.split_once(':').ok_or_else(bad)?;
-    let (id, rest) = rest.split_once('=').ok_or_else(bad)?;
-    let (hex, ms) = rest.split_once('@').ok_or_else(bad)?;
-    let node: u8 = node.parse().map_err(|_| bad())?;
-    let id = parse_u32(id)?;
-    let ms: f64 = ms.parse().map_err(|_| bad())?;
-    if node > 3 || hex.len() % 2 != 0 || hex.len() > 16 || ms <= 0.0 {
-        return Err(bad());
-    }
-    let mut data = [0u8; 8];
-    for (i, d) in data.iter_mut().enumerate().take(hex.len() / 2) {
-        *d = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
-    }
-    let frame = tc1797::can::Frame {
-        node,
-        id,
-        ext: id > 0x7FF,
-        dlc: (hex.len() / 2) as u8,
-        data,
-    };
-    Ok((frame, (ms * 1e-3 * F_CPU) as u64))
-}
-
-fn parse_u32(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_u32(s: &str) -> Result<u32, String> {
     let t = s.trim_start_matches("0x").replace('_', "");
     u32::from_str_radix(&t, if s.starts_with("0x") { 16 } else { 10 })
         .map_err(|e| format!("bad number {s:?}: {e}"))
@@ -296,6 +271,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         dump: Vec::new(),
         req_reads: None,
         break_at: None,
+        break_skip: 0,
         stop_leaving_flash: false,
         profile: false,
         pcp_profile: false,
@@ -396,7 +372,14 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .parse()
                     .map_err(|e| format!("--chunk: {e}"))?;
             }
-            "--break" => o.break_at = Some(parse_u32(it.next().ok_or("--break needs ADDR")?)?),
+            "--break" => {
+                let v = it.next().ok_or("--break needs ADDR[@N]")?;
+                let (a, n) = v.split_once('@').unwrap_or((v, "0"));
+                o.break_at = Some(parse_u32(a)?);
+                o.break_skip = n
+                    .parse()
+                    .map_err(|_| format!("--break {v:?}: bad hit count"))?;
+            }
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
             "--pcp-profile" => o.pcp_profile = true,
@@ -699,7 +682,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--can-rx" => {
                 let v = it.next().ok_or("--can-rx needs NODE:ID=HEX@MS")?;
-                o.can_rx.push(parse_can_rx(v)?);
+                o.can_rx.push(canrx::PeriodicFrame::parse(v, F_CPU)?);
             }
             "--hold" => {
                 let v = it.next().ok_or("--hold needs ADDR=BYTE")?;
@@ -898,6 +881,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     }
     m.watch = o.watch.map(|w| tc1797::map::canonical(w) & !3);
     m.call_probe = o.probe;
+    m.break_skip = o.break_skip;
     if o.pcp_profile {
         m.pcp_profile = Some(std::collections::HashMap::new());
     }
@@ -1225,7 +1209,10 @@ fn boot(args: &[String]) -> Result<(), String> {
         || !o.can_rx.is_empty()
         || o.census.is_some()
         || o.t15_off_at.is_some();
-    let mut can_next: Vec<u64> = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
+    let mut can_rx = o.can_rx.clone();
+    for p in &mut can_rx {
+        p.arm(m.cycles());
+    }
     let window = match (sampling, windowed) {
         (true, false) => o.sample,
         (true, true) => o.sample.min(HOLD_WINDOW),
@@ -1288,11 +1275,8 @@ fn boot(args: &[String]) -> Result<(), String> {
             }
             let t = run(&mut m, chunk);
             done += t.steps;
-            for ((f, period), next) in o.can_rx.iter().zip(can_next.iter_mut()) {
-                while m.cycles() >= *next {
-                    m.can_receive(f);
-                    *next += period;
-                }
+            for p in &mut can_rx {
+                p.send_due(&mut m);
             }
             if let Some((e, at)) = &mut eng {
                 step_engine(&mut m, e, at, &o.engine_sensors, &egr);
@@ -1521,6 +1505,22 @@ fn boot(args: &[String]) -> Result<(), String> {
             .map(|((node, id), n)| format!("n{node}:{id:#x}x{n}"))
             .collect();
         println!("  can: {} frame(s) sent: {}", out.len(), v.join(" "));
+    }
+    let rx = m.can_rx_objects();
+    if !rx.is_empty() {
+        let v: Vec<String> = rx
+            .iter()
+            .map(|&(node, id, ext, mask, dlc, n)| {
+                let full = if ext { 0x1fff_ffff } else { 0x7ff };
+                let m = if mask == full {
+                    String::new()
+                } else {
+                    format!("&{mask:#x}")
+                };
+                format!("n{node}:{id:#x}{m}/{dlc}(mo{n})")
+            })
+            .collect();
+        println!("  can: {} receive object(s): {}", rx.len(), v.join(" "));
     }
     if !m.pcp_channels.is_empty() {
         let v: Vec<String> = m

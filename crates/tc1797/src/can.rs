@@ -288,6 +288,36 @@ impl Regs {
         }
     }
 
+    /// Receive objects the software has set up: valid, receive-enabled, standard mode, on a
+    /// node list. Each is `(node, identifier, extended, acceptance mask, DLC, object)`.
+    #[must_use]
+    pub fn can_rx_objects(&self) -> Vec<(u8, u32, bool, u32, u8, usize)> {
+        use stat::{DIR, MSGVAL, RXEN};
+        (0..MO_COUNT)
+            .filter_map(|n| {
+                let st = self.can.stat[n];
+                let list = list_of(st);
+                if !(1..=4).contains(&list)
+                    || st & (MSGVAL | RXEN) != (MSGVAL | RXEN)
+                    || st & DIR != 0
+                    || self.can_message_mode(n) != 0
+                {
+                    return None;
+                }
+                let ar = self.word_u32(mo_reg(n, 0x18));
+                let amr = self.word_u32(mo_reg(n, 0x0C));
+                let ext = ar & (1 << 29) != 0;
+                let (id, mask) = if ext {
+                    (ar & 0x1fff_ffff, amr & 0x1fff_ffff)
+                } else {
+                    ((ar >> 18) & 0x7ff, (amr >> 18) & 0x7ff)
+                };
+                let dlc = self.byte(mo_reg(n, 0x03)) & 0x0f;
+                Some(((list - 1) as u8, id, ext, mask, dlc, n))
+            })
+            .collect()
+    }
+
     /// Deliver a frame from the bus to the first matching receive object of its node's
     /// list. Returns the object that took it, if any.
     pub fn can_receive(&mut self, f: &Frame) -> Option<usize> {
@@ -421,5 +451,11 @@ mod tests {
             data: [0; 8],
         };
         assert_eq!(m.can_receive(&f), None);
+    }
+
+    #[test]
+    fn receive_objects_are_listed() {
+        let m = setup();
+        assert_eq!(m.can_rx_objects(), vec![(0, 0x7E0, false, 0x7ff, 8, 1)]);
     }
 }

@@ -13,8 +13,7 @@ pub struct Rig {
     /// MultiCAN node the diagnostic tool is on.
     pub node: u8,
     hold: Vec<(u32, u8)>,
-    can_rx: Vec<(tc1797::can::Frame, u64)>,
-    can_next: Vec<u64>,
+    can_rx: Vec<crate::canrx::PeriodicFrame>,
     eng: Option<(engine::Engine, u64)>,
     sensors: Vec<EngineSensor>,
     egr: Vec<(String, [usize; 2])>,
@@ -40,13 +39,15 @@ impl Rig {
             .iter()
             .map(|(n, legs)| (n.clone(), legs.map(|leg| crate::add_leg_meter(&mut m, leg))))
             .collect();
-        let can_next = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
+        let mut can_rx = o.can_rx.clone();
+        for p in &mut can_rx {
+            p.arm(m.cycles());
+        }
         let mut r = Self {
             m,
             node: o.node,
             hold: o.hold.clone(),
-            can_rx: o.can_rx.clone(),
-            can_next,
+            can_rx,
             eng,
             sensors: o.engine_sensors.clone(),
             egr,
@@ -75,11 +76,8 @@ impl Ecu for Rig {
             let chunk = left.min(HOLD_WINDOW);
             advance_machine(&mut self.m, chunk, &mut self.ring, &mut self.head)?;
             left -= chunk;
-            for ((f, period), next) in self.can_rx.iter().zip(self.can_next.iter_mut()) {
-                while self.m.cycles() >= *next {
-                    self.m.can_receive(f);
-                    *next += period;
-                }
+            for p in &mut self.can_rx {
+                p.send_due(&mut self.m);
             }
             if let Some((e, at)) = &mut self.eng {
                 step_engine(&mut self.m, e, at, &self.sensors, &self.egr);

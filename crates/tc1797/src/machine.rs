@@ -126,6 +126,8 @@ pub struct Machine {
     /// function entry, usually); the JIT and AOT lanes do not see it, so set
     /// [`Machine::use_jit`] off.
     pub call_probe: Option<u32>,
+    /// Hits of the breakpoint to let pass before stopping (`boot --break ADDR@N`).
+    pub break_skip: u64,
     /// Executions of [`Machine::call_probe`], the first [`PROBE_MAX`].
     pub probe_hits: Vec<ProbeHit>,
     /// PC of the instruction being executed (for the watchpoint).
@@ -307,6 +309,7 @@ impl Machine {
             census: None,
             watch_hits: Vec::new(),
             call_probe: None,
+            break_skip: 0,
             probe_hits: Vec::new(),
             cur_pc: 0,
             cur_ra: 0,
@@ -671,6 +674,12 @@ impl Machine {
     /// Take the CAN frames the firmware has transmitted since the last call.
     pub fn can_outbox(&mut self) -> Vec<crate::can::Frame> {
         std::mem::take(&mut self.regs.can.outbox)
+    }
+
+    /// Receive message objects the software has set up (see `Regs::can_rx_objects`).
+    #[must_use]
+    pub fn can_rx_objects(&self) -> Vec<(u8, u32, bool, u32, u8, usize)> {
+        self.regs.can_rx_objects()
     }
 
     /// Is `addr` in program flash (either view)?
