@@ -631,6 +631,10 @@ pub struct Regs {
     pub ssc_ports: SscPorts,
     /// Devices on the MSC modules' downstream channels.
     pub msc_ports: MscPorts,
+    /// Devices on the ASC lines (LIN buses).
+    pub asc_ports: crate::asc::AscPorts,
+    /// ASC line state.
+    pub(crate) asc: [crate::asc::AscLine; 2],
     /// The first [`SSC_TRACE`] frames from cycle [`Regs::ssc_trace_from`] on.
     pub ssc_frames: Vec<SscFrame>,
     /// First CPU cycle whose SSC frames are kept in [`Regs::ssc_frames`].
@@ -649,7 +653,7 @@ pub struct Regs {
     /// Per STM comparator: the STM value of its next match.
     stm_match: [u64; 2],
     /// Earliest cycle at which a timed event (STM match) is due.
-    next_event: u64,
+    pub(crate) next_event: u64,
     /// Service request nodes whose SRR is set.
     pending: std::collections::BTreeSet<u32>,
     /// Whether `arb_cpu`/`arb_pcp` hold the current arbitration; cleared when a node
@@ -843,6 +847,9 @@ impl Regs {
             self.mli_service();
         }
         self.msc_service();
+        if self.now >= self.asc_due() {
+            self.asc_service();
+        }
         self.update_next_event();
     }
 
@@ -872,7 +879,8 @@ impl Regs {
                     .copied()
                     .min()
                     .unwrap_or(u64::MAX),
-            );
+            )
+            .min(self.asc_due());
     }
 
     /// Command frames that have ended: raise the command frame interrupt where
@@ -1175,6 +1183,10 @@ impl Regs {
     /// hardware's transmit buffer lets a second frame follow the one being received. BSY
     /// reads clear.
     fn after_write(&mut self, a: u32) {
+        if Self::is_asc(a) {
+            self.asc_after_write(a);
+            return;
+        }
         for (i, &b) in SSC_BASES.iter().enumerate() {
             if a == b + ssc::TB + 1 {
                 let tx = u16::from_le_bytes([self.byte(b + ssc::TB), self.byte(b + ssc::TB + 1)]);

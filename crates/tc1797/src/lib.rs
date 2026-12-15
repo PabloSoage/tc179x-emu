@@ -11,6 +11,7 @@
 //! ports (as far as they reach the GPTA), DMA and the PCP.
 
 pub mod adc;
+pub mod asc;
 pub mod boot;
 pub mod can;
 pub mod census;

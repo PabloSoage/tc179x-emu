@@ -7,12 +7,14 @@
 //! **Status:** the injector power-stage IC on SSC0 ([`psic`]) as a register file and the
 //! monitoring module on SSC1 ([`mm`]) as far as the firmware has needed it, the
 //! output-stage chip on MSC0 as far as its cut of the injectors goes ([`mscstage`]), the CJ125
-//! lambda-sensor interface ([`cj125`]), and an
-//! analogue front end on the far end of an MLI link ([`extadc`]). The
+//! lambda-sensor interface ([`cj125`]), an
+//! analogue front end on the far end of an MLI link ([`extadc`]), and LIN slaves on an ASC
+//! line ([`lin`]). The
 //! EEPROM and the pin map are still to come.
 
 pub mod cj125;
 pub mod extadc;
+pub mod lin;
 pub mod lm74;
 pub mod mm;
 pub mod mscstage;

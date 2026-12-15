@@ -64,7 +64,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -183,6 +183,8 @@ pub(crate) struct Opts {
     irq_trace: Vec<(bool, u8)>,
     /// Attach the injector power-stage IC model to SSC0.
     psic: bool,
+    /// LIN slaves: ASC module and the `--lin` description.
+    lin: Vec<(usize, String)>,
     /// Attach the monitoring module model to SSC1.
     mm: bool,
     /// Attach a CJ125 lambda-sensor interface: (SSC module, slave select).
@@ -281,6 +283,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         ltc_trace_only: Vec::new(),
         irq_trace: Vec::new(),
         psic: false,
+        lin: Vec::new(),
         mm: false,
         cj125: None,
         lm74: None,
@@ -395,6 +398,16 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 }
             }
             "--psic" => o.psic = true,
+            "--lin" => {
+                let v = it.next().ok_or("--lin needs M:ID=HEX,...")?;
+                let (m, rest) = v.split_once(':').ok_or("--lin takes M:ID=HEX[/c|/e],...")?;
+                let m: usize = m.parse().map_err(|_| format!("--lin {v:?}: bad module"))?;
+                if m > 1 {
+                    return Err(format!("--lin {v:?}: ASC module is 0 or 1"));
+                }
+                board::lin::LinSlave::parse(rest)?;
+                o.lin.push((m, rest.to_string()));
+            }
             "--t15-off-at" => {
                 let v = it.next().ok_or("--t15-off-at needs N (instructions)")?;
                 let n: u64 = v.parse().map_err(|e| format!("--t15-off-at {v:?}: {e}"))?;
@@ -904,6 +917,9 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         ic.stage_cut = Some(stage.cut.clone());
         m.attach_msc(0, Box::new(stage));
         m.attach_ssc(0, Box::new(ic));
+    }
+    for (asc, v) in &o.lin {
+        m.attach_asc(*asc, Box::new(board::lin::LinSlave::parse(v)?));
     }
     if o.mm {
         let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
@@ -1538,6 +1554,24 @@ fn boot(args: &[String]) -> Result<(), String> {
         );
         for f in &m.pcp_faults {
             println!("  pcp fault: {f:?}");
+        }
+    }
+    for i in 0..2 {
+        let l = m.asc_line(i);
+        if l.sent + l.received > 0 {
+            let v: Vec<String> = l
+                .trace
+                .iter()
+                .take(64)
+                .map(|&(_, tx, b)| format!("{}{b:02x}", if tx { ">" } else { "<" }))
+                .collect();
+            println!(
+                "  asc{i}: {} byte(s) sent, {} received, {:.0} bit/s now; first: {}",
+                l.sent,
+                l.received,
+                m.asc_baud(i),
+                v.join(" ")
+            );
         }
     }
     println!("  adc conversions: {:?}", m.adc_conversions());

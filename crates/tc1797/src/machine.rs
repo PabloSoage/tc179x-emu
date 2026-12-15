@@ -625,6 +625,23 @@ impl Machine {
 
     /// Hang a device on the downstream channel of MSC module `module` (0 or 1), next to
     /// those already there.
+    pub fn attach_asc(&mut self, module: usize, dev: Box<dyn crate::asc::AscDevice>) {
+        self.regs.asc_ports.0[module].push(dev);
+    }
+
+    /// Line state of ASC `module` (bytes sent and received, the first ones on the bus).
+    #[must_use]
+    pub fn asc_line(&self, module: usize) -> &crate::asc::AscLine {
+        &self.regs.asc[module]
+    }
+
+    /// Current baud rate of ASC `module`.
+    #[must_use]
+    pub fn asc_baud(&self, module: usize) -> f64 {
+        self.regs.asc_baud(module)
+    }
+
+    /// Attach a device to MSC `module`'s downstream channel.
     pub fn attach_msc(&mut self, module: usize, dev: Box<dyn crate::periph::MscDevice>) {
         self.regs.msc_ports.0[module].push(dev);
     }
