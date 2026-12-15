@@ -63,7 +63,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -226,7 +226,8 @@ pub(crate) struct Opts {
     engine_sensors: Vec<EngineSensor>,
     /// Valve motors (`egr`, `throttle`, `vsw`) and their two legs, as the GPTA input
     /// lines their pins are read back on: (opening leg, closing leg).
-    engine_valves: Vec<(String, [(usize, u8); 2])>,
+    /// Valve name and its two legs.
+    engine_valves: Vec<(String, [Leg; 2])>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -594,16 +595,25 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                         engine::Engine::VALVES.join(", ")
                     ));
                 }
-                let bad = || format!("{a} {arg:?}: expected U.IN,U.IN, e.g. 0.45,0.46");
-                let mut legs = [(0usize, 0u8); 2];
+                let bad = || {
+                    format!(
+                        "{a} {arg:?}: expected two legs, each an input line U.IN or an LTC output U.LK, e.g. 0.45,0.46 or 2.L7,2.L6"
+                    )
+                };
+                let mut legs = [(0usize, 0u8, false); 2];
                 let parts: Vec<&str> = v.split(',').collect();
                 if parts.len() != 2 {
                     return Err(bad());
                 }
                 for (leg, p) in legs.iter_mut().zip(parts) {
                     let (u, l) = p.split_once('.').ok_or_else(bad)?;
-                    *leg = (u.parse().map_err(|_| bad())?, l.parse().map_err(|_| bad())?);
-                    if leg.0 > 1 || leg.1 > 55 {
+                    let (l, ltc) = l.strip_prefix('L').map_or((l, false), |k| (k, true));
+                    *leg = (
+                        u.parse().map_err(|_| bad())?,
+                        l.parse().map_err(|_| bad())?,
+                        ltc,
+                    );
+                    if (ltc && (leg.0 > 2 || leg.1 > 63)) || (!ltc && (leg.0 > 1 || leg.1 > 55)) {
                         return Err(bad());
                     }
                 }
@@ -984,6 +994,18 @@ fn uds(args: &[String]) -> Result<(), String> {
     send_requests(&mut m, &o.reqs, o.req_reads.as_deref())
 }
 
+/// A valve leg: GPTA unit, input line or LTC, and whether it is an LTC's output.
+pub(crate) type Leg = (usize, u8, bool);
+
+/// A meter on a valve leg: an input line, or an LTC output with `ltc`.
+pub(crate) fn add_leg_meter(m: &mut Machine, (u, l, ltc): Leg) -> usize {
+    if ltc {
+        m.add_ltc_meter(u, l)
+    } else {
+        m.add_meter(u, l)
+    }
+}
+
 /// An engine quantity on an ADC input, or as a square wave on a GPTA input line: the
 /// sensor's curve as (physical, volts or Hz) points.
 #[derive(Clone, Debug)]
@@ -1222,13 +1244,18 @@ fn boot(args: &[String]) -> Result<(), String> {
     let egr: Vec<(String, [usize; 2])> = o
         .engine_valves
         .iter()
-        .map(|(n, legs)| (n.clone(), legs.map(|(u, line)| m.add_meter(u, line))))
+        .map(|(n, legs)| (n.clone(), legs.map(|leg| add_leg_meter(&mut m, leg))))
         .collect();
-    let scan: Vec<(usize, u8, usize)> = if o.duty_scan {
-        (0..2)
+    // (unit, input line or LTC, is an LTC, meter)
+    let scan: Vec<(usize, u8, bool, usize)> = if o.duty_scan {
+        let lines = (0..2)
             .flat_map(|u| (0..56u8).map(move |l| (u, l)))
-            .map(|(u, l)| (u, l, m.add_meter(u, l)))
-            .collect()
+            .map(|(u, l)| (u, l, false, m.add_meter(u, l)))
+            .collect::<Vec<_>>();
+        let ltcs = (0..3)
+            .flat_map(|u| (0..64u8).map(move |k| (u, k)))
+            .map(|(u, k)| (u, k, true, m.add_ltc_meter(u, k)));
+        lines.into_iter().chain(ltcs).collect()
     } else {
         Vec::new()
     };
@@ -1425,10 +1452,12 @@ fn boot(args: &[String]) -> Result<(), String> {
         }
     }
     if !scan.is_empty() {
-        // Share of the run each input line spent high, for the lines that switched.
+        // Share of the run each input line (U.N) and LTC output (U.LK) spent high, for
+        // those that switched.
         let mut line = String::new();
-        for &(u, l, i) in &scan {
+        for &(u, l, ltc, i) in &scan {
             if let Some(d) = m.take_duty(i).filter(|d| *d > 0.001 && *d < 0.999) {
+                let l = if ltc { format!("L{l}") } else { l.to_string() };
                 line += &format!(" {u}.{l}={d:.3}");
             }
         }

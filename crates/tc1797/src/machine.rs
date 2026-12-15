@@ -496,6 +496,11 @@ impl Machine {
         self.regs.add_meter(u, line)
     }
 
+    /// Measure how long LTC `k` of GPTA unit `u` keeps its output high.
+    pub fn add_ltc_meter(&mut self, u: usize, k: u8) -> usize {
+        self.regs.add_ltc_meter(u, k)
+    }
+
     /// Share of time high of meter `i` since the last call.
     pub fn take_duty(&mut self, i: usize) -> Option<f64> {
         self.regs.take_duty(i)

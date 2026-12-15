@@ -38,7 +38,7 @@ impl Rig {
         let egr = o
             .engine_valves
             .iter()
-            .map(|(n, legs)| (n.clone(), legs.map(|(u, line)| m.add_meter(u, line))))
+            .map(|(n, legs)| (n.clone(), legs.map(|leg| crate::add_leg_meter(&mut m, leg))))
             .collect();
         let can_next = o.can_rx.iter().map(|&(_, p)| m.cycles() + p).collect();
         let mut r = Self {

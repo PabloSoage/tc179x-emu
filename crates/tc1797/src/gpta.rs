@@ -774,6 +774,7 @@ impl Regs {
         }
         self.echo_output(u, k, level);
         self.probe_output(u, k, level);
+        self.meter_output(u, k, level);
         self.pin_follow(u, Cell::Ltc(k), level);
         self.gtc_ltc_edge(u, k, level);
         if u != 0 || self.word_u32(BASES[0] + MRACTL) & 1 == 0 {

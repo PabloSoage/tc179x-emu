@@ -252,10 +252,14 @@ pub struct Tone {
 
 /// The share of time an input line spends high: the mean voltage a load sees on an
 /// output pin (an H-bridge leg, a PWM-driven valve), read back on the line it carries.
+/// Or the same for an LTC's output, for outputs that go to no pin read back (those
+/// shifted out to an output-stage chip over the MSC, say).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Meter {
-    /// Unit and input line.
+    /// Unit and input line, or unit and LTC when `ltc`.
     pub on: (usize, u8),
+    /// Measures an LTC's output instead of an input line.
+    pub ltc: bool,
     /// CPU cycles spent high since `since`, up to `rose` when the line is high now.
     high: u64,
     /// Start of the measuring window.
@@ -446,7 +450,12 @@ impl Regs {
         }
         io.inputs ^= 1 << line;
         let now = self.now;
-        for m in self.gpta.meters.iter_mut().filter(|m| m.on == (u, line)) {
+        for m in self
+            .gpta
+            .meters
+            .iter_mut()
+            .filter(|m| !m.ltc && m.on == (u, line))
+        {
             if level {
                 m.rose = now;
             } else {
@@ -462,6 +471,7 @@ impl Regs {
         let now = self.now;
         self.gpta.meters.push(Meter {
             on: (u, line),
+            ltc: false,
             high: 0,
             since: now,
             rose: now,
@@ -473,8 +483,14 @@ impl Regs {
     /// was added), and start a new window. `None` for an empty window or no such meter.
     pub fn take_duty(&mut self, i: usize) -> Option<f64> {
         let now = self.now;
-        let (u, line) = self.gpta.meters.get(i)?.on;
-        let high_now = bit(self.gpta.units[u].io.inputs, line);
+        let Meter {
+            on: (u, line), ltc, ..
+        } = *self.gpta.meters.get(i)?;
+        let high_now = if ltc {
+            self.gpta.units[u].ltc_out(usize::from(line))
+        } else {
+            bit(self.gpta.units[u].io.inputs, line)
+        };
         let m = &mut self.gpta.meters[i];
         let span = now - m.since;
         let mut high = m.high;
@@ -557,6 +573,38 @@ impl Regs {
                     push(at, e.invert);
                     push(at + width.max(1), !e.invert);
                 }
+            }
+        }
+    }
+
+    /// Measure how long LTC `k` of unit `u` keeps its output high; returns the meter's
+    /// index for [`Regs::take_duty`].
+    pub fn add_ltc_meter(&mut self, u: usize, k: u8) -> usize {
+        let now = self.now;
+        let high = self.gpta.units[u].ltc_out(usize::from(k));
+        self.gpta.meters.push(Meter {
+            on: (u, k),
+            ltc: true,
+            high: 0,
+            since: now,
+            rose: if high { now } else { 0 },
+        });
+        self.gpta.meters.len() - 1
+    }
+
+    /// LTC `k` of unit `u` drove its output to `level`: advance the meters on it.
+    pub(crate) fn meter_output(&mut self, u: usize, k: usize, level: bool) {
+        let now = self.now;
+        for m in self
+            .gpta
+            .meters
+            .iter_mut()
+            .filter(|m| m.ltc && m.on == (u, k as u8))
+        {
+            if level {
+                m.rose = now;
+            } else {
+                m.high += now - m.rose.max(m.since);
             }
         }
     }
@@ -1280,6 +1328,19 @@ mod tests {
     }
 
     /// A meter reads the share of time high of a line, window by window.
+    #[test]
+    fn ltc_meter_reads_the_output_not_an_input_line() {
+        let mut r = Regs::default();
+        let i = r.add_ltc_meter(2, 7);
+        r.now = 100;
+        r.gpta_input(2, 7, true); // an input line of the same number: not measured
+        r.meter_output(2, 7, true);
+        r.now = 400;
+        r.meter_output(2, 7, false);
+        r.now = 1000;
+        assert_eq!(r.take_duty(i), Some(0.3));
+    }
+
     #[test]
     fn meter_reads_the_share_of_time_high() {
         let mut r = Regs::default();
