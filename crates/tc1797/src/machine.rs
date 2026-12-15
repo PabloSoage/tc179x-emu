@@ -568,7 +568,7 @@ impl Machine {
     /// The output lines of GPTA0 and GPTA1 that a cell drives (see
     /// [`crate::periph::Regs::gpta_outputs`]).
     #[must_use]
-    pub fn gpta_outputs(&self) -> [Vec<(usize, crate::gpta::Cell)>; 2] {
+    pub fn gpta_outputs(&self) -> [Vec<(usize, crate::gpta::Cell)>; 3] {
         self.regs.gpta_outputs()
     }
 

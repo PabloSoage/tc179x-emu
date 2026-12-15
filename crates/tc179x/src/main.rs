@@ -62,9 +62,9 @@ fn main() -> ExitCode {
               [--no-jit] [--aot LIBRARY] [--census FROM] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
-              [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
+              [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -215,6 +215,10 @@ pub(crate) struct Opts {
     timing: tc1797::periph::Timing,
     periph: Option<(u32, u32)>,
     adc: Vec<(usize, usize, f64)>,
+    /// ADC channels that follow the crank angle.
+    adc_crank: Vec<tc1797::adc::CrankInput>,
+    /// Changes made part-way through the run, in instruction order: a drive scenario.
+    at: Vec<(u64, At)>,
     a2l: Option<String>,
     show: Vec<String>,
     sample: u64,
@@ -302,6 +306,8 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         timing: tc1797::periph::Timing::default(),
         periph: None,
         adc: Vec::new(),
+        at: Vec::new(),
+        adc_crank: Vec::new(),
         a2l: None,
         show: Vec::new(),
         sample: 0,
@@ -529,15 +535,18 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--adc" => {
                 let v = it.next().ok_or("--adc needs K.CH=VOLTS")?;
-                let bad = || format!("--adc {v:?}: expected K.CH=VOLTS, e.g. 0.3=2.5");
-                let (kc, volts) = v.split_once('=').ok_or_else(bad)?;
-                let (k, c) = kc.split_once('.').ok_or_else(bad)?;
-                let (k, c): (usize, usize) =
-                    (k.parse().map_err(|_| bad())?, c.parse().map_err(|_| bad())?);
-                if k > 2 || c > 15 {
-                    return Err(bad());
-                }
-                o.adc.push((k, c, volts.parse().map_err(|_| bad())?));
+                o.adc.push(parse_adc(v)?);
+            }
+            "--adc-crank" => {
+                let v = it.next().ok_or("--adc-crank needs K.CH@DEG:VOLTS,...")?;
+                o.adc_crank.push(parse_adc_crank(v)?);
+            }
+            "--at" => {
+                let v = it
+                    .next()
+                    .ok_or("--at needs N:adc:K.CH=VOLTS or N:engine:KEY=VALUE")?;
+                o.at.push(parse_at(v, &o.engine_params)?);
+                o.at.sort_by_key(|a| a.0);
             }
             "--a2l" => o.a2l = Some(it.next().ok_or("--a2l needs FILE")?.clone()),
             "--show" => o.show.push(it.next().ok_or("--show needs NAME")?.clone()),
@@ -892,6 +901,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     for &(k, c, v) in &o.adc {
         m.adc_mut().set_input(k, c, v);
     }
+    m.adc_mut().crank_inputs.clone_from(&o.adc_crank);
     m.watch = o.watch.map(|w| tc1797::map::canonical(w) & !3);
     m.call_probe = o.probe;
     m.break_skip = o.break_skip;
@@ -1224,7 +1234,8 @@ fn boot(args: &[String]) -> Result<(), String> {
         || !o.engine.is_empty()
         || !o.can_rx.is_empty()
         || o.census.is_some()
-        || o.t15_off_at.is_some();
+        || o.t15_off_at.is_some()
+        || !o.at.is_empty();
     let mut can_rx = o.can_rx.clone();
     for p in &mut can_rx {
         p.arm(m.cycles());
@@ -1263,6 +1274,7 @@ fn boot(args: &[String]) -> Result<(), String> {
         Vec::new()
     };
     let mut next_sample = o.sample;
+    let mut at_next = 0;
     let t = if window > 0 {
         let mut done = 0;
         // Per-PC counts summed over every window, not just the last one.
@@ -1279,6 +1291,15 @@ fn boot(args: &[String]) -> Result<(), String> {
             }
             if sampling {
                 chunk = chunk.min(next_sample - done);
+            }
+            while let Some((when, change)) = o.at.get(at_next) {
+                if done < *when {
+                    chunk = chunk.min(when - done);
+                    break;
+                }
+                change.apply(&mut m, eng.as_mut().map(|(e, _)| e));
+                println!("  @{done:>11}  {change}");
+                at_next += 1;
             }
             if let Some((at, line)) = &o.t15_off_at {
                 if done >= *at {
@@ -2424,4 +2445,93 @@ fn sm3(args: &[String]) -> Result<(), String> {
     );
     let mut ecu = spawn_rig(&o, !o.flat_out);
     bridge::sm3::serve(listener, &mut ecu, &mut |s| eprintln!("{s}")).map_err(|e| e.to_string())
+}
+
+/// A change made part-way through a run (`--at`).
+#[derive(Clone, Debug)]
+enum At {
+    /// An ADC input to a new voltage: (converter, channel, volts).
+    Adc(usize, usize, f64),
+    /// An engine model figure to a new value, as `key=value`.
+    Engine(String),
+}
+
+impl At {
+    fn apply(&self, m: &mut tc1797::Machine, engine: Option<&mut engine::Engine>) {
+        match self {
+            Self::Adc(k, c, v) => m.adc_mut().set_input(*k, *c, *v),
+            Self::Engine(kv) => {
+                if let Some(e) = engine {
+                    // Checked when parsed.
+                    let _ = e.p.set(kv);
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Adc(k, c, v) => write!(f, "adc {k}.{c} = {v} V"),
+            Self::Engine(kv) => write!(f, "engine {kv}"),
+        }
+    }
+}
+
+/// `K.CH=VOLTS`, an ADC input.
+fn parse_adc(v: &str) -> Result<(usize, usize, f64), String> {
+    let bad = || format!("--adc {v:?}: expected K.CH=VOLTS, e.g. 0.3=2.5");
+    let (kc, volts) = v.split_once('=').ok_or_else(bad)?;
+    let (k, c) = kc.split_once('.').ok_or_else(bad)?;
+    let (k, c): (usize, usize) = (k.parse().map_err(|_| bad())?, c.parse().map_err(|_| bad())?);
+    if k > 2 || c > 15 {
+        return Err(bad());
+    }
+    Ok((k, c, volts.parse().map_err(|_| bad())?))
+}
+
+/// `N:adc:K.CH=VOLTS` or `N:engine:KEY=VALUE`, N in instructions (`_` allowed).
+fn parse_at(v: &str, params: &engine::Params) -> Result<(u64, At), String> {
+    let bad = || format!("--at {v:?}: expected N:adc:K.CH=VOLTS or N:engine:KEY=VALUE");
+    let mut parts = v.splitn(3, ':');
+    let (Some(n), Some(kind), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(bad());
+    };
+    let n: u64 = n.replace('_', "").parse().map_err(|_| bad())?;
+    let change = match kind {
+        "adc" => {
+            let (k, c, volts) = parse_adc(rest)?;
+            At::Adc(k, c, volts)
+        }
+        "engine" => {
+            params.clone().set(rest)?;
+            At::Engine(rest.to_string())
+        }
+        _ => return Err(bad()),
+    };
+    Ok((n, change))
+}
+
+/// `K.CH@DEG:VOLTS,...`: an ADC channel following the crank angle (0–720° from the
+/// wheel's first tooth after the gap).
+fn parse_adc_crank(v: &str) -> Result<tc1797::adc::CrankInput, String> {
+    let bad = || format!("--adc-crank {v:?}: expected K.CH@DEG:VOLTS,..., e.g. 0.14@0:0.5,360:1.4");
+    let (kc, pts) = v.split_once('@').ok_or_else(bad)?;
+    let (kernel, ch, _) = parse_adc(&format!("{kc}=0"))?;
+    let mut points = pts
+        .split(',')
+        .map(|p| {
+            let (a, u) = p.split_once(':').ok_or_else(bad)?;
+            Ok((
+                a.trim()
+                    .parse::<f64>()
+                    .map_err(|_| bad())?
+                    .rem_euclid(720.0),
+                u.trim().parse::<f64>().map_err(|_| bad())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(tc1797::adc::CrankInput { kernel, ch, points })
 }

@@ -330,6 +330,13 @@ impl Wheel {
         }
     }
 
+    /// Crank angle (0–720°, from the first tooth after the gap of the cycle's first
+    /// revolution) at CPU cycle `t`.
+    #[must_use]
+    pub fn angle_at(&self, t: u64) -> f64 {
+        (t.saturating_sub(self.t0) as f64 / self.cycles_per_degree()).rem_euclid(720.0)
+    }
+
     /// CPU cycles per crank degree.
     fn cycles_per_degree(&self) -> f64 {
         2.0 * self.half_tooth() as f64 * f64::from(self.teeth) / 360.0

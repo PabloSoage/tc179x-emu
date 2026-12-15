@@ -168,11 +168,77 @@ pub struct Kernel {
     pub conversions: u64,
 }
 
+/// A channel whose voltage follows the crank angle (a cylinder pressure sensor, say):
+/// a table over the 720° cycle of the crank wheel, read when each conversion ends.
+#[derive(Clone, Debug)]
+pub struct CrankInput {
+    /// Kernel.
+    pub kernel: usize,
+    /// Channel.
+    pub ch: usize,
+    /// (crank angle 0–720° from the wheel's first tooth after the gap, volts), sorted by
+    /// angle; linear between points and around the end of the cycle.
+    pub points: Vec<(f64, f64)>,
+}
+
+impl CrankInput {
+    /// The voltage at crank angle `a` (any value; taken modulo 720°).
+    #[must_use]
+    pub fn volts(&self, a: f64) -> f64 {
+        let p = &self.points;
+        match p.len() {
+            0 => return 0.0,
+            1 => return p[0].1,
+            _ => {}
+        }
+        let a = a.rem_euclid(720.0);
+        let i = p.iter().position(|&(x, _)| x > a).unwrap_or(p.len());
+        let (lo, hi) = if i == 0 || i == p.len() {
+            // Between the last point and the first one of the next cycle.
+            let (l, h) = (p[p.len() - 1], p[0]);
+            let a = if a < l.0 { a + 720.0 } else { a };
+            return lerp((l.0, l.1), (h.0 + 720.0, h.1), a);
+        } else {
+            (p[i - 1], p[i])
+        };
+        lerp(lo, hi, a)
+    }
+}
+
+#[cfg(test)]
+mod crank_tests {
+    use super::CrankInput;
+
+    #[test]
+    fn crank_input_interpolates_and_wraps_around_the_cycle() {
+        let c = CrankInput {
+            kernel: 0,
+            ch: 14,
+            points: vec![(100.0, 1.0), (200.0, 3.0), (700.0, 1.0)],
+        };
+        assert!((c.volts(150.0) - 2.0).abs() < 1e-9);
+        assert!((c.volts(200.0) - 3.0).abs() < 1e-9);
+        assert!((c.volts(450.0) - 2.0).abs() < 1e-9);
+        // 700 -> 100 + 720 runs through 0: flat at 1 V here.
+        assert!((c.volts(10.0) - 1.0).abs() < 1e-9);
+        assert!((c.volts(820.0) - 1.0).abs() < 1e-9, "taken modulo 720");
+    }
+}
+
+fn lerp(lo: (f64, f64), hi: (f64, f64), a: f64) -> f64 {
+    if hi.0 <= lo.0 {
+        return lo.1;
+    }
+    lo.1 + (hi.1 - lo.1) * (a - lo.0) / (hi.0 - lo.0)
+}
+
 /// The ADC module.
 #[derive(Clone, Debug, Default)]
 pub struct Adc {
     /// Kernels ADC0, ADC1, ADC2.
     pub kernels: [Kernel; 3],
+    /// Channels that follow the crank angle instead of a fixed input.
+    pub crank_inputs: Vec<CrankInput>,
     /// Earliest cycle at which the model has something to do.
     pub(crate) due: u64,
 }
@@ -519,6 +585,17 @@ impl Regs {
             _ => 0xffc,
         };
         let mtm7 = r.ch == 7 && self.adc_word(k, reg::GLOBCFG) & (1 << 4) != 0;
+        if let (Some(ci), Some(w)) = (
+            self.adc
+                .crank_inputs
+                .iter()
+                .find(|c| c.kernel == k && c.ch == r.ch),
+            &self.gpta.wheel,
+        ) {
+            let v = ci.volts(w.angle_at(self.now));
+            let code = (v / VAREF * 4095.0).round().clamp(0.0, 4095.0);
+            self.adc.kernels[k].input[r.ch] = code as u16;
+        }
         let kn = &mut self.adc.kernels[k];
         let mut raw = u32::from(kn.input[r.ch]);
         if mtm7 {

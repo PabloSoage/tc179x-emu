@@ -367,11 +367,40 @@ impl Unit {
 
     /// The OMCR byte (OMGn, OMLn) of output line `out` (0–111).
     fn out_byte(&self, out: usize) -> u32 {
-        let g = out / 8;
-        let idx = if out % 8 < 4 { 3 } else { 2 } + 2 * (13 - g);
+        let idx = if self.ltca {
+            // LTCA2 (Figure 22-90, p. 2111): FIFO position 1 is LIMCRL0 (the last word
+            // written, on top), OMCRL/H g at 9 + 2g / 10 + 2g for g = 0-3 (OUT0-31) and
+            // 17 + 2(g-10) / 18 + 2(g-10) for g = 10-13 (OUT80-111).
+            let pos = match out {
+                0..=31 => 9 + 2 * (out / 8),
+                80..=111 => 17 + 2 * ((out - 80) / 8),
+                _ => return 0,
+            } + usize::from(out % 8 >= 4);
+            MRA_WORDS - pos
+        } else {
+            let g = out / 8;
+            (if out % 8 < 4 { 3 } else { 2 }) + 2 * (13 - g)
+        };
         self.mra
             .get(idx)
             .map_or(0, |w| (w >> (8 * (out % 4))) & 0x7f)
+    }
+
+    /// LTCA2's cell driving its output line `out` (UM Table 22-21, p. 2105, and
+    /// `LTCA2_OMCRLg`, p. 2132): one LTC group per pin group (IOG0-3: LTCG0-3; OG3-6, that
+    /// is OUT80-111: LTCG2, 3, 0, 1), OMLn picks the cell, OMGn must be XX1B (anything else
+    /// forces the line low).
+    fn ltca_out_cell(&self, out: usize) -> Option<Cell> {
+        let group = match out {
+            0..=31 => out / 8,
+            80..=111 => [2, 3, 0, 1][(out - 80) / 8],
+            _ => return None,
+        };
+        let byte = self.out_byte(out);
+        if (byte >> 4) & 1 == 0 {
+            return None;
+        }
+        Some(Cell::Ltc(8 * group + (byte & 7) as usize))
     }
 
     /// The cell driving output line `out` (0–111: IOG0–6 are OUT0–55, OG0–6 OUT56–111)
@@ -381,6 +410,9 @@ impl Unit {
     pub(crate) fn out_cell(&self, out: usize) -> Option<Cell> {
         if out >= 112 || self.mra.len() < 30 {
             return None;
+        }
+        if self.ltca {
+            return self.ltca_out_cell(out);
         }
         let byte = self.out_byte(out);
         let line = (byte & 7) as usize;
@@ -454,7 +486,7 @@ pub struct Gpta {
     pub(crate) pulses: Vec<(usize, u64, u64)>,
     /// Per unit (0, 1): the input lines whose pin is on that unit's alternate output, with
     /// the cell OMCR puts on it. `None` after OMCR or a port's IOCR changed.
-    pub(crate) pin_map: Option<[Vec<(u8, Cell)>; 2]>,
+    pub(crate) pin_map: Option<[Vec<(u8, Cell)>; 3]>,
     /// Per unit (0, 1): the LTCs some GTC captures (GIMG2/3), as a bit mask. `None` after
     /// the multiplexer array changed.
     pub(crate) gtc_ltc_map: Option<[u64; 2]>,
@@ -499,14 +531,14 @@ impl Default for Gpta {
 impl Regs {
     /// The output lines of each GPTA unit (0, 1) driven by a cell: (OUT line, cell).
     #[must_use]
-    pub fn gpta_outputs(&self) -> [Vec<(usize, Cell)>; 2] {
+    pub fn gpta_outputs(&self) -> [Vec<(usize, Cell)>; 3] {
         let f = |u: usize| {
             (0..112)
                 .filter_map(|o| self.gpta.units[u].out_cell(o).map(|c| (o, c)))
                 .filter(|&(o, _)| self.gpta.units[u].out_byte(o) != 0) // unprogrammed
                 .collect()
         };
-        [f(0), f(1)]
+        [f(0), f(1), f(2)]
     }
 
     /// Every unit's timer cells (see [`Unit::timers`]).
@@ -996,6 +1028,22 @@ mod tests {
         g.ctr[0] = 2;
         g.mra[MRA_WORDS - 1] = 0xB6;
         assert_eq!(g.input_div(0, ck, 1), 0);
+    }
+
+    /// LTCA2's output multiplexer: OMCRH0 (FIFO position 10) puts LTC07 on OUT5 and
+    /// OUT6; OMCRL10 (position 17) takes LTC group 2 onto OUT80; OMGn other than XX1B
+    /// leaves the line undriven.
+    #[test]
+    fn ltca2_outputs_follow_its_own_omcr() {
+        let gpta = Gpta::default();
+        let mut u = gpta.units[2].clone();
+        u.mra[MRA_WORDS - 10] = 0x0017_1700; // OMCRH0: OUT5, OUT6 <- OMG1 line 7
+        u.mra[MRA_WORDS - 17] = 0x0000_0013; // OMCRL10: OUT80 <- OMG1 line 3
+        assert_eq!(u.out_cell(5), Some(Cell::Ltc(7)));
+        assert_eq!(u.out_cell(6), Some(Cell::Ltc(7)));
+        assert_eq!(u.out_cell(4), None);
+        assert_eq!(u.out_cell(80), Some(Cell::Ltc(16 + 3)));
+        assert_eq!(u.out_cell(40), None, "OUT32-79 do not exist on LTCA2");
     }
 
     fn w32(r: &mut Regs, a: u32, v: u32) {

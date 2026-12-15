@@ -7,7 +7,9 @@
 //! general-purpose output, 1X01B/1X10B/1X11B alternate outputs 1–3), port n at
 //! `F000 0C00H + n·100H` (p. 9-6). GPTA input lines (Tables 9-14..9-24): IN0–7 = P2.8–15,
 //! IN8–23 = P3.0–15, IN24–39 = P4.0–15, IN40–47 = P8.0–7, IN48–55 = P9.0–7; on the
-//! alternate outputs 1/2/3 of those pins GPTA0/GPTA1/LTCA2 drive OUTn of the same n.
+//! alternate outputs 1/2 of those pins GPTA0/GPTA1 drive OUTn of the same n; on
+//! alternate output 3 LTCA2 drives its own numbering (Table 22-26, p. 2143): P2.8-15 =
+//! OUT0-7, P3 = OUT8-23, P4.0-7 = OUT24-31, P4.8-15 = OUT0-7, P8/P9 none.
 //!
 //! `Pn_IN` (+24H) reads the pins of ports 0-11: an output pin reads what it drives; an
 //! input pin reads the level the board puts on it ([`Regs::set_pin`]), else the GPTA input
@@ -15,7 +17,8 @@
 //! the reset state; port 4 has no pull devices). `Pn_IOCRx` reset to `2020 2020H`.
 //!
 //! `[SUP]`: OMR is applied byte by byte as the bus hands it over, so a set and a reset of
-//! the same pin in one write leave it reset; the LTCA2 alternate output is not followed;
+//! the same pin in one write leave it reset; LTCA2 outputs are followed only on pins
+//! that carry a GPTA input line;
 //! a floating input without pull device reads 0; an alternate output that is not a GPTA
 //! line reads back `Pn_OUT`; open-drain outputs read what they drive.
 
@@ -30,6 +33,27 @@ const IOCR0: u32 = 0x10;
 const IN: u32 = 0x24;
 /// Ports 0-11 sit at `PORT_BASE + n·0x100`.
 pub const PORTS: usize = 12;
+
+/// LTCA2's output line on the pin that carries GPTA input line `line` (its alternate
+/// output 3), if any (Table 22-26).
+fn ltca_out_line(line: u8) -> Option<usize> {
+    let l = usize::from(line);
+    match l {
+        0..=31 => Some(l),
+        32..=39 => Some(l - 32),
+        _ => None,
+    }
+}
+
+/// The unit and output line behind alternate output `alt` (1-3) of the pin that
+/// carries GPTA input line `line`.
+fn alt_out(alt: u8, line: u8) -> Option<(usize, usize)> {
+    match alt {
+        1 | 2 => Some((usize::from(alt) - 1, usize::from(line))),
+        3 => Some((2, ltca_out_line(line)?)),
+        _ => None,
+    }
+}
 
 /// The GPTA input line pin `bit` of port `port` carries, if any.
 fn in_line(port: u32, bit: u32) -> Option<u8> {
@@ -222,15 +246,14 @@ impl Regs {
             }
             let level = match pc & 0b11 {
                 0 => out >> bit & 1 != 0,
-                1 | 2 => {
-                    let u = usize::from(pc & 0b11) - 1;
-                    match self.gpta.units[u].out_cell(usize::from(line)) {
+                alt => match alt_out(alt, line) {
+                    Some((u, o)) => match self.gpta.units[u].out_cell(o) {
                         Some(Cell::Ltc(k)) => self.gpta.units[u].ltc_out(k),
                         Some(Cell::Gtc(k)) => self.gtc_out(u, k),
                         None => false,
-                    }
-                }
-                _ => continue,
+                    },
+                    None => false,
+                },
             };
             self.gpta_input(0, line, level);
             self.gpta_input(1, line, level);
@@ -240,11 +263,11 @@ impl Regs {
     /// Cell `c` of GPTA unit `u` drove its output to `level`: pins whose alternate
     /// output is that unit's OUT line fed by `c` carry it to the input lines.
     pub(crate) fn pin_follow(&mut self, u: usize, c: Cell, level: bool) {
-        if u > 1 {
+        if u > 2 {
             return;
         }
         if self.gpta.pin_map.is_none() {
-            self.gpta.pin_map = Some([self.pin_list(0), self.pin_list(1)]);
+            self.gpta.pin_map = Some([self.pin_list(0), self.pin_list(1), self.pin_list(2)]);
         }
         let Some(map) = &self.gpta.pin_map else {
             return;
@@ -265,7 +288,8 @@ impl Regs {
                 if pc & 0b1000 == 0 || usize::from(pc & 0b11) != u + 1 {
                     return None;
                 }
-                Some((line, self.gpta.units[u].out_cell(usize::from(line))?))
+                let (_, out) = alt_out(pc & 0b11, line)?;
+                Some((line, self.gpta.units[u].out_cell(out)?))
             })
             .collect()
     }
@@ -316,6 +340,17 @@ mod tests {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+
+    /// Alternate output 3 is LTCA2 with its own numbering (Table 22-26): P4.13 is OUT5.
+    #[test]
+    fn ltca2_alternate_outputs_use_their_own_numbering() {
+        assert_eq!(alt_out(1, 37), Some((0, 37)));
+        assert_eq!(alt_out(2, 37), Some((1, 37)));
+        assert_eq!(alt_out(3, in_line(4, 13).unwrap()), Some((2, 5)));
+        assert_eq!(alt_out(3, in_line(4, 2).unwrap()), Some((2, 26)));
+        assert_eq!(alt_out(3, in_line(3, 0).unwrap()), Some((2, 8)));
+        assert_eq!(alt_out(3, in_line(8, 0).unwrap()), None);
+    }
 
     #[test]
     fn pin_levels_follow_pulls_outputs_and_the_board() {
