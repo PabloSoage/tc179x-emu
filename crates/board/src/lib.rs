@@ -5,7 +5,8 @@
 //! Cayenne's sensors and actuators.
 //!
 //! **Status:** the injector power-stage IC on SSC0 ([`psic`]) as a register file and the
-//! monitoring module on SSC1 ([`mm`]) as far as the firmware has needed it, the CJ125
+//! monitoring module on SSC1 ([`mm`]) as far as the firmware has needed it, the
+//! output-stage chip on MSC0 as far as its cut of the injectors goes ([`mscstage`]), the CJ125
 //! lambda-sensor interface ([`cj125`]), and an
 //! analogue front end on the far end of an MLI link ([`extadc`]). The
 //! EEPROM and the pin map are still to come.
@@ -14,6 +15,7 @@ pub mod cj125;
 pub mod extadc;
 pub mod lm74;
 pub mod mm;
+pub mod mscstage;
 pub mod psic;
 
 /// Which engine the board is wired for. The first target is the Porsche Cayenne (92A

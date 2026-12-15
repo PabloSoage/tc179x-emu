@@ -63,7 +63,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=U.IN,U.IN]] [--can-rx N:ID=HEX@MS] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -173,6 +173,7 @@ pub(crate) struct Opts {
     pcp_profile: bool,
     /// SSC frames to list in the report.
     ssc_trace: usize,
+    ssc_trace_from: u64,
     /// LTC output changes to keep and print (the last ones), with a unit.cell filter.
     ltc_trace: usize,
     ltc_trace_only: Vec<(u8, u8)>,
@@ -298,6 +299,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         profile: false,
         pcp_profile: false,
         ssc_trace: 0,
+        ssc_trace_from: 0,
         ltc_trace: 0,
         ltc_trace_only: Vec::new(),
         irq_trace: Vec::new(),
@@ -516,11 +518,12 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 o.ssc_reply.push((m, s, parse_u32(w)? as u16));
             }
             "--ssc-trace" => {
-                o.ssc_trace = it
-                    .next()
-                    .ok_or("--ssc-trace needs N")?
+                let v = it.next().ok_or("--ssc-trace needs N[@CYCLE]")?;
+                let (n, from) = v.split_once('@').unwrap_or((v, "0"));
+                o.ssc_trace = n.parse().map_err(|e| format!("--ssc-trace {v:?}: {e}"))?;
+                o.ssc_trace_from = from
                     .parse()
-                    .map_err(|e| format!("--ssc-trace: {e}"))?;
+                    .map_err(|e| format!("--ssc-trace {v:?}: {e}"))?;
             }
             "--periph" => {
                 let v = it.next().ok_or("--periph needs START..END")?;
@@ -895,11 +898,23 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     if o.ltc_trace > 0 {
         m.set_ltc_trace(o.ltc_trace, &o.ltc_trace_only);
     }
+    // The monitoring module's shut-off line (WDA) cuts the power stages of the PSIC.
+    let wda = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if o.psic {
-        m.attach_ssc(0, Box::new(board::psic::PowerStageIc::new(PSIC_SELECT)));
+        let mut ic = board::psic::PowerStageIc::new(PSIC_SELECT);
+        if o.mm {
+            ic.wda = Some(wda.clone());
+        }
+        // The function computer's own shut-off path: a register of the chip on MSC0.
+        let stage = board::mscstage::MscStage::new();
+        ic.stage_cut = Some(stage.cut.clone());
+        m.attach_msc(0, Box::new(stage));
+        m.attach_ssc(0, Box::new(ic));
     }
     if o.mm {
         let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
+        wda.store(mm.wda(), std::sync::atomic::Ordering::Relaxed);
+        mm.wda_line = wda;
         mm.t15 = o.t15;
         mm.supplies = o.supplies;
         mm.t15_line = o.t15_off_at.as_ref().map(|(_, l)| l.clone());
@@ -926,6 +941,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     for &(k, ssoc, word) in &o.ssc_reply {
         m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
     }
+    m.ssc_trace_from(o.ssc_trace_from);
     m.use_jit = !o.no_jit && o.probe.is_none();
     if let Some(f) = &o.dflash_in {
         let bytes = std::fs::read(f).map_err(|e| format!("--dflash {f}: {e}"))?;
@@ -1505,8 +1521,8 @@ fn boot(args: &[String]) -> Result<(), String> {
     let (frames, count) = m.ssc_frames();
     if count.iter().any(|&n| n > 0) {
         println!(
-            "  ssc: {} frame(s) on ssc0, {} on ssc1; first ones:",
-            count[0], count[1]
+            "  ssc: {} frame(s) on ssc0, {} on ssc1; first ones (from cycle {}):",
+            count[0], count[1], o.ssc_trace_from
         );
         for f in frames.iter().take(o.ssc_trace) {
             println!(

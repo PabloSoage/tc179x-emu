@@ -589,6 +589,11 @@ impl Machine {
         &self.regs.wdt
     }
 
+    /// Keep SSC frames in the trace only from CPU cycle `at` on.
+    pub fn ssc_trace_from(&mut self, at: u64) {
+        self.regs.ssc_trace_from = at;
+    }
+
     /// SSC frames traced (the first [`crate::periph::SSC_TRACE`]) and counted per module.
     #[must_use]
     pub fn ssc_frames(&self) -> (&[crate::periph::SscFrame], [u64; 2]) {
@@ -608,6 +613,12 @@ impl Machine {
     /// Connect `dev` to the far end of MLI module `module` (0 or 1).
     pub fn attach_mli(&mut self, module: usize, dev: Box<dyn crate::mli::MliPeer>) {
         self.regs.mlis[module].peer = Some(dev);
+    }
+
+    /// Hang a device on the downstream channel of MSC module `module` (0 or 1), next to
+    /// those already there.
+    pub fn attach_msc(&mut self, module: usize, dev: Box<dyn crate::periph::MscDevice>) {
+        self.regs.msc_ports.0[module].push(dev);
     }
 
     /// Attach a slave to SSC module `module` (0 or 1), next to those already there.

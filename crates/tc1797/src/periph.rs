@@ -277,6 +277,24 @@ impl SscDevice for ConstReply {
     }
 }
 
+/// A device on the downstream channel of an MSC: takes the command frames the master
+/// sends (the word written to `DC`).
+pub trait MscDevice: Send {
+    /// One command frame.
+    fn command(&mut self, word: u32);
+}
+
+/// What hangs on each MSC's downstream channel.
+#[derive(Default)]
+pub struct MscPorts(pub [Vec<Box<dyn MscDevice>>; 2]);
+
+impl std::fmt::Debug for MscPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0.each_ref().map(Vec::len);
+        write!(f, "MscPorts({n:?})")
+    }
+}
+
 /// What hangs on each SSC: any number of slaves, each answering only under its own
 /// slave select and shifting back 0 otherwise; the word read back is their OR (nothing
 /// attached: RB reads 0).
@@ -400,6 +418,12 @@ pub mod msc {
     pub const ISR: u32 = 0x44;
     /// Interrupt set/clear (clears in bits 3:0, sets in bits 19:16; reads 0).
     pub const ISC: u32 = 0x48;
+    /// Interrupt control: ECIE (bit 7) enables the command frame interrupt on the
+    /// service request output ECIP (bits 5:4).
+    pub const ICR: u32 = 0x40;
+    /// Service request control of output SR0 (SR1 is at `SRC0 - 4`; SR2/SR3 only go to
+    /// the DMA controller). `[CIT]` §18.3.6 (PDF p. 1319).
+    pub const SRC0: u32 = 0xFC;
 }
 
 /// ADC kernel base addresses. `[CIT]` Data Sheet Table 4-1 (`ADCn_ID` at base + 8).
@@ -605,8 +629,12 @@ pub struct Regs {
     ssc_rx_pending: [u32; 2],
     /// Devices on the SSC modules.
     pub ssc_ports: SscPorts,
-    /// The first [`SSC_TRACE`] frames.
+    /// Devices on the MSC modules' downstream channels.
+    pub msc_ports: MscPorts,
+    /// The first [`SSC_TRACE`] frames from cycle [`Regs::ssc_trace_from`] on.
     pub ssc_frames: Vec<SscFrame>,
+    /// First CPU cycle whose SSC frames are kept in [`Regs::ssc_frames`].
+    pub ssc_trace_from: u64,
     /// Frames per SSC module.
     pub ssc_count: [u64; 2],
     /// Time now, in CPU clock cycles since reset (the machine advances it).
@@ -615,6 +643,9 @@ pub struct Regs {
     msc_data_due: [u64; 2],
     /// Per MSC module: when the pending command frame ends (CP falls), in cycles.
     msc_cmd_due: [u64; 2],
+    /// Per MSC module: when the command frame in flight ends and raises its interrupt
+    /// (`ICR.ECIE`), if one is.
+    msc_cmd_irq: [Option<u64>; 2],
     /// Per STM comparator: the STM value of its next match.
     stm_match: [u64; 2],
     /// Earliest cycle at which a timed event (STM match) is due.
@@ -811,6 +842,7 @@ impl Regs {
         if self.now >= self.mli_due() {
             self.mli_service();
         }
+        self.msc_service();
         self.update_next_event();
     }
 
@@ -832,7 +864,31 @@ impl Regs {
             .map(|&v| v * 2)
             .min()
             .unwrap_or(u64::MAX)
-            .min(self.mli_due());
+            .min(self.mli_due())
+            .min(
+                self.msc_cmd_irq
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .min()
+                    .unwrap_or(u64::MAX),
+            );
+    }
+
+    /// Command frames that have ended: raise the command frame interrupt where
+    /// `ICR.ECIE` enables it, on SR0 or SR1 as `ICR.ECIP` points (SR2/SR3 are DMA
+    /// requests, not modelled). `[CIT]` §18.2.7 ICR (PDF p. 1295), §18.3.6.
+    fn msc_service(&mut self) {
+        for (i, &b) in MSC_BASES.iter().enumerate() {
+            if self.msc_cmd_irq[i].is_some_and(|t| self.now >= t) {
+                self.msc_cmd_irq[i] = None;
+                let icr = self.word_u32(b + msc::ICR);
+                let sr = (icr >> 4) & 3;
+                if icr & 0x80 != 0 && sr < 2 {
+                    self.set_srr(b + msc::SRC0 - 4 * sr, true);
+                }
+            }
+        }
     }
 
     /// A compare match on comparator `i`: set CMPxIR and, if CMPxEN, raise the node chosen
@@ -1013,9 +1069,21 @@ impl Regs {
             if (b + msc::ISC..b + msc::ISC + 4).contains(&a) {
                 return true;
             }
+            if a == b + msc::DC + 3 {
+                // `[SUP]`: the word goes out once its high byte is in (the bus hands a
+                // word write over low byte first; the firmware writes words).
+                self.latch.insert(a, value);
+                let w = self.word_u32(b + msc::DC);
+                for d in &mut self.msc_ports.0[i] {
+                    d.command(w);
+                }
+                return true;
+            }
             if a == b + msc::DC {
                 self.msc_cmd_due[i] = self.now + self.timing.msc_frame;
                 *self.latch.slot(b + msc::ISR) |= 2; // DECI when it ends
+                self.msc_cmd_irq[i] = Some(self.msc_cmd_due[i]);
+                self.next_event = self.next_event.min(self.msc_cmd_due[i]);
             }
         }
         false
@@ -1117,7 +1185,7 @@ impl Regs {
                     self.latch.insert(b + ssc::RB + k as u32, v);
                 }
                 self.ssc_count[i] += 1;
-                if self.ssc_frames.len() < SSC_TRACE {
+                if self.ssc_frames.len() < SSC_TRACE && self.now >= self.ssc_trace_from {
                     self.ssc_frames.push(SscFrame {
                         module: i as u8,
                         ssoc,
@@ -1177,6 +1245,38 @@ mod tests {
         assert_eq!(m.read32(b + ssc::RSRC), 1 << 12, "CLRR clears SRR, reads 0");
         m.write32(b + ssc::RSRC, 1 << 15);
         assert_eq!(m.read32(b + ssc::RSRC), 1 << 13, "SETR sets SRR");
+    }
+
+    #[test]
+    fn msc_command_frame_reaches_the_device_and_raises_its_interrupt() {
+        struct Rec(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+        impl MscDevice for Rec {
+            fn command(&mut self, word: u32) {
+                self.0.lock().unwrap().push(word);
+            }
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut r = Regs::default();
+        r.msc_ports.0[0].push(Box::new(Rec(seen.clone())));
+        let b = MSC_BASES[0];
+        let put = |r: &mut Regs, a: u32, v: u32| {
+            for (k, x) in v.to_le_bytes().into_iter().enumerate() {
+                r.write(a + k as u32, x);
+            }
+        };
+        put(&mut r, b + msc::ICR, 0x80); // ECIE, ECIP = SR0
+        put(&mut r, b + msc::DC, 0x066D);
+        assert_eq!(*seen.lock().unwrap(), [0x066D]);
+        let src0 = b + msc::SRC0;
+        assert_eq!(r.read(src0 + 1) & 0x20, 0, "not before the frame ends");
+        r.now += r.timing.msc_frame;
+        r.tick();
+        assert_ne!(r.read(src0 + 1) & 0x20, 0, "SR0 raised at the end");
+        put(&mut r, b + msc::ICR, 0x90); // ECIP = SR1
+        put(&mut r, b + msc::DC, 0x1A6D);
+        r.now += r.timing.msc_frame;
+        r.tick();
+        assert_ne!(r.read(src0 - 4 + 1) & 0x20, 0, "SR1 raised");
     }
 
     #[test]

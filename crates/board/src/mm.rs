@@ -51,7 +51,9 @@
 //!   test. The same reply that carries terminal 15 reads the line back in bit 1, set
 //!   while the line is released; the firmware's `OCWDA` monitor sees it drop at
 //!   power-up and wants it back soon after (`DFC_OCWDACom` otherwise). `[SUP]`: the
-//!   threshold fits the test's waits (counter 5 or more, then below 4).
+//!   threshold fits the test: the pulse must get through at 4 and not at 5. The line is wired
+//!   to the injector power-stage IC too ([`MonitoringModule::wda_line`], read by
+//!   [`crate::psic::PowerStageIc::wda`]).
 //! - [`MonitoringModule::set_reply`] overrides the reply to a command, for exploring the
 //!   rest of the protocol.
 
@@ -80,8 +82,10 @@ pub const RESP_TIME_VALUE: u16 = 1;
 /// firmware reads it, see the module notes).
 pub const T15: u8 = 0x18;
 
-/// Error counter at and above which the shut-off line (WDA) is active (`[SUP]`).
-pub const WDA_ON: u8 = 4;
+/// Error counter at and above which the shut-off line (WDA) is active (`[SUP]`). The
+/// shut-off path test wants the injector test pulse through with the counter at 3–4 and
+/// cut at 5 (it raises the counter to 5 or more before the cut half), so 5, not 4.
+pub const WDA_ON: u8 = 5;
 
 /// Command whose reply carries the sensor-supply status: two bits per rail in bits 0..5
 /// (`[SUP]`: from the checks of the firmware's `Cy320` driver, which wants both bits of
@@ -112,6 +116,9 @@ pub struct MonitoringModule {
     /// The two starter-relay outputs' diagnosis codes: 3 healthy, 0 short to ground, 1
     /// and 2 the other faults.
     pub outputs: [u8; 2],
+    /// The shut-off line as other chips on the board see it: kept equal to
+    /// [`MonitoringModule::wda`] after every frame.
+    pub wda_line: std::sync::Arc<std::sync::atomic::AtomicBool>,
     answer: u32,
     answer_bytes: u8,
     reply: u16,
@@ -137,6 +144,9 @@ impl MonitoringModule {
             t15_line: None,
             supplies: [true; 3],
             outputs: [3; 2],
+            wda_line: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                ERR_CNT_START >= WDA_ON,
+            )),
             answer: 0,
             answer_bytes: 0,
             reply: IDLE,
@@ -230,6 +240,8 @@ impl SscDevice for MonitoringModule {
             }
             (None, _) => IDLE,
         };
+        self.wda_line
+            .store(self.wda(), std::sync::atomic::Ordering::Relaxed);
         std::mem::replace(&mut self.reply, next)
     }
 }
