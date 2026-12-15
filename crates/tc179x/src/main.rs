@@ -56,7 +56,7 @@ fn main() -> ExitCode {
   tc179x hexinfo --flash <image>
   tc179x scan --flash <image>
   tc179x hex2bin --flash <image> --out <file>
-  tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
+  tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile] [--pc-list FILE]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR[@SKIP]] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--access-trace FROM:FILE] [--pin P.N=0|1]
@@ -174,6 +174,8 @@ pub(crate) struct Opts {
     break_skip: u64,
     stop_leaving_flash: bool,
     profile: bool,
+    /// `--pc-list FILE`: every executed program counter, one per line.
+    pc_list: Option<String>,
     pcp_profile: bool,
     /// SSC frames to list in the report.
     ssc_trace: usize,
@@ -283,6 +285,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         break_skip: 0,
         stop_leaving_flash: false,
         profile: false,
+        pc_list: None,
         pcp_profile: false,
         ssc_trace: 0,
         ssc_trace_from: 0,
@@ -404,6 +407,10 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--stop-leaving-flash" => o.stop_leaving_flash = true,
             "--profile" => o.profile = true,
+            "--pc-list" => {
+                o.pc_list = Some(it.next().ok_or("--pc-list needs FILE")?.clone());
+                o.profile = true;
+            }
             "--pcp-profile" => o.pcp_profile = true,
             "--irq-trace" => {
                 let v = it.next().ok_or("--irq-trace needs P[,pcpC,...]")?;
@@ -1400,6 +1407,13 @@ fn boot(args: &[String]) -> Result<(), String> {
     for &a in &o.count {
         let n = t.profile.iter().find(|(pc, _)| *pc == a).map_or(0, |p| p.1);
         println!("  count: {a:#010x} executed {n} time(s)");
+    }
+    if let Some(file) = &o.pc_list {
+        let mut pcs: Vec<u32> = t.profile.iter().map(|&(pc, _)| pc).collect();
+        pcs.sort_unstable();
+        let text: String = pcs.iter().map(|pc| format!("{pc:08X}\n")).collect();
+        std::fs::write(file, text).map_err(|e| format!("--pc-list {file}: {e}"))?;
+        println!("  pc list: {} program counter(s) -> {file}", pcs.len());
     }
     if let Some(prof) = &m.pcp_profile {
         let total: u64 = prof.values().sum();
