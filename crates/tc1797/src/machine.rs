@@ -61,6 +61,17 @@ pub struct ProbeHit {
     pub ra: u32,
 }
 
+/// Most distinct (instruction, address) pairs an access trace keeps.
+pub const ACCESS_TRACE_MAX: usize = 1 << 22;
+
+/// Most distinct addresses an access trace keeps per instruction.
+pub const ACCESS_TRACE_PER_PC: u32 = 512;
+
+/// Data accesses to flash and RAM, per instruction ([`Machine::trace_accesses`]): key
+/// (PC, canonical address, width in bytes), value (reads, writes). Used to align two
+/// builds of a firmware: the same instruction in both reads the same object.
+pub type AccessTrace = std::collections::HashMap<(u32, u32, u8), (u32, u32)>;
+
 /// A write to the watched word.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchHit {
@@ -118,6 +129,13 @@ pub struct Machine {
     pub watch: Option<u32>,
     /// RAM reads to record ([`Machine::trace_reads`]): canonical byte addresses read.
     pub read_trace: Option<std::collections::BTreeMap<u32, u8>>,
+    /// Data accesses to flash and RAM per instruction, while `Some`
+    /// ([`Machine::trace_accesses`]).
+    pub access_trace: Option<AccessTrace>,
+    /// Nesting of wide slow accesses, so a 32-bit access is traced once, not per byte.
+    trace_depth: u8,
+    /// Distinct addresses traced per instruction (see [`ACCESS_TRACE_PER_PC`]).
+    trace_per_pc: std::collections::HashMap<u32, u32>,
     /// Census of peripheral accesses, while `Some` ([`crate::census`]).
     pub census: Option<crate::census::Census>,
     /// Writes seen to the watched word, the last 1024.
@@ -306,6 +324,9 @@ impl Machine {
             pcp_sources: BTreeMap::new(),
             watch: None,
             read_trace: None,
+            access_trace: None,
+            trace_depth: 0,
+            trace_per_pc: std::collections::HashMap::new(),
             census: None,
             watch_hits: Vec::new(),
             call_probe: None,
@@ -534,6 +555,49 @@ impl Machine {
             }
         }
         t
+    }
+
+    /// Start (`true`) or stop tracing data accesses to flash and RAM per instruction;
+    /// returns what was traced. While on, every access takes the slow path, and the JIT
+    /// and AOT lanes, which keep their own fast paths, must be off.
+    pub fn trace_accesses(&mut self, on: bool) -> AccessTrace {
+        let t = self.access_trace.take().unwrap_or_default();
+        self.trace_per_pc.clear();
+        self.fast_pages = self.pages.clone();
+        if on {
+            self.access_trace = Some(AccessTrace::new());
+            for p in self.fast_pages.iter_mut() {
+                *p = PAGE_SLOW;
+            }
+        }
+        t
+    }
+
+    /// Count one data access in the access trace (flash and RAM only).
+    #[inline(never)]
+    fn trace_access(&mut self, addr: u32, width: u8, write: bool) {
+        let a = map::canonical(addr);
+        if Self::flash_offset(a).is_none() && self.ram_slot(a).is_none() {
+            return;
+        }
+        let key = (self.cur_pc, a, width);
+        if let Some(t) = &mut self.access_trace {
+            if !t.contains_key(&key) {
+                // Block copies, memory tests and checksums sweep whole regions from one
+                // instruction: keep the first addresses of each, not the sweep.
+                let n = self.trace_per_pc.entry(self.cur_pc).or_default();
+                if t.len() >= ACCESS_TRACE_MAX || *n >= ACCESS_TRACE_PER_PC {
+                    return;
+                }
+                *n += 1;
+            }
+            let e = t.entry(key).or_default();
+            if write {
+                e.1 = e.1.saturating_add(1);
+            } else {
+                e.0 = e.0.saturating_add(1);
+            }
+        }
     }
 
     /// CPU clock cycles run so far.
@@ -1144,7 +1208,7 @@ impl Machine {
     /// Store `N` bytes at `addr` straight into a RAM when nothing watches the write.
     #[inline]
     fn plain_store<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) -> bool {
-        if self.watch.is_some() {
+        if self.watch.is_some() || self.access_trace.is_some() {
             return false;
         }
         match self.slot(addr) {
@@ -1228,6 +1292,9 @@ impl Machine {
     #[inline(never)]
     fn read8_slow(&mut self, addr: u32) -> u8 {
         self.touched = true;
+        if self.access_trace.is_some() && self.trace_depth == 0 {
+            self.trace_access(addr, 1, false);
+        }
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             return self.regs.dflash.read(bank, off);
         }
@@ -1272,13 +1339,25 @@ impl Machine {
     #[inline(never)]
     fn read16_slow(&mut self, addr: u32) -> u16 {
         self.touched = true;
-        u16::from(self.read8(addr)) | u16::from(self.read8(addr.wrapping_add(1))) << 8
+        if self.access_trace.is_some() && self.trace_depth == 0 {
+            self.trace_access(addr, 2, false);
+        }
+        self.trace_depth += 1;
+        let v = u16::from(self.read8(addr)) | u16::from(self.read8(addr.wrapping_add(1))) << 8;
+        self.trace_depth -= 1;
+        v
     }
 
     #[inline(never)]
     fn read32_slow(&mut self, addr: u32) -> u32 {
         self.touched = true;
-        u32::from(self.read16(addr)) | u32::from(self.read16(addr.wrapping_add(2))) << 16
+        if self.access_trace.is_some() && self.trace_depth == 0 {
+            self.trace_access(addr, 4, false);
+        }
+        self.trace_depth += 1;
+        let v = u32::from(self.read16(addr)) | u32::from(self.read16(addr.wrapping_add(2))) << 16;
+        self.trace_depth -= 1;
+        v
     }
 
     #[inline(never)]
@@ -1321,6 +1400,9 @@ impl Machine {
 
     fn write8_slow(&mut self, addr: u32, value: u8) {
         self.touched = true;
+        if self.access_trace.is_some() && self.trace_depth == 0 {
+            self.trace_access(addr, 1, true);
+        }
         if let Some((bank, off)) = crate::pmu::locate(addr) {
             // Byte/half-word command cycles: the data byte is what matters.
             if off % 4 == 0 {
@@ -1388,8 +1470,13 @@ impl Machine {
     #[inline(never)]
     fn write16_slow(&mut self, addr: u32, value: u16) {
         self.touched = true;
+        if self.access_trace.is_some() && self.trace_depth == 0 {
+            self.trace_access(addr, 2, true);
+        }
+        self.trace_depth += 1;
         self.write8(addr, value as u8);
         self.write8(addr.wrapping_add(1), (value >> 8) as u8);
+        self.trace_depth -= 1;
     }
 
     #[inline(never)]
@@ -1401,9 +1488,14 @@ impl Machine {
             self.regs.dflash.command(bank, off, value, now, &t);
             return;
         }
+        if self.access_trace.is_some() && self.trace_depth == 0 {
+            self.trace_access(addr, 4, true);
+        }
+        self.trace_depth += 1;
         for (i, b) in value.to_le_bytes().into_iter().enumerate() {
             self.write8(addr.wrapping_add(i as u32), b);
         }
+        self.trace_depth -= 1;
     }
 }
 
@@ -1585,6 +1677,37 @@ mod tests {
         // DMU SRAM is mirrored too.
         m.write32(0xAFE8_0000, 7);
         assert_eq!(m.read32(0x8FE8_0000), 7);
+    }
+
+    /// The access trace counts each data access once, at its width and under the current
+    /// instruction, for flash and RAM, and leaves peripherals to the census.
+    #[test]
+    fn access_trace_counts_reads_and_writes_per_instruction() {
+        let mut m = Machine::new(&[0x11, 0x22, 0x33, 0x44], 0xA000_0000);
+        m.trace_accesses(true);
+        m.cur_pc = 0x8000_1000;
+        let _ = m.read32(0xA000_0000);
+        let _ = m.read32(0xA000_0000);
+        m.write16(0xD000_0100, 0xBEEF);
+        m.cur_pc = 0x8000_1004;
+        let _ = m.read8(0xD000_0101);
+        m.write32(0xF000_0010, 1);
+        let t = m.trace_accesses(false);
+        let flash = map::canonical(0x8000_0000);
+        assert_eq!(
+            t.get(&(0x8000_1000, flash, 4)),
+            Some(&(2, 0)),
+            "flash read twice"
+        );
+        assert_eq!(
+            t.get(&(0x8000_1000, 0xD000_0100, 2)),
+            Some(&(0, 1)),
+            "one 16-bit write"
+        );
+        assert_eq!(t.get(&(0x8000_1004, 0xD000_0101, 1)), Some(&(1, 0)));
+        assert_eq!(t.len(), 3, "no per-byte duplicates, no peripheral");
+        assert_eq!(m.read16(0xD000_0100), 0xBEEF, "the write still lands");
+        assert!(m.access_trace.is_none());
     }
 
     #[test]

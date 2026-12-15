@@ -59,7 +59,7 @@ fn main() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR[@SKIP]] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
-              [--no-jit] [--aot LIBRARY] [--census FROM] [--pin P.N=0|1]
+              [--no-jit] [--aot LIBRARY] [--census FROM] [--access-trace FROM:FILE] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
@@ -155,6 +155,8 @@ pub(crate) struct Opts {
     mli_adc: Vec<(usize, board::extadc::Config)>,
     pins: Vec<(usize, u32, bool)>,
     census: Option<u64>,
+    /// `--access-trace FROM:FILE`: data accesses per instruction from instruction FROM.
+    access_trace: Option<(u64, String)>,
     aot: Option<String>,
     out: Option<String>,
     warmup_steps: u64,
@@ -265,6 +267,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         mli_adc: Vec::new(),
         pins: Vec::new(),
         census: None,
+        access_trace: None,
         aot: None,
         out: None,
         warmup_steps: 50_000_000,
@@ -355,6 +358,16 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                     .next()
                     .ok_or("--mli-adc needs M:base=ADDR;values=V,...")?;
                 o.mli_adc.push(parse_mli_adc(v)?);
+            }
+            "--access-trace" => {
+                let v = it.next().ok_or("--access-trace needs FROM:FILE")?;
+                let (from, file) = v.split_once(':').ok_or("--access-trace takes FROM:FILE")?;
+                let from = from
+                    .replace('_', "")
+                    .parse()
+                    .map_err(|e| format!("--access-trace {v:?}: {e}"))?;
+                o.access_trace = Some((from, file.to_string()));
+                o.no_jit = true;
             }
             "--census" => {
                 o.census = Some(
@@ -1234,6 +1247,7 @@ fn boot(args: &[String]) -> Result<(), String> {
         || !o.engine.is_empty()
         || !o.can_rx.is_empty()
         || o.census.is_some()
+        || o.access_trace.is_some()
         || o.t15_off_at.is_some()
         || !o.at.is_empty();
     let mut can_rx = o.can_rx.clone();
@@ -1286,6 +1300,13 @@ fn boot(args: &[String]) -> Result<(), String> {
                 if done >= from && m.census.is_none() {
                     m.census = Some(tc1797::census::Census::default());
                 } else if done < from {
+                    chunk = chunk.min(from - done);
+                }
+            }
+            if let Some((from, _)) = &o.access_trace {
+                if done >= *from && m.access_trace.is_none() {
+                    m.trace_accesses(true);
+                } else if done < *from {
                     chunk = chunk.min(from - done);
                 }
             }
@@ -1712,6 +1733,9 @@ fn boot(args: &[String]) -> Result<(), String> {
     );
     if let Some(c) = &m.census {
         print_census(c, o.census.unwrap_or(0), &m.peripherals);
+    }
+    if let Some((from, file)) = &o.access_trace {
+        write_access_trace(&m.trace_accesses(false), *from, file)?;
     }
     println!("  peripheral addresses touched: {}", m.peripherals.len());
     let sorted: std::collections::BTreeMap<_, _> = m.peripherals.iter().collect();
@@ -2183,6 +2207,24 @@ fn periph_name(a: u32) -> String {
             || format!("{a:#010x}"),
             |(lo, _, n)| format!("{n}+{:#x}", a - lo),
         )
+}
+
+/// Write `--access-trace`: one line per (instruction, address, width) with its reads and
+/// writes, sorted, tab-separated (`pc addr width reads writes`, hex addresses).
+fn write_access_trace(t: &tc1797::AccessTrace, from: u64, file: &str) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut rows: Vec<_> = t.iter().collect();
+    rows.sort_unstable();
+    let mut s = format!("# data accesses from instruction {from}: pc addr width reads writes\n");
+    for ((pc, a, w), (r, wr)) in rows {
+        let _ = writeln!(s, "{pc:08X}\t{a:08X}\t{w}\t{r}\t{wr}");
+    }
+    std::fs::write(file, s).map_err(|e| format!("--access-trace {file}: {e}"))?;
+    println!(
+        "  access trace: {} (instruction, address) pair(s) -> {file}",
+        t.len()
+    );
+    Ok(())
 }
 
 /// A PC as the census records it: TriCore address, or PCP channel and PC.
