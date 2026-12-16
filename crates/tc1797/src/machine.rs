@@ -74,6 +74,12 @@ pub const ACCESS_TRACE_PER_PC: u32 = 512;
 /// builds of a firmware: the same instruction in both reads the same object.
 pub type AccessTrace = std::collections::HashMap<(u32, u32, u8), (u32, u32)>;
 
+/// Flash reads with their caller, recorded alongside the access trace
+/// ([`Machine::take_caller_trace`]): key (PC, canonical address, return address A11),
+/// value reads. A library routine (map interpolation, curve lookup) reads calibration on
+/// behalf of the function that called it; the return address names that call site.
+pub type CallerTrace = std::collections::HashMap<(u32, u32, u32), u32>;
+
 /// A write to the watched word.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchHit {
@@ -134,6 +140,8 @@ pub struct Machine {
     /// Data accesses to flash and RAM per instruction, while `Some`
     /// ([`Machine::trace_accesses`]).
     pub access_trace: Option<AccessTrace>,
+    /// Flash reads per (instruction, address, caller), while the access trace is on.
+    pub caller_trace: Option<CallerTrace>,
     /// Nesting of wide slow accesses, so a 32-bit access is traced once, not per byte.
     trace_depth: u8,
     /// Distinct addresses traced per instruction (see [`ACCESS_TRACE_PER_PC`]).
@@ -327,6 +335,7 @@ impl Machine {
             watch: None,
             read_trace: None,
             access_trace: None,
+            caller_trace: None,
             trace_depth: 0,
             trace_per_pc: std::collections::HashMap::new(),
             census: None,
@@ -569,11 +578,17 @@ impl Machine {
         self.fast_pages = self.pages.clone();
         if on {
             self.access_trace = Some(AccessTrace::new());
+            self.caller_trace = Some(CallerTrace::new());
             for p in self.fast_pages.iter_mut() {
                 *p = PAGE_SLOW;
             }
         }
         t
+    }
+
+    /// The flash reads with their callers traced so far; stops recording them.
+    pub fn take_caller_trace(&mut self) -> CallerTrace {
+        self.caller_trace.take().unwrap_or_default()
     }
 
     /// Count one data access in the access trace (flash and RAM only).
@@ -582,6 +597,14 @@ impl Machine {
         let a = map::canonical(addr);
         if Self::flash_offset(a).is_none() && self.ram_slot(a).is_none() {
             return;
+        }
+        if !write && Self::flash_offset(a).is_some() {
+            if let Some(c) = &mut self.caller_trace {
+                let k = (self.cur_pc, a, self.cur_ra);
+                if c.len() < ACCESS_TRACE_MAX || c.contains_key(&k) {
+                    *c.entry(k).or_default() += 1;
+                }
+            }
         }
         let key = (self.cur_pc, a, width);
         if let Some(t) = &mut self.access_trace {
@@ -832,7 +855,7 @@ impl Machine {
         }
         let ie_before = cpu.icr & tricore::ICR_IE != 0;
         self.cur_pc = cpu.pc;
-        if self.watch.is_some() {
+        if self.watch.is_some() || self.caller_trace.is_some() {
             self.cur_ra = cpu.a[11];
             self.cur_pcxi = cpu.pcxi;
         }
@@ -1021,7 +1044,7 @@ impl Machine {
                     since_enable = since_enable.saturating_add(1);
                     let ie_before = cpu.icr & tricore::ICR_IE != 0;
                     self.cur_pc = pc;
-                    if self.watch.is_some() {
+                    if self.watch.is_some() || self.caller_trace.is_some() {
                         self.cur_ra = cpu.a[11];
                         self.cur_pcxi = cpu.pcxi;
                     }
@@ -1702,6 +1725,7 @@ mod tests {
         let mut m = Machine::new(&[0x11, 0x22, 0x33, 0x44], 0xA000_0000);
         m.trace_accesses(true);
         m.cur_pc = 0x8000_1000;
+        m.cur_ra = 0x8000_2004;
         let _ = m.read32(0xA000_0000);
         let _ = m.read32(0xA000_0000);
         m.write16(0xD000_0100, 0xBEEF);
@@ -1724,6 +1748,13 @@ mod tests {
         assert_eq!(t.len(), 3, "no per-byte duplicates, no peripheral");
         assert_eq!(m.read16(0xD000_0100), 0xBEEF, "the write still lands");
         assert!(m.access_trace.is_none());
+        let c = m.take_caller_trace();
+        assert_eq!(
+            c.get(&(0x8000_1000, flash, 0x8000_2004)),
+            Some(&2),
+            "flash reads keep their caller"
+        );
+        assert_eq!(c.len(), 1, "RAM accesses are not in the caller trace");
     }
 
     #[test]

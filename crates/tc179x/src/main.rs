@@ -156,7 +156,8 @@ pub(crate) struct Opts {
     mli_adc: Vec<(usize, board::extadc::Config)>,
     pins: Vec<(usize, u32, bool)>,
     census: Option<u64>,
-    /// `--access-trace FROM:FILE`: data accesses per instruction from instruction FROM.
+    /// `--access-trace FROM:FILE`: data accesses per instruction from instruction FROM
+    /// (and `FILE.ra`: flash reads with their caller).
     access_trace: Option<(u64, String)>,
     aot: Option<String>,
     out: Option<String>,
@@ -1762,7 +1763,9 @@ fn boot(args: &[String]) -> Result<(), String> {
         print_census(c, o.census.unwrap_or(0), &m.peripherals);
     }
     if let Some((from, file)) = &o.access_trace {
+        let callers = m.take_caller_trace();
         write_access_trace(&m.trace_accesses(false), *from, file)?;
+        write_caller_trace(&callers, *from, &format!("{file}.ra"))?;
     }
     println!("  peripheral addresses touched: {}", m.peripherals.len());
     let sorted: std::collections::BTreeMap<_, _> = m.peripherals.iter().collect();
@@ -2251,6 +2254,23 @@ fn write_access_trace(t: &tc1797::AccessTrace, from: u64, file: &str) -> Result<
         "  access trace: {} (instruction, address) pair(s) -> {file}",
         t.len()
     );
+    Ok(())
+}
+
+/// The flash reads of the access trace with their caller, next to it as `FILE.ra`.
+fn write_caller_trace(t: &tc1797::CallerTrace, from: u64, file: &str) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut rows: Vec<_> = t.iter().collect();
+    rows.sort_unstable();
+    let mut s = format!(
+        "# flash reads from instruction {from}: pc addr return_address reads
+"
+    );
+    for ((pc, a, ra), r) in rows {
+        let _ = writeln!(s, "{pc:08X}	{a:08X}	{ra:08X}	{r}");
+    }
+    std::fs::write(file, s).map_err(|e| format!("--access-trace {file}: {e}"))?;
+    println!("  caller trace: {} flash read site(s) -> {file}", t.len());
     Ok(())
 }
 
