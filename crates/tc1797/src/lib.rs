@@ -25,6 +25,7 @@ pub mod mli;
 pub mod periph;
 pub mod pmu;
 pub mod ports;
+pub mod scu;
 pub mod wdt;
 
 pub use machine::{

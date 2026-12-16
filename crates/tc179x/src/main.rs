@@ -59,6 +59,7 @@ fn main() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile] [--pc-list FILE]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR[@SKIP]] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
+              [--chipid VALUE]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--access-trace FROM:FILE] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
@@ -207,6 +208,7 @@ pub(crate) struct Opts {
     t15_off_at: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Data flash image to start from (a real ECU's read, or a previous run's).
     dflash_in: Option<String>,
+    chipid: Option<u32>,
     /// Where to write the data flash at the end of the run.
     dflash_out: Option<String>,
     /// Constant-reply slaves: (module, slave select or any, word).
@@ -303,6 +305,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         supplies: [true; 3],
         t15_off_at: None,
         dflash_in: None,
+        chipid: None,
         dflash_out: None,
         ssc_reply: Vec::new(),
         watch: None,
@@ -443,6 +446,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 ));
                 o.mm = true;
             }
+            "--chipid" => o.chipid = Some(parse_u32(it.next().ok_or("--chipid needs a value")?)?),
             "--dflash" => o.dflash_in = Some(it.next().ok_or("--dflash needs FILE")?.clone()),
             "--dflash-out" => {
                 o.dflash_out = Some(it.next().ok_or("--dflash-out needs FILE")?.clone());
@@ -983,6 +987,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     }
     m.ssc_trace_from(o.ssc_trace_from);
     m.use_jit = !o.no_jit && o.probe.is_none();
+    m.set_chipid(o.chipid);
     if let Some(f) = &o.dflash_in {
         let bytes = std::fs::read(f).map_err(|e| format!("--dflash {f}: {e}"))?;
         m.load_dflash(&bytes);
@@ -1560,6 +1565,14 @@ fn boot(args: &[String]) -> Result<(), String> {
     let (progs, erases) = m.dflash_ops();
     if progs + erases > 0 {
         println!("  dflash: {progs} page program(s), {erases} sector erase(s)");
+    }
+    let log = m.dflash_cmd_log();
+    if !log.is_empty() {
+        let cycles: Vec<String> = log
+            .iter()
+            .map(|(t, b, off, v)| format!("{t}:b{b}+{off:04x}={v:x}"))
+            .collect();
+        println!("  dflash: first command cycles: {}", cycles.join(" "));
     }
     if let Some(f) = &o.dflash_out {
         std::fs::write(f, m.dflash()).map_err(|e| format!("--dflash-out {f}: {e}"))?;

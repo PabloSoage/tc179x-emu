@@ -356,6 +356,7 @@ impl Machine {
             aot_active: false,
         };
         m.regs.port_reset();
+        m.regs.scu_reset();
         m
     }
 
@@ -738,12 +739,24 @@ impl Machine {
         &self.regs.dflash.mem
     }
 
+    /// Override the `SCU_CHIPID` value (`None`: the data-sheet one). Bosch boot code
+    /// accepts only the chip identifiers it was built for.
+    pub fn set_chipid(&mut self, value: Option<u32>) {
+        self.regs.chipid = value;
+    }
+
     /// Load the data flash (both banks) from `bytes`, as a real ECU's read gives it; a
     /// shorter image fills the start.
     pub fn load_dflash(&mut self, bytes: &[u8]) {
         let mem = &mut self.regs.dflash.mem;
         let n = bytes.len().min(mem.len());
         mem[..n].copy_from_slice(&bytes[..n]);
+    }
+
+    /// The first data flash command cycles: (cycle, bank, bank offset, value).
+    #[must_use]
+    pub fn dflash_cmd_log(&self) -> &[(u64, usize, u32, u32)] {
+        &self.regs.dflash.cmd_log
     }
 
     /// Data flash programs and erases so far.
@@ -1403,7 +1416,7 @@ impl Machine {
         if self.access_trace.is_some() && self.trace_depth == 0 {
             self.trace_access(addr, 1, true);
         }
-        if let Some((bank, off)) = crate::pmu::locate(addr) {
+        if let Some((bank, off)) = crate::pmu::locate_cmd(addr) {
             // Byte/half-word command cycles: the data byte is what matters.
             if off % 4 == 0 {
                 let now = self.regs.now;
@@ -1482,7 +1495,7 @@ impl Machine {
     #[inline(never)]
     fn write32_slow(&mut self, addr: u32, value: u32) {
         self.touched = true;
-        if let Some((bank, off)) = crate::pmu::locate(addr) {
+        if let Some((bank, off)) = crate::pmu::locate_cmd(addr) {
             let now = self.regs.now;
             let t = self.regs.timing;
             self.regs.dflash.command(bank, off, value, now, &t);

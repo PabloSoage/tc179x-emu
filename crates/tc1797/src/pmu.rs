@@ -64,7 +64,12 @@ pub struct DataFlash {
     busy_until: [u64; 2],
     /// Programs and erases done (for reports).
     pub ops: (u64, u64),
+    /// The first [`CMD_LOG`] command cycles: (cycle, bank, bank offset, value).
+    pub cmd_log: Vec<(u64, usize, u32, u32)>,
 }
+
+/// Command cycles kept in [`DataFlash::cmd_log`].
+pub const CMD_LOG: usize = 64;
 
 impl Default for DataFlash {
     fn default() -> Self {
@@ -75,6 +80,7 @@ impl Default for DataFlash {
             flags: 0,
             busy_until: [0; 2],
             ops: (0, 0),
+            cmd_log: Vec::new(),
         }
     }
 }
@@ -88,6 +94,17 @@ pub fn locate(addr: u32) -> Option<(usize, usize)> {
             .contains(&a)
             .then(|| (i, (a - b) as usize))
     })
+}
+
+/// The bank and 16-bit offset a write to `addr` addresses as a command cycle: command
+/// addresses such as `AAA8H` lie beyond the 32 KB of a bank, and the bank is selected by
+/// A16. `[CIT]` UM V1.1 Table 5-4 note 1 (p. 5-34).
+#[must_use]
+pub fn locate_cmd(addr: u32) -> Option<(usize, usize)> {
+    let a = addr | 0x2000_0000;
+    (BANKS[0]..BANKS[1] + 0x1_0000)
+        .contains(&a)
+        .then_some((((a >> 16) & 1) as usize, (a & 0xFFFF) as usize))
 }
 
 impl DataFlash {
@@ -124,6 +141,9 @@ impl DataFlash {
     ) {
         let a = (off as u32) & 0xffff;
         let d = value as u8;
+        if self.cmd_log.len() < CMD_LOG {
+            self.cmd_log.push((now, bank, off as u32, value));
+        }
         // Load Page: data words go into the assembly buffer.
         if a & !4 == 0x55F0 {
             if let Some(buf) = &mut self.page {
@@ -189,7 +209,12 @@ impl DataFlash {
                 }
             }
             4 => {
-                if s[2] == (0x5554, 0xA0) {
+                if s[2] == (0x5554, 0xA0) && off >= BANK_LEN {
+                    // Page address outside the bank.
+                    self.page = None;
+                    self.flags |= fsr::SQER;
+                    self.seq.clear();
+                } else if s[2] == (0x5554, 0xA0) {
                     // Write Page at PA (offset of this cycle).
                     let page_off = off & !(PAGE - 1);
                     let buf = self.page.take().unwrap_or_default();
@@ -276,6 +301,14 @@ mod tests {
         assert_ne!(f.fsr(20) & fsr::ERASE, 0);
         cmd(&mut f, 1, 0x5554, 0xF5, 30); // clear status
         assert_eq!(f.fsr(30 + ERASE_CYCLES) & (fsr::PROG | fsr::ERASE), 0);
+    }
+
+    #[test]
+    fn command_addresses_beyond_the_bank() {
+        assert_eq!(locate_cmd(0xAFE0_AAA8), Some((0, 0xAAA8)));
+        assert_eq!(locate_cmd(0x8FE1_5554), Some((1, 0x5554)));
+        assert_eq!(locate(0xAFE0_AAA8), None, "not readable memory");
+        assert_eq!(locate_cmd(0xAFE2_0000), None);
     }
 
     #[test]

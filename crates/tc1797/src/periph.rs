@@ -148,6 +148,9 @@ pub const ID_REGS: &[IdReg] = &[
     id("STM_ID", 0xF000_0208, 0x0000_C006),
 ];
 
+/// `SCU_CHIPID` address.
+pub const SCU_CHIPID: u32 = 0xF000_0640;
+
 /// The identification register containing byte address `a`, if any, and the byte.
 #[must_use]
 pub fn id_byte(a: u32) -> Option<u8> {
@@ -686,6 +689,13 @@ pub struct Regs {
     /// Writes the MLI move engines have to make to memory (the machine owns it):
     /// address, value, width in bytes.
     pub(crate) mli_mem: Vec<(u32, u32, u8)>,
+    /// `SCU_CHIPID` value when the board overrides the data-sheet one (another design
+    /// step or derivative; [`ID_REGS`]).
+    pub chipid: Option<u32>,
+    /// `PLLSTAT.FINDIS` (see [`crate::scu`]).
+    pub(crate) pll_findis: bool,
+    /// Die temperature the sensor reports, in °C (see [`crate::scu`]).
+    pub die_temp_c: f64,
 }
 
 impl Regs {
@@ -960,8 +970,16 @@ impl Regs {
     /// Read byte `a`.
     #[must_use]
     pub fn read(&self, a: u32) -> u8 {
+        if let Some(v) = self.chipid.filter(|_| a & !3 == SCU_CHIPID) {
+            return (v >> (8 * (a & 3))) as u8;
+        }
         if let Some(b) = id_byte(a) {
             return b;
+        }
+        if Self::is_scu(a) {
+            if let Some(b) = self.scu_read(a) {
+                return b;
+            }
         }
         if Self::is_can(a) {
             if let Some(b) = self.can_read(a) {
@@ -1144,6 +1162,9 @@ impl Regs {
             return;
         }
         if Self::is_mli(a) && self.mli_write(a, value) {
+            return;
+        }
+        if Self::is_scu(a) && self.scu_write(a, value) {
             return;
         }
         if (MCHK_IR..MCHK_IR + 4).contains(&a) {
