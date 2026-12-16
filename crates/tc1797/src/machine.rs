@@ -57,6 +57,8 @@ pub struct ProbeHit {
     pub d: [u32; 4],
     /// A4, the first address argument.
     pub a4: u32,
+    /// A5, the second address argument.
+    pub a5: u32,
     /// The return address (A11).
     pub ra: u32,
 }
@@ -1380,6 +1382,7 @@ impl Machine {
                 cycle: self.regs.now,
                 d: [cpu.d[4], cpu.d[5], cpu.d[6], cpu.d[7]],
                 a4: cpu.a[4],
+                a5: cpu.a[5],
                 ra: cpu.a[11],
             });
         }

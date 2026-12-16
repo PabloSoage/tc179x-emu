@@ -1,6 +1,13 @@
 //! Frames from other bus nodes (`--can-rx`): a fixed payload sent periodically, with an
 //! optional rolling message counter and an optional checksum byte (XOR or sum of some of the
-//! other bytes), the two protections receivers commonly check on periodic frames.
+//! other bytes, or an end-to-end CRC), the protections receivers commonly check on periodic
+//! frames.
+//!
+//! The CRC is the 8-bit SAE J1850 polynomial (0x1D) with start value 0xFF over the covered
+//! bytes in order, then over one data-identifier byte, complemented at the end: the
+//! end-to-end scheme of the EDC17's receive check (routine and nibble tables of the P1248
+//! firmware, bitácora 2026-12-16; the CRC table itself is the standard one). The data
+//! identifier is fixed or picked by the frame's counter value.
 
 use tc1797::Machine;
 use tc1797::can::Frame;
@@ -25,6 +32,18 @@ pub enum ChecksumOp {
     Xor,
     /// Sum of the covered bytes, modulo 256.
     Sum,
+    /// CRC-8 SAE J1850 (start 0xFF, complemented) over the covered bytes and a data
+    /// identifier: entry `counter % 16` of the table (all 16 equal for a fixed identifier).
+    Crc([u8; 16]),
+}
+
+/// One CRC-8 step, polynomial 0x1D.
+fn crc8_j1850(mut c: u8, b: u8) -> u8 {
+    c ^= b;
+    for _ in 0..8 {
+        c = if c & 0x80 != 0 { c << 1 ^ 0x1D } else { c << 1 };
+    }
+    c
 }
 
 /// A checksum byte: `op` over the covered bytes, then XORed with `out`.
@@ -41,9 +60,17 @@ pub struct Checksum {
 }
 
 impl Checksum {
-    /// The checksum of `data`.
+    /// The checksum of `data`; `counter` picks the CRC's data identifier.
     #[must_use]
-    pub fn of(&self, data: &[u8]) -> u8 {
+    pub fn of(&self, data: &[u8], counter: u32) -> u8 {
+        if let ChecksumOp::Crc(ids) = self.op {
+            let c = data
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| self.covers >> i & 1 != 0)
+                .fold(0xFF, |c, (_, &d)| crc8_j1850(c, d));
+            return !crc8_j1850(c, ids[counter as usize % 16]) ^ self.out;
+        }
         let v = data
             .iter()
             .enumerate()
@@ -51,6 +78,7 @@ impl Checksum {
             .fold(0u8, |a, (_, &d)| match self.op {
                 ChecksumOp::Xor => a ^ d,
                 ChecksumOp::Sum => a.wrapping_add(d),
+                ChecksumOp::Crc(_) => unreachable!(),
             });
         v ^ self.out
     }
@@ -72,14 +100,15 @@ pub struct PeriodicFrame {
 }
 
 impl PeriodicFrame {
-    /// Parses `NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]]`;
-    /// ids above 0x7FF are extended. `BYTES` lists the covered bytes as digits (default:
-    /// every byte but the checksum's own).
+    /// Parses `NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]]
+    /// [,crc=BYTE:DATAID[/BYTES]]`; ids above 0x7FF are extended. `BYTES` lists the covered
+    /// bytes as digits (default: every byte but the checksum's own). `DATAID` is one hex byte
+    /// or 16 (one per counter value).
     pub fn parse(v: &str, f_cpu: f64) -> Result<Self, String> {
         let bad = || {
             format!(
-                "--can-rx {v:?}: expected NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]], \
-                 e.g. 0:0x420=0011223344556677@20,cnt=1.0,xor=7 or ...,sum=7^ff/01235"
+                "--can-rx {v:?}: expected NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]][,crc=BYTE:DATAID[/BYTES]], \
+                 e.g. 0:0x420=0011223344556677@20,cnt=1.0,xor=7 or ...,sum=7^ff/01235 or ...,cnt=1.0,crc=0:aa"
             )
         };
         let (node, rest) = v.split_once(':').ok_or_else(bad)?;
@@ -125,9 +154,18 @@ impl PeriodicFrame {
                 });
             } else if let Some((op, x)) = p
                 .strip_prefix("xor=")
-                .map(|x| (ChecksumOp::Xor, x))
-                .or_else(|| p.strip_prefix("sum=").map(|x| (ChecksumOp::Sum, x)))
+                .map(|x| Ok((ChecksumOp::Xor, x.to_string())))
+                .or_else(|| {
+                    p.strip_prefix("sum=")
+                        .map(|x| Ok((ChecksumOp::Sum, x.to_string())))
+                })
+                .or_else(|| {
+                    p.strip_prefix("crc=")
+                        .map(|x| Self::parse_crc(x).ok_or_else(bad))
+                })
+                .transpose()?
             {
+                let x = x.as_str();
                 let (x, list) = match x.split_once('/') {
                     Some((x, l)) => (x, Some(l)),
                     None => (x, None),
@@ -184,17 +222,41 @@ impl PeriodicFrame {
         })
     }
 
+    /// `BYTE:DATAID[/BYTES]` of a `crc=` part: the CRC op and `BYTE[/BYTES]`.
+    fn parse_crc(x: &str) -> Option<(ChecksumOp, String)> {
+        let (byte, rest) = x.split_once(':')?;
+        let (id, list) = match rest.split_once('/') {
+            Some((i, l)) => (i, Some(l)),
+            None => (rest, None),
+        };
+        let id = id.trim_start_matches("0x");
+        let mut ids = [0u8; 16];
+        match id.len() {
+            2 => ids = [u8::from_str_radix(id, 16).ok()?; 16],
+            32 => {
+                for (i, v) in ids.iter_mut().enumerate() {
+                    *v = u8::from_str_radix(&id[2 * i..2 * i + 2], 16).ok()?;
+                }
+            }
+            _ => return None,
+        }
+        let tail = list.map_or(String::new(), |l| format!("/{l}"));
+        Some((ChecksumOp::Crc(ids), format!("{byte}{tail}")))
+    }
+
     /// The next frame to send, with counter and checksum filled in.
     pub fn next_frame(&mut self) -> Frame {
         let mut f = self.frame;
+        let mut value = 0;
         if let Some(c) = self.counter {
             let mask = ((1u16 << c.bits) - 1) as u8;
-            let v = (self.seq % c.modulo) as u8;
-            f.data[c.byte] = (f.data[c.byte] & !(mask << c.shift)) | (v & mask) << c.shift;
+            value = self.seq % c.modulo;
+            f.data[c.byte] =
+                (f.data[c.byte] & !(mask << c.shift)) | (value as u8 & mask) << c.shift;
             self.seq = self.seq.wrapping_add(1);
         }
         if let Some(c) = self.checksum {
-            f.data[c.byte] = c.of(&f.data[..usize::from(f.dlc)]);
+            f.data[c.byte] = c.of(&f.data[..usize::from(f.dlc)], value);
         }
         f
     }
@@ -242,6 +304,35 @@ mod tests {
         assert_eq!(f.data[7], !(1u8 + 2 + 3 + 4 + 6));
         assert!(PeriodicFrame::parse("0:0xc2=0000@10,sum=1/1", 1e6).is_err());
         assert!(PeriodicFrame::parse("0:0xc2=0000@10,sum=1/7", 1e6).is_err());
+    }
+
+    #[test]
+    fn end_to_end_crc_with_data_identifier() {
+        // CRC-8 SAE J1850 check value: "123456789" gives 0x4B (start 0xFF, complemented).
+        let c = b"123456789".iter().fold(0xFF, |c, &b| crc8_j1850(c, b));
+        assert_eq!(!c, 0x4B);
+        let mut p =
+            PeriodicFrame::parse("0:0x40=0000000000000000@20,cnt=1.0,crc=0:40", 1e6).unwrap();
+        let f = p.next_frame();
+        let want = !crc8_j1850([0u8; 7].iter().fold(0xFF, |c, &b| crc8_j1850(c, b)), 0x40);
+        assert_eq!(f.data[0], want, "bytes 1-7 then the data identifier");
+        let g = p.next_frame();
+        assert_eq!(g.data[1], 1);
+        assert_ne!(g.data[0], f.data[0]);
+        // A per-counter table: the identifier follows the counter value.
+        let table: String = (0..16).map(|i| format!("{:02x}", 0x10 + i)).collect();
+        let mut q = PeriodicFrame::parse(
+            &format!("0:0x40=0000000000000000@20,cnt=1.0,crc=0:{table}"),
+            1e6,
+        )
+        .unwrap();
+        q.next_frame();
+        let h = q.next_frame();
+        let mut d = h.data;
+        d[0] = 0;
+        let want = !crc8_j1850(d[1..].iter().fold(0xFF, |c, &b| crc8_j1850(c, b)), 0x11);
+        assert_eq!(h.data[0], want);
+        assert!(PeriodicFrame::parse("0:0x40=0000@20,crc=0:abc", 1e6).is_err());
     }
 
     #[test]

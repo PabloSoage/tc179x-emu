@@ -1525,23 +1525,23 @@ fn boot(args: &[String]) -> Result<(), String> {
         println!("  duty scan (high share):{line}");
     }
     if let Some(p) = o.probe {
-        // Calls grouped by return address and first argument, most first.
-        let mut by: std::collections::BTreeMap<(u32, u32), (u64, tc1797::ProbeHit)> =
+        // Calls grouped by return address and first data and address arguments, most first.
+        let mut by: std::collections::BTreeMap<(u32, u32, u32), (u64, tc1797::ProbeHit)> =
             std::collections::BTreeMap::new();
         for h in &m.probe_hits {
-            by.entry((h.ra, h.d[0])).or_insert((0, *h)).0 += 1;
+            by.entry((h.ra, h.d[0], h.a4)).or_insert((0, *h)).0 += 1;
         }
         let mut v: Vec<_> = by.into_iter().collect();
         v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
         println!(
-            "  probe {p:#010x}: {} call(s) from {} (return address, d4) pair(s)",
+            "  probe {p:#010x}: {} call(s) from {} (return address, d4, a4) group(s)",
             m.probe_hits.len(),
             v.len()
         );
-        for ((ra, d4), (n, h)) in v {
+        for ((ra, d4, _), (n, h)) in v {
             println!(
-                "    ra {ra:#010x} d4 {d4:#010x} ({d4:>5}) x{n:<6} first @{}: d5 {:#x} d6 {:#x} d7 {:#x} a4 {:#010x}",
-                h.cycle, h.d[1], h.d[2], h.d[3], h.a4
+                "    ra {ra:#010x} d4 {d4:#010x} ({d4:>5}) x{n:<6} first @{}: d5 {:#x} d6 {:#x} d7 {:#x} a4 {:#010x} a5 {:#010x}",
+                h.cycle, h.d[1], h.d[2], h.d[3], h.a4, h.a5
             );
         }
     }
