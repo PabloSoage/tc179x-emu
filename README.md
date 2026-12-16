@@ -13,10 +13,11 @@ the same for a Denso ECU on a Renesas SH7059. This repository reuses that projec
 and its rules; what differs is the chip (TriCore instead of SH-2E, little-endian instead
 of big-endian, UDS instead of GMLAN/OBD) and the car.
 
-> **Work in progress.** The EDC17CP44 firmware runs its operating system and answers
-> UDS diagnostics over the emulated CAN bus; the board, the engine model and several
-> peripherals are still to come. See **Status** below for exactly what works today;
-> nothing is claimed that is not tested or measured.
+> **Work in progress.** The EDC17CP44 firmware runs its operating system, holds its idle
+> against the simulated engine, answers UDS diagnostics over the emulated CAN bus, and a
+> full read of a real ECU boots through Bosch's own loader with its EEPROM. A vehicle
+> model, some plants and validation against a real ECU are still to come. See **Status**
+> below for exactly what works today; nothing is claimed that is not tested or measured.
 
 ## Goals
 
@@ -45,14 +46,14 @@ is verifiable with nothing proprietary present.
 
 | Phase | What | State |
 |---|---|---|
-| 0 | Boot bring-up: find where the firmware waits on hardware | **done** on three EDC17CP44 images |
+| 0 | Boot bring-up: find where the firmware waits on hardware | **done** on three EDC17CP44 images and a full read of a car's ECU |
 | 1 | TriCore 1.3.1 core and the TC1797 memory map, in Rust | **done** for what the firmware runs: all 16-bit formats, the integer 32-bit groups, packed byte/halfword arithmetic, MADD/MSUB, the packed-halfword and Q-format DSP multiplies (MUL/MADD/MSUB .H/.Q with their saturating, rounding and multi-precision forms), circular and bit-reverse addressing, the FPU, the context model and traps, interrupts. Not yet: FTOQ31/Q31TOF |
-| 2 | On-chip peripherals | **largely done**: interrupt system, STM, PCP coprocessor, MultiCAN, SSC, MSC, ADC conversions with their request sources and triggers, GPTA/LTCA (clock bus, PLL, FPC, DCM, global timers and cells, local timer cells, multiplexers, trigger lines), DMA, ports as far as they reach the GPTA, SCU clocks and watchdog, data flash, PMI, MLI flags, identification registers. Not yet: ASC, LTCA2's output FIFO |
-| 3 | The EDC17 board: EEPROM contents, monitor chips, pin-to-sensor map | **in progress**: the pin-to-sensor map of the reference images is found by sweeping inputs; board parts answering outputs on inputs (`--echo`, `--echo-pulse`); external chips on SPI still answer fixed words |
-| 4 | Diagnostics over the emulated CAN bus (UDS) | **working**: ISO-TP and a UDS client; the firmware answers sessions, identification and data-identifier reads, and DTC reads; frames from other bus nodes can be sent periodically (`--can-rx`) |
-| 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | **in progress**: a crankshaft driven by the injector pulses (closed loop, the ECU holds its idle), coolant warm-up, charge air, exhaust, boost, battery, an air-mass meter with a frequency output, an EGR valve on an H-bridge; sensors through curves onto ADC inputs or GPTA lines. Not yet: rail pressure, lambda, VGT and throttle plants |
+| 2 | On-chip peripherals | **largely done**: interrupt system, STM, PCP coprocessor, MultiCAN, SSC, MSC, ADC conversions with their request sources and triggers, GPTA/LTCA (clock bus, PLL, FPC, DCM, global timers and cells, local timer cells, multiplexers, trigger lines), DMA, ports as far as they reach the GPTA, SCU clocks, oscillator/PLL status and die-temperature sensor, watchdog, data flash (program, erase, sector swap), PMI, MLI, ASC (UART, LIN echo), identification registers. Not yet: LTCA2's output FIFO |
+| 3 | The EDC17 board: EEPROM contents, monitor chips, pin-to-sensor map | **largely done**: EEPROM from a real read in data flash (`--dflash`, `--dflash-out` keeps what the firmware writes, afterrun included); the monitoring/supply chip and its shut-off paths, the injector driver's feedback, the lambda-probe interface, an LM74 temperature sensor, the external ADC over MLI and the LIN glow-plug unit (`--mm`, `--echo-pulse`, `--cj125`, `--lm74`, `--mli-adc`, `--lin`); the pin-to-sensor map found by sweeping inputs. Not yet: the urea system's heaters and pump |
+| 4 | Diagnostics over the emulated CAN bus (UDS) | **working**: ISO-TP and a UDS client, an ELM327, a Scanmatik SM3 and a J2534 DLL; the firmware answers sessions, identification and data-identifier reads, and DTC reads; frames from other bus nodes are sent periodically with the counters and checksums the firmware checks, end-to-end CRC-8 with data identifier included (`--can-rx ...,cnt=,xor=,sum=,crc=`) |
+| 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | **in progress**: a crankshaft driven by the injector pulses (closed loop, the ECU holds its idle), coolant warm-up, charge air, exhaust, boost, battery, an air-mass meter with a frequency output, EGR, throttle, swirl-flap and turbocharger actuators on their bridges with position feedback, oxygen for the lambda probe, crank-synchronous cylinder pressure; sensors through curves onto ADC inputs or GPTA lines. Not yet: a vehicle model (speed, gear, load) |
 | 6 | Validation against a real ECU / bench | not started |
-| 7 | Calibration comparison and map-access tracing | not started |
+| 7 | Calibration comparison and map-access tracing | **in progress**: data accesses per instruction (`--access-trace`), flash reads with the call site that consumes them (`FILE.ra`), executed program counters (`--pc-list`), a peripheral census (`--census`) |
 
 ### Where it stands
 
@@ -73,6 +74,12 @@ is verifiable with nothing proprietary present.
   V1.1 and cited at each definition; timing the manuals leave open (frame lengths, flash
   program/erase times, one instruction per clock, the instructions after `ENABLE` that
   cannot be interrupted) is tagged `[SUP]`.
+- **A full read of a real ECU.** A complete 4 MiB read boots as the ECU does: from
+  Bosch's loader block (`--entry` at it, `--chipid` with the chip identification the
+  loader checks, the supply chip's ready line with `--pin`), which leaves in RAM the data
+  flash sector table and flash driver the EEPROM manager uses. With the unit's own EEPROM
+  (`--dflash`) the firmware writes pages while it runs and swaps sectors in the afterrun;
+  `--dflash-out` keeps the result for the next cycle.
 - **Encrypted blocks.** The flash containers the reference images come from carry two
   start-up blocks encrypted; the application calls into them through function tables.
   `--erase START..END` makes a range read as erased flash, so a run can treat such a
@@ -111,7 +118,8 @@ peripheral address the firmware touched. Options: `--profile` (hottest code bloc
 `--break ADDR`, `--watch ADDR`, `--stop-leaving-flash`, `--erase START..END`,
 `--dump START..END FILE`, `--run-traps`, `--entry ADDR`, `--no-ssw`; inputs: `--adc`,
 `--wheel`/`--cam-edges` (crank and cam), `--echo`/`--echo-pulse`, `--can-rx`,
-`--hold`; the engine: `--engine`, `--engine-param`, `--engine-sensor`, `--engine-freq`,
+`--hold`, `--pin`, `--dflash`, `--chipid`, `--lin`; tracing: `--access-trace`,
+`--pc-list`, `--census`, `--probe`; speed: `--no-jit`, `--aot`; the engine: `--engine`, `--engine-param`, `--engine-sensor`, `--engine-freq`,
 `--engine-egr`; with an A2L file (`--a2l`), `--show NAME` and `--sample N` print the
 firmware's variables by name; `--req HEX` sends UDS requests after the run and
 `--req-reads FILE` lists the RAM each answer read.
@@ -164,11 +172,13 @@ UDS through it to a running `tc179x sm3`.
 | Path | What |
 |---|---|
 | `crates/tricore/` | TriCore 1.3.1 CPU core: registers, context model, traps, executor, FPU |
+| `crates/tricore-jit/` | Bit-exact x86-64 basic-block JIT |
+| `crates/aot/` | Ahead-of-time recompiler of a firmware image to a native library |
 | `crates/pcp/` | PCP2 peripheral control processor: channel programs, contexts in PRAM, instruction set |
 | `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, peripherals, Intel HEX loader, start-up entry |
-| `crates/board/` | The EDC17CP44 board (placeholder) |
+| `crates/board/` | The EDC17CP44 board: monitoring/supply chip, injector-stage feedback, lambda-probe interface, LM74, external ADC, LIN slave |
 | `crates/bridge/` | CAN port, ISO-TP transport, a UDS client, an ELM327 and a Scanmatik SM3, in virtual or real time |
-| `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, EGR valve |
+| `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, oxygen, EGR, throttle, swirl flap, turbocharger |
 | `crates/a2l/` | Reader for ASAM MCD-2 MC (A2L) files: measurements and their conversions |
 | `crates/session/` | Drives the ECU and records a boot trace |
 | `crates/j2534/` | J2534 pass-thru DLL whose adapter is the emulated SM3 |
