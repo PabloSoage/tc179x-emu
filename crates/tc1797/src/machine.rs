@@ -66,6 +66,9 @@ pub struct ProbeHit {
 /// Most distinct (instruction, address) pairs an access trace keeps.
 pub const ACCESS_TRACE_MAX: usize = 1 << 22;
 
+/// Most distinct addresses the caller trace keeps per (instruction, caller).
+pub const CALLER_TRACE_PER_SITE: u32 = 8192;
+
 /// Most distinct addresses an access trace keeps per instruction.
 pub const ACCESS_TRACE_PER_PC: u32 = 512;
 
@@ -146,6 +149,9 @@ pub struct Machine {
     trace_depth: u8,
     /// Distinct addresses traced per instruction (see [`ACCESS_TRACE_PER_PC`]).
     trace_per_pc: std::collections::HashMap<u32, u32>,
+    /// Distinct addresses in the caller trace per (instruction, caller): a sweep from one
+    /// call (checksum, copy) keeps its first [`CALLER_TRACE_PER_SITE`] addresses.
+    caller_per_site: std::collections::HashMap<(u32, u32), u32>,
     /// Census of peripheral accesses, while `Some` ([`crate::census`]).
     pub census: Option<crate::census::Census>,
     /// Writes seen to the watched word, the last 1024.
@@ -338,6 +344,7 @@ impl Machine {
             caller_trace: None,
             trace_depth: 0,
             trace_per_pc: std::collections::HashMap::new(),
+            caller_per_site: std::collections::HashMap::new(),
             census: None,
             watch_hits: Vec::new(),
             call_probe: None,
@@ -575,6 +582,7 @@ impl Machine {
     pub fn trace_accesses(&mut self, on: bool) -> AccessTrace {
         let t = self.access_trace.take().unwrap_or_default();
         self.trace_per_pc.clear();
+        self.caller_per_site.clear();
         self.fast_pages = self.pages.clone();
         if on {
             self.access_trace = Some(AccessTrace::new());
@@ -591,18 +599,30 @@ impl Machine {
         self.caller_trace.take().unwrap_or_default()
     }
 
-    /// Count one data access in the access trace (flash and RAM only).
+    /// Count one data access in the access trace (flash and RAM, not PCP RAM).
     #[inline(never)]
     fn trace_access(&mut self, addr: u32, width: u8, write: bool) {
         let a = map::canonical(addr);
-        if Self::flash_offset(a).is_none() && self.ram_slot(a).is_none() {
+        // PCP parameter and code RAM (0xF005_0000..) are left out: the PCP channels and
+        // the TriCore code that feeds them touch millions of distinct words, enough to
+        // fill the trace before the calibration reads it is for.
+        if a >= 0xF000_0000 || (Self::flash_offset(a).is_none() && self.ram_slot(a).is_none()) {
             return;
         }
         if !write && Self::flash_offset(a).is_some() {
             if let Some(c) = &mut self.caller_trace {
                 let k = (self.cur_pc, a, self.cur_ra);
-                if c.len() < ACCESS_TRACE_MAX || c.contains_key(&k) {
-                    *c.entry(k).or_default() += 1;
+                if let Some(e) = c.get_mut(&k) {
+                    *e += 1;
+                } else {
+                    let n = self
+                        .caller_per_site
+                        .entry((self.cur_pc, self.cur_ra))
+                        .or_default();
+                    if c.len() < ACCESS_TRACE_MAX && *n < CALLER_TRACE_PER_SITE {
+                        *n += 1;
+                        c.insert(k, 1);
+                    }
                 }
             }
         }
