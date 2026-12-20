@@ -2,9 +2,10 @@
 //!
 //! Encodings and semantics follow QEMU `target/tricore/translate.c` (`decode_16Bit_opc`,
 //! `decode_32Bit_opc` and the `decode_*` group functions) for a TriCore 1.3.1 core.
-//! Instructions that exist only on TriCore 1.6 and later, and the few not modelled yet
-//! (FTOQ31/Q31TOF), are reported as [`StepError::Unimplemented`] instead of being
-//! guessed. The DSP multiplies live in `dsp.rs`, the FPU in `fpu.rs`.
+//! Instructions that exist only on TriCore 1.6 and later are reported as
+//! [`StepError::Unimplemented`] instead of being guessed. FTOQ31/FTOQ31Z/Q31TOF, which QEMU
+//! lacks, follow the TriCore Architecture Manual `[SUP]`. The DSP multiplies live in
+//! `dsp.rs`, the FPU in `fpu.rs`.
 
 use crate::alu::{self, clo_h, cls, cls_h, clz_h, dvadj, dvstep, dvstep_u, extr, extr_u, insert};
 use crate::bus::Bus;
@@ -2056,7 +2057,10 @@ impl Cpu {
                 };
                 self.set_pair(d, mant, int_exp as u32)?;
             }
-            _ => return Err(()), // FTOQ31/FTOQ31Z/Q31TOF
+            0x11 => self.d[d] = self.f_to_q31(a, b, false)?,
+            0x18 => self.d[d] = self.f_to_q31(a, b, true)?,
+            0x15 => self.d[d] = self.f_from_q31(a, b)?,
+            _ => return Err(()),
         }
         Ok(Flow::Next)
     }
@@ -2168,6 +2172,59 @@ mod tests {
             (0x0001, 0xFFFF),
             "BSPLIT undoes BMERGE"
         );
+    }
+
+    /// FTOQ31, FTOQ31Z and Q31TOF (RR, op1 4BH, op2 11H/18H/15H).
+    #[test]
+    fn q31_conversions() {
+        let rr =
+            |op2: u32, s1: u32, s2: u32, d: u32| 0x4b | s1 << 8 | s2 << 12 | op2 << 20 | d << 28;
+        let run1 = |op2: u32, a: u32, b: u32| {
+            let mut mem = FlatMem::new(BASE, 0x100);
+            mem.load(BASE, &rr(op2, 4, 5, 2).to_le_bytes());
+            let mut cpu = Cpu::reset(BASE);
+            cpu.d[4] = a;
+            cpu.d[5] = b;
+            cpu.step(&mut mem).unwrap();
+            (cpu.d[2], cpu.psw & PSW_V != 0)
+        };
+        let f = |x: f32| x.to_bits();
+        assert_eq!(run1(0x11, f(0.5), 0), (0x4000_0000, false), "0.5 in Q31");
+        assert_eq!(run1(0x11, f(-0.25), 0), (0xE000_0000, false));
+        assert_eq!(
+            run1(0x11, f(3.0), 2),
+            (0x6000_0000, false),
+            "3 / 2^2 = 0.75"
+        );
+        assert_eq!(
+            run1(0x11, f(0.25), (-1i32) as u32),
+            (0x4000_0000, false),
+            "0.25 * 2"
+        );
+        assert_eq!(
+            run1(0x11, f(1.0), 0),
+            (0x7FFF_FFFF, true),
+            "saturates, invalid"
+        );
+        assert_eq!(run1(0x11, f(-1.0), 0), (0x8000_0000, false), "-1 fits");
+        assert_eq!(run1(0x11, f(-2.0), 0), (0x8000_0000, true));
+        assert_eq!(run1(0x11, 0x7FC0_0000, 0), (0, true), "NaN");
+        // rounding: 2^-32 is half an LSB; ties to even (0), and 3·2^-32 rounds up to 2
+        assert_eq!(run1(0x11, f(2f32.powi(-32)), 0).0, 0);
+        assert_eq!(run1(0x11, f(3.0 * 2f32.powi(-32)), 0).0, 2);
+        assert_eq!(
+            run1(0x18, f(3.0 * 2f32.powi(-32)), 0).0,
+            1,
+            "FTOQ31Z truncates"
+        );
+        assert_eq!(run1(0x18, f(-3.0 * 2f32.powi(-32)), 0).0, (-1i32) as u32);
+        assert_eq!(run1(0x15, 0x4000_0000, 0), (f(0.5), false), "Q31TOF");
+        assert_eq!(run1(0x15, 0xE000_0000, 3).0, f(-2.0), "-0.25 * 2^3");
+        assert_eq!(run1(0x15, 0x8000_0000, 0).0, f(-1.0));
+        assert_eq!(run1(0x15, 0x7FFF_FFFF, 0).0, f(1.0), "rounds to 1.0");
+        // the 9-bit field: bit 8 is the sign, higher bits ignored
+        assert_eq!(run1(0x15, 0x4000_0000, 0x1FF).0, f(0.25));
+        assert_eq!(run1(0x15, 0x4000_0000, 0xFFFF_FE01).0, f(1.0));
     }
 
     #[test]

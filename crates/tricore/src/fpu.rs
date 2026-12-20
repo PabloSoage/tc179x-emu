@@ -272,6 +272,60 @@ impl Cpu {
         Ok(r)
     }
 
+    /// FTOQ31 (`trunc` false) / FTOQ31Z: `D[a] · 2^-D[b][8:0]` (9-bit signed exponent
+    /// adjustment) to a Q31 fraction, saturating to [-1, 1 - 2^-31] with invalid set.
+    /// Semantics from the TriCore Architecture Manual's FTOQ31 description `[SUP]`: QEMU
+    /// does not implement it, so nothing cross-checks the flag rules; they follow FTOI.
+    pub(crate) fn f_to_q31(&mut self, a: u32, b: u32, trunc: bool) -> Result<u32, ()> {
+        if !trunc {
+            self.fpu_rm_nearest()?;
+        }
+        let shift = ((b << 23) as i32) >> 23; // D[b][8:0], sign-extended
+        let mut f = Flags::default();
+        let r = if is_nan(a) {
+            f.invalid = true;
+            0
+        } else {
+            // f64 holds the f32 value times 2^-256..2^255 exactly (or as ±inf/0 at the
+            // extremes, which saturate or round to 0 below just the same).
+            let x = f64::from(ftz_in(a)) * 2f64.powi(31 - shift);
+            let t = if trunc {
+                x.trunc()
+            } else {
+                x.round_ties_even()
+            };
+            if t > f64::from(i32::MAX) {
+                f.invalid = true;
+                i32::MAX as u32
+            } else if t < f64::from(i32::MIN) {
+                f.invalid = true;
+                i32::MIN as u32
+            } else {
+                f.inexact = t != x;
+                t as i32 as u32
+            }
+        };
+        if f.invalid {
+            f.inexact = false;
+        }
+        self.fpu_flags(f);
+        Ok(r)
+    }
+
+    /// Q31TOF: the Q31 fraction `D[a]` times `2^D[b][8:0]` to single precision `[SUP]`
+    /// (TriCore Architecture Manual; QEMU does not implement it).
+    pub(crate) fn f_from_q31(&mut self, a: u32, b: u32) -> Result<u32, ()> {
+        self.fpu_rm_nearest()?;
+        let shift = ((b << 23) as i32) >> 23;
+        let mut f = Flags::default();
+        // a 32-bit integer times a power of two is exact in f64 unless it under- or
+        // overflows f64, which a 9-bit shift cannot reach
+        let v = f64::from(a as i32) * 2f64.powi(shift - 31);
+        let r = round(v, 0.0, &mut f);
+        self.fpu_flags(f);
+        Ok(r)
+    }
+
     /// FTOU (`trunc` false) / FTOUZ.
     pub(crate) fn f_to_u(&mut self, a: u32, trunc: bool) -> Result<u32, ()> {
         if !trunc {
