@@ -24,9 +24,26 @@ mod cal;
 mod canrx;
 mod grid;
 mod gui;
+mod mcp;
 mod rig;
 
 const HOLD_WINDOW: u64 = 50_000;
+
+/// Progress lines go to stderr instead of stdout: set by `tc179x mcp`, whose stdout is the
+/// JSON-RPC stream.
+static PROGRESS_TO_STDERR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A progress line of the boot path: stdout, or stderr under [`PROGRESS_TO_STDERR`].
+macro_rules! say {
+    ($($t:tt)*) => {
+        if crate::PROGRESS_TO_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!($($t)*);
+        } else {
+            println!($($t)*);
+        }
+    };
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +62,7 @@ fn main() -> ExitCode {
         Some("obd") => obd(rest),
         Some("serve") => serve(rest),
         Some("sm3") => sm3(rest),
+        Some("mcp") => mcp::serve_stdio(),
         Some("gui") => opts(rest).and_then(|o| {
             no_args(&o)?;
             gui::main(o)
@@ -75,6 +93,7 @@ fn main() -> ExitCode {
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
   tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
+  tc179x mcp                                                         (MCP server on stdio, for agents)
   tc179x a2l  --a2l FILE --show TEXT
   tc179x maps <boot options> --a2l FILE --set NAME ... --rpm-list R,... --pedal K.CH[,K.CH]
               --pedal-list V[:V],... [--settle N] [--compare IMAGE2 [--a2l-b FILE]] [--jobs N]
@@ -945,7 +964,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         let cell = img
             .get_mut(off)
             .ok_or_else(|| format!("--poke {a:#x}: outside the flash image"))?;
-        println!("poke: {a:#010x}: {cell:#04x} -> {b:#04x}");
+        say!("poke: {a:#010x}: {cell:#04x} -> {b:#04x}");
         *cell = b;
     }
     let entry = match o.entry {
@@ -1042,7 +1061,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     if let Some(f) = &o.dflash_in {
         let bytes = std::fs::read(f).map_err(|e| format!("--dflash {f}: {e}"))?;
         m.load_dflash(&bytes);
-        println!(
+        say!(
             "dflash: {} byte(s) from {f}",
             bytes.len().min(m.dflash().len())
         );
@@ -2054,7 +2073,7 @@ fn load_a2l(o: &Opts) -> Result<Option<a2l::A2l>, String> {
     // A2L files are Latin-1 in practice.
     let text: String = bytes.iter().map(|&b| char::from(b)).collect();
     let a = a2l::A2l::parse(&text);
-    println!(
+    say!(
         "a2l: {p}: {} measurement(s), {} conversion(s)",
         a.measurements.len(),
         a.methods.len()

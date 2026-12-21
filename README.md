@@ -189,6 +189,27 @@ It carries CAN and ISO 15765 (flow control, pass/block filters, padding, loopbac
 periodic messages); `cargo run -p j2534 --example uds -- HOST:PORT 22F189 1003` talks
 UDS through it to a running `tc179x sm3`.
 
+### MCP server
+
+`tc179x mcp` is an MCP server (Model Context Protocol 2025-06-18) on stdio, so an agent
+can drive the ECU with tools instead of a command line. Register
+`/path/to/tc179x mcp` as a stdio server in an MCP client.
+
+- `open` takes the same boot options as `tc179x boot` (`--steps` defaults to 0).
+- The ECU runs only inside a call, so the answers are deterministic.
+- Tools:
+  - running: `run` (ECU milliseconds or instructions, flat out, in 2 ms slices so the
+    engine model and the bus nodes keep up), `step`, `breakpoints`, `status`;
+  - code and memory: `registers`, `disassemble` (TriCore through Capstone), `read_memory`,
+    `write_memory` (RAM), `watch`/`watch_hits` (every write to a word, with the writer
+    and its call chain);
+  - firmware state: `variables` and `faults` (by A2L name, with `--a2l`), `set_adc`,
+    `engine`;
+  - diagnostics: `elm` (one ELM327 line on the bus), `read_dtcs`, `can_log`, `interrupts`.
+
+On the P1248, 5 s of ECU time take about 5 s, and `010C` answers the same speed as
+`Epm_nEng`.
+
 ### Calibrations
 
 With the A2L file that belongs to the image (its `CHARACTERISTIC`, `AXIS_PTS` and
