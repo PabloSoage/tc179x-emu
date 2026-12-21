@@ -508,6 +508,37 @@ impl crate::A2l {
     pub fn unit(&self, conv: &str) -> &str {
         self.methods.get(conv).map_or("", |m| m.unit.as_str())
     }
+
+    /// The bytes and address that store `phys` in value `k` of object `c` placed at `p`:
+    /// the conversion inverted and the value in the run's own type. Refused, with the
+    /// reason, when the conversion cannot be inverted or the value does not fit.
+    pub fn encode_cell(
+        &self,
+        c: &Characteristic,
+        p: &Placed,
+        k: usize,
+        phys: f64,
+    ) -> Result<(u32, Vec<u8>), String> {
+        if k >= p.values.count {
+            return Err(format!("{} has no value {k}", c.name));
+        }
+        let raw = match self.methods.get(&c.conversion) {
+            None => phys,
+            Some(m) => m
+                .invert(phys)
+                .ok_or_else(|| format!("{}: its conversion cannot be inverted", c.name))?,
+        };
+        let bytes = p.values.dtype.encode(raw).map_err(|e| {
+            let lo = self.phys(&c.conversion, 0.0);
+            format!(
+                "{}: {e} (0 as stored is {lo} {})",
+                c.name,
+                self.unit(&c.conversion)
+            )
+        })?;
+        let at = p.values.address + (k * p.values.dtype.size()) as u32;
+        Ok((at, bytes))
+    }
 }
 
 /// Reads a run of raw values.

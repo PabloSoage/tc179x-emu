@@ -501,6 +501,25 @@ impl Machine {
         }
     }
 
+    /// Change byte `addr` of program flash to `value`, returning whether it is flash: a
+    /// tool changing calibration data in the emulator, as a calibration editor does to a
+    /// file. Translated code over that byte (JIT, native library) is dropped, so code
+    /// changed this way runs as changed too.
+    pub fn poke_flash(&mut self, addr: u32, value: u8) -> bool {
+        let Some(off) = Self::flash_offset(addr) else {
+            return false;
+        };
+        self.flash[off] = value;
+        let a = map::canonical(addr);
+        if let Some(j) = self.jit.as_mut() {
+            j.invalidate_range(a, 1);
+        }
+        if let Some(x) = self.aot.as_mut() {
+            x.invalidate_range(a, 1);
+        }
+        true
+    }
+
     /// The ADC kernels (set channel inputs with [`crate::adc::Adc::set_input`]).
     pub fn adc_mut(&mut self) -> &mut crate::adc::Adc {
         &mut self.regs.adc
@@ -1789,6 +1808,12 @@ mod tests {
         assert!(m.poke_ram(0xD000_0100, 0xA5), "RAM accepts the hold");
         assert_eq!(m.peek(0xD000_0100), Some(0xA5));
         assert!(!m.poke_ram(0x8000_0000, 0xFF), "flash is not RAM");
+        assert!(
+            m.poke_flash(0xA000_0010, 0x5A),
+            "flash through its uncached alias"
+        );
+        assert_eq!(m.peek(0x8000_0010), Some(0x5A));
+        assert!(!m.poke_flash(0xD000_0100, 0), "RAM is not flash");
     }
 
     /// A software-requested DMA transaction copies its block at once, counts down to 0,

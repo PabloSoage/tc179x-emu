@@ -60,6 +60,29 @@ impl DataType {
         }
     }
 
+    /// Little-endian bytes of the raw value `raw`, rounded to the nearest for the integer
+    /// types; `Err` with the type's limits when it does not fit.
+    pub fn encode(self, raw: f64) -> Result<Vec<u8>, String> {
+        let int = |lo: f64, hi: f64, n: usize| {
+            let r = raw.round();
+            if raw.is_finite() && (lo..=hi).contains(&r) {
+                Ok((r as i64).to_le_bytes()[..n].to_vec())
+            } else {
+                Err(format!("out of range: {lo} to {hi} as stored"))
+            }
+        };
+        match self {
+            Self::UByte => int(0.0, 255.0, 1),
+            Self::SByte => int(-128.0, 127.0, 1),
+            Self::UWord => int(0.0, 65535.0, 2),
+            Self::SWord => int(-32768.0, 32767.0, 2),
+            Self::ULong => int(0.0, 4_294_967_295.0, 4),
+            Self::SLong => int(-2_147_483_648.0, 2_147_483_647.0, 4),
+            Self::Float32 => Ok((raw as f32).to_le_bytes().to_vec()),
+            Self::Float64 => Ok(raw.to_le_bytes().to_vec()),
+        }
+    }
+
     /// The raw value of little-endian `bytes` (at least [`DataType::size`] long).
     #[must_use]
     pub fn decode(self, b: &[u8]) -> f64 {
@@ -124,6 +147,22 @@ pub struct CompuMethod {
 }
 
 impl CompuMethod {
+    /// The raw value that converts to `phys`, for the conversions that can be inverted
+    /// (identical, linear, the linear form of a rational function).
+    #[must_use]
+    pub fn invert(&self, phys: f64) -> Option<f64> {
+        match &self.conv {
+            Conversion::Identical => Some(phys),
+            Conversion::Linear(a, b) if *a != 0.0 => Some((phys - b) / a),
+            Conversion::RatFunc([a, b, c, d, e, f])
+                if *a == 0.0 && *d == 0.0 && *e == 0.0 && *b != 0.0 && *f != 0.0 =>
+            {
+                Some((b * phys + c) / f)
+            }
+            _ => None,
+        }
+    }
+
     /// Convert a raw value.
     #[must_use]
     pub fn apply(&self, raw: f64) -> Value {
@@ -542,5 +581,31 @@ mod cal_tests {
         assert_eq!(idx.at(0x8000_0020), Some("Trq_MAP"));
         assert_eq!(idx.at(0x8000_0041), Some("Com_CUR"));
         assert_eq!(idx.at(0x8000_0030), None);
+    }
+
+    #[test]
+    fn encodes_a_cell_in_physical_units() {
+        let a = A2l::parse(CAL);
+        let img = image();
+        let read = |addr: u32, n: usize| -> Option<Vec<u8>> {
+            let o = (addr - 0x8000_0000) as usize;
+            img.get(o..o + n).map(<[u8]>::to_vec)
+        };
+        let m = &a.characteristics["Trq_MAP"];
+        let p = a.place(m, &read).unwrap();
+        // 14.2 Nm at ×0.1 is 142, little-endian, in the fourth value
+        let (at, b) = a.encode_cell(m, &p, 3, 14.2).unwrap();
+        assert_eq!((at, b), (0x8000_0022, vec![142, 0]));
+        let e = a.encode_cell(m, &p, 0, 5000.0).unwrap_err();
+        assert!(e.contains("out of range"), "{e}");
+        assert!(a.encode_cell(m, &p, 4, 1.0).is_err(), "no fifth value");
+        let s = &a.characteristics["Sw_C"];
+        let sp = a.place(s, &read).unwrap();
+        assert_eq!(
+            a.encode_cell(s, &sp, 0, 9.0).unwrap(),
+            (0x8000_0001, vec![9])
+        );
+        // the rational function's linear form inverts too
+        assert_eq!(a.methods["EngN"].invert(1500.0), Some(1500.0));
     }
 }

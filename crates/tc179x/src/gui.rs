@@ -45,6 +45,15 @@ pub enum Cmd {
     Break(u32),
     /// The Code tab lists from this address (`None`: around the PC).
     Code(Option<u32>),
+    /// Store a physical value in a cell of a calibration object (name, value index) in
+    /// the emulated flash.
+    SetCell(String, usize, f64),
+    /// Put back the loaded flash's bytes of a calibration object.
+    RevertMap(String),
+    /// Write the flash image, with the changes, to this file.
+    SaveFlash(String),
+    /// Compare the calibration with the image in this file (`None`: stop comparing).
+    Compare(Option<String>),
     /// Load a plugin: its module, and the file it came from.
     LoadPlugin(Vec<u8>, String),
     /// Unload the plugin at this index.
@@ -119,6 +128,12 @@ pub struct Snapshot {
     pub irqs: Vec<(u8, u64, f64)>,
     /// The object chosen in the Maps tab, decoded.
     pub map_view: Option<MapView>,
+    /// The image the calibration is compared with, if any.
+    pub compare: Option<String>,
+    /// Objects that differ from it: name and how many values and axis points differ.
+    pub map_diffs: Vec<(String, usize)>,
+    /// What the last change, save or comparison did.
+    pub map_note: String,
     /// The Code tab's listing.
     pub code: Vec<session::debug::Line>,
     /// Breakpoints set.
@@ -144,6 +159,10 @@ pub struct MapView {
     pub column_dir: bool,
     /// Reads per value index in the sampled windows.
     pub hot: Vec<(usize, u64)>,
+    /// Value indexes changed from the loaded flash.
+    pub edited: Vec<usize>,
+    /// The values in the compared image, when it holds the object the same way.
+    pub other: Option<Vec<f64>>,
 }
 
 impl MapView {
@@ -177,6 +196,12 @@ struct MapTrace {
     until: Option<(u64, bool)>,
     last: Instant,
     chosen: Option<String>,
+    /// The flash as loaded, for reverting and marking changed cells.
+    orig: crate::cal::Image,
+    /// The image compared with, and the objects that differ.
+    other: Option<(String, crate::cal::Image)>,
+    diffs: Vec<(String, usize)>,
+    note: String,
 }
 
 impl MapTrace {
@@ -191,6 +216,10 @@ impl MapTrace {
         let idx = a2l::CalIndex::build(&a2l, &img.reader());
         Some(Self {
             a2l,
+            orig: img.clone(),
+            other: None,
+            diffs: Vec::new(),
+            note: String::new(),
             img,
             idx,
             uses: std::collections::HashMap::new(),
@@ -256,7 +285,149 @@ impl MapTrace {
         }
     }
 
+    /// Stores `phys` in value `k` of `name`, in the emulated flash and the traced image.
+    fn set_cell(&mut self, rig: &mut Rig, name: &str, k: usize, phys: f64) {
+        let r = (|| {
+            let c = self.a2l.characteristics.get(name).ok_or("no such object")?;
+            let p = self
+                .a2l
+                .place(c, &self.img.reader())
+                .ok_or("not placed in this image")?;
+            let (at, b) = self.a2l.encode_cell(c, &p, k, phys)?;
+            for (i, &x) in b.iter().enumerate() {
+                if !rig.m.poke_flash(at + i as u32, x) {
+                    return Err(format!("{at:08X} is not flash"));
+                }
+            }
+            self.img.write(at, &b);
+            Ok::<_, String>(format!(
+                "{name}[{k}] = {} at {at:08X}",
+                crate::cal::fmt_num(phys)
+            ))
+        })();
+        self.note = r.unwrap_or_else(|e| format!("{name}: {e}"));
+        self.refresh_diff(name);
+    }
+
+    /// Puts back the loaded flash's bytes of `name`.
+    fn revert(&mut self, rig: &mut Rig, name: &str) {
+        let Some(c) = self.a2l.characteristics.get(name) else {
+            return;
+        };
+        let Some(p) = self.a2l.place(c, &self.orig.reader()) else {
+            return;
+        };
+        let Some(b) = self.orig.read(c.address, p.size) else {
+            return;
+        };
+        for (i, &x) in b.iter().enumerate() {
+            rig.m.poke_flash(c.address + i as u32, x);
+        }
+        self.img.write(c.address, &b);
+        self.note = format!("{name}: the loaded flash's values put back");
+        self.refresh_diff(name);
+    }
+
+    /// Writes the image with the changes to `path`.
+    fn save(&mut self, path: &str) {
+        self.note = match std::fs::write(path, self.img.bytes()) {
+            Ok(()) => format!(
+                "saved to {path} (its checksums are not recomputed: for the emulator, not for an ECU)"
+            ),
+            Err(e) => format!("{path}: {e}"),
+        };
+    }
+
+    /// Values and axis points of `c` that differ between `a` and `b` (all of them when it
+    /// is not held the same way in both).
+    fn diff_count(
+        &self,
+        c: &a2l::Characteristic,
+        a: &crate::cal::Image,
+        b: &crate::cal::Image,
+    ) -> usize {
+        let dec = |img: &crate::cal::Image| {
+            let p = self.a2l.place(c, &img.reader())?;
+            crate::cal::decode(&self.a2l, c, &p, img)
+        };
+        match (dec(a), dec(b)) {
+            (Some(x), Some(y))
+                if x.values.len() == y.values.len() && x.axes.len() == y.axes.len() =>
+            {
+                let mut n = x
+                    .values
+                    .iter()
+                    .zip(&y.values)
+                    .filter(|(u, v)| u != v)
+                    .count();
+                for (ax, ay) in x.axes.iter().zip(&y.axes) {
+                    n += if ax.len() == ay.len() {
+                        ax.iter().zip(ay).filter(|(u, v)| u != v).count()
+                    } else {
+                        ax.len().max(ay.len())
+                    };
+                }
+                n
+            }
+            (Some(x), _) | (_, Some(x)) => x.values.len().max(1),
+            (None, None) => 0,
+        }
+    }
+
+    /// Compares with the image at `path` (`None`: stops).
+    fn compare(&mut self, path: Option<String>) {
+        self.diffs.clear();
+        self.other = None;
+        let Some(path) = path else {
+            self.note = "comparison closed".into();
+            return;
+        };
+        let other = match crate::cal::Image::load(&path) {
+            Ok(i) => i,
+            Err(e) => {
+                self.note = format!("{path}: {e}");
+                return;
+            }
+        };
+        let mut d: Vec<(String, usize)> = self
+            .a2l
+            .characteristics
+            .values()
+            .filter_map(|c| {
+                let n = self.diff_count(c, &self.img, &other);
+                (n > 0).then(|| (c.name.clone(), n))
+            })
+            .collect();
+        d.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        // The file's name, not where it is on this computer.
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map_or(path.clone(), |f| f.to_string_lossy().into_owned());
+        self.note = format!("{} objects differ", d.len());
+        self.diffs = d;
+        self.other = Some((name, other));
+    }
+
+    /// Recounts `name` against the compared image after a change.
+    fn refresh_diff(&mut self, name: &str) {
+        let Some((_, other)) = &self.other else {
+            return;
+        };
+        let Some(c) = self.a2l.characteristics.get(name) else {
+            return;
+        };
+        let n = self.diff_count(c, &self.img, other);
+        self.diffs.retain(|d| d.0 != name);
+        if n > 0 {
+            self.diffs.push((name.to_string(), n));
+            self.diffs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+    }
+
     fn publish(&self, snap: &mut Snapshot) {
+        snap.compare = self.other.as_ref().map(|o| o.0.clone());
+        snap.map_diffs.clone_from(&self.diffs);
+        snap.map_note.clone_from(&self.note);
         let mut v: Vec<(&String, &MapUse)> = self.uses.iter().collect();
         v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
         snap.map_samples = self.samples;
@@ -310,6 +481,18 @@ impl MapTrace {
                 values: d.values,
                 column_dir: p.column_dir,
                 hot,
+                edited: (0..p.values.count)
+                    .filter(|&k| {
+                        let n = p.values.dtype.size();
+                        let at = p.values.address + (k * n) as u32;
+                        self.img.read(at, n) != self.orig.read(at, n)
+                    })
+                    .collect(),
+                other: self.other.as_ref().and_then(|(_, o)| {
+                    let po = self.a2l.place(c, &o.reader())?;
+                    let od = crate::cal::decode(&self.a2l, c, &po, o)?;
+                    (od.values.len() == p.values.count).then_some(od.values)
+                }),
             })
         });
     }
@@ -447,6 +630,26 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
             Ok(Cmd::Map(name)) => {
                 if let Some(m) = maps.as_mut() {
                     m.chosen = Some(name);
+                }
+            }
+            Ok(Cmd::SetCell(name, k, v)) => {
+                if let Some(m) = maps.as_mut() {
+                    m.set_cell(&mut rig, &name, k, v);
+                }
+            }
+            Ok(Cmd::RevertMap(name)) => {
+                if let Some(m) = maps.as_mut() {
+                    m.revert(&mut rig, &name);
+                }
+            }
+            Ok(Cmd::SaveFlash(path)) => {
+                if let Some(m) = maps.as_mut() {
+                    m.save(&path);
+                }
+            }
+            Ok(Cmd::Compare(path)) => {
+                if let Some(m) = maps.as_mut() {
+                    m.compare(path);
                 }
             }
             Ok(Cmd::Break(a)) => {
@@ -640,6 +843,11 @@ pub struct App {
     can_filter: String,
     code_text: String,
     plugins: crate::pluginview::PluginView,
+    map_filter: String,
+    map_mode: MapMode,
+    map_sel: Option<usize>,
+    map_input: String,
+    map_diff_view: bool,
 }
 
 impl App {
@@ -655,6 +863,11 @@ impl App {
             watch_text: String::new(),
             code_text: String::new(),
             plugins: Default::default(),
+            map_filter: String::new(),
+            map_mode: MapMode::Table,
+            map_sel: None,
+            map_input: String::new(),
+            map_diff_view: true,
         }
     }
 
@@ -843,7 +1056,7 @@ impl App {
     }
 
     fn maps(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
-        if s.maps.is_empty() {
+        if s.maps.is_empty() && s.map_diffs.is_empty() {
             ui.label(if s.map_samples == 0 {
                 "Run with an A2L file that describes the calibration (--a2l): every second the \
                  flash reads of 20 ms of ECU time are traced and the maps read listed here."
@@ -852,11 +1065,75 @@ impl App {
             });
             return;
         }
-        ui.label(format!(
-            "{} maps read in {} sampled windows of 20 ms; click one to draw it",
-            s.maps.len(),
-            s.map_samples
-        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("filter:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.map_filter)
+                    .desired_width(160.0)
+                    .hint_text("part of a name, or DIFF"),
+            );
+            match &s.compare {
+                None => {
+                    if ui.button("Compare with a flash…").clicked()
+                        && let Some(f) = rfd::FileDialog::new()
+                            .set_title("An image to compare with")
+                            .add_filter("Flash image", &["bin", "hex", "ori"])
+                            .pick_file()
+                    {
+                        self.send(Cmd::Compare(Some(f.to_string_lossy().into_owned())));
+                    }
+                }
+                Some(c) => {
+                    ui.label(format!("comparing with {c}"));
+                    if ui.button("Stop comparing").clicked() {
+                        self.send(Cmd::Compare(None));
+                    }
+                }
+            }
+            if ui.button("Save flash as…").clicked()
+                && let Some(f) = rfd::FileDialog::new()
+                    .set_title("Save the flash with the changes")
+                    .add_filter("Flash image", &["bin"])
+                    .save_file()
+            {
+                self.send(Cmd::SaveFlash(f.to_string_lossy().into_owned()));
+            }
+            ui.label(egui::RichText::new(&s.map_note).weak());
+        });
+        let diff_of = |n: &str| s.map_diffs.iter().find(|d| d.0 == n).map(|d| d.1);
+        let filter = self.map_filter.trim().to_string();
+        let only_diff = filter.eq_ignore_ascii_case("DIFF");
+        // (name, reads, hot cell text, differing values)
+        let rows: Vec<(String, u64, String, Option<usize>)> = if only_diff {
+            s.map_diffs
+                .iter()
+                .map(|(n, d)| {
+                    let read = s.maps.iter().find(|m| &m.0 == n);
+                    (
+                        n.clone(),
+                        read.map_or(0, |m| m.1),
+                        read.map_or(String::new(), |m| m.2.clone()),
+                        Some(*d),
+                    )
+                })
+                .collect()
+        } else {
+            let f = filter.to_lowercase();
+            s.maps
+                .iter()
+                .filter(|m| f.is_empty() || m.0.to_lowercase().contains(&f))
+                .map(|m| (m.0.clone(), m.1, m.2.clone(), diff_of(&m.0)))
+                .collect()
+        };
+        ui.label(if only_diff {
+            format!("{} objects differ from the compared image", rows.len())
+        } else {
+            format!(
+                "{} maps read in {} sampled windows of 20 ms; click one to draw it",
+                rows.len(),
+                s.map_samples
+            )
+        });
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(560.0);
@@ -864,15 +1141,23 @@ impl App {
                     .id_salt("maplist")
                     .show(ui, |ui| {
                         egui::Grid::new("maps").striped(true).show(ui, |ui| {
-                            for (n, reads, hot) in &s.maps {
+                            for (n, reads, hot, d) in &rows {
                                 let chosen = s.map_view.as_ref().is_some_and(|v| &v.name == n);
                                 if ui
                                     .selectable_label(chosen, egui::RichText::new(n).monospace())
                                     .clicked()
                                 {
+                                    self.map_sel = None;
                                     self.send(Cmd::Map(n.clone()));
                                 }
                                 ui.monospace(format!("{reads:>8}"));
+                                match d {
+                                    Some(d) => ui.colored_label(
+                                        egui::Color32::from_rgb(236, 98, 99),
+                                        format!("Δ{d}"),
+                                    ),
+                                    None => ui.label(""),
+                                };
                                 ui.monospace(hot);
                                 ui.end_row();
                             }
@@ -885,57 +1170,140 @@ impl App {
                     ui.label("Choose a map on the left.");
                     return;
                 };
-                ui.heading(&v.name);
-                ui.label(&v.desc);
-                let top = v.hot.first().map_or(1, |h| h.1).max(1);
-                let heat = |k: usize| -> Option<egui::Color32> {
-                    let r = v.hot.iter().find(|h| h.0 == k)?.1;
-                    let a = (40.0 + 200.0 * r as f64 / top as f64) as u8;
-                    Some(egui::Color32::from_rgba_unmultiplied(0xe8, 0x8b, 0x3a, a))
-                };
-                egui::ScrollArea::both().id_salt("maptable").show(ui, |ui| {
-                    egui::Grid::new("maptable").striped(true).show(ui, |ui| {
-                        let nx = v.x.len().max(1);
-                        ui.monospace(if v.y.is_empty() {
-                            "x".to_string()
-                        } else {
-                            "y \\ x".to_string()
-                        });
-                        for x in &v.x {
-                            ui.monospace(crate::cal::fmt_num(*x));
-                        }
-                        ui.end_row();
-                        let rows = v.y.len().max(1);
-                        for j in 0..rows {
-                            ui.monospace(
-                                v.y.get(j)
-                                    .map_or(v.unit.clone(), |y| crate::cal::fmt_num(*y)),
-                            );
-                            for i in 0..nx {
-                                let k = v.cell(i, j);
-                                let t = v
-                                    .values
-                                    .get(k)
-                                    .map_or(String::new(), |x| crate::cal::fmt_num(*x));
-                                let mut rt = egui::RichText::new(t).monospace();
-                                if let Some(c) = heat(k) {
-                                    rt = rt.background_color(c);
-                                    if c.a() > 140 {
-                                        rt = rt.color(egui::Color32::BLACK);
-                                    }
-                                }
-                                ui.label(rt);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-                ui.label(format!(
-                    "values in {}; shaded: cells read in the sampled windows",
-                    v.unit
-                ));
+                self.map_view(ui, v);
             });
         });
+    }
+
+    /// The chosen object: as a table (cells editable), a heat map or a surface, the
+    /// differences with the compared image, and its values as CSV.
+    fn map_view(&mut self, ui: &mut egui::Ui, v: &MapView) {
+        ui.heading(&v.name);
+        ui.label(&v.desc);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.map_mode, MapMode::Table, "Table");
+            if !v.y.is_empty() {
+                ui.selectable_value(&mut self.map_mode, MapMode::Heat, "Heat map");
+                ui.selectable_value(&mut self.map_mode, MapMode::Surface, "Surface");
+            } else if !v.x.is_empty() {
+                ui.selectable_value(&mut self.map_mode, MapMode::Heat, "Curve");
+            }
+            if v.other.is_some() {
+                ui.checkbox(&mut self.map_diff_view, "Differences");
+            }
+            if ui
+                .button("Copy")
+                .on_hover_text("The values as CSV, axes included")
+                .clicked()
+            {
+                ui.ctx().copy_text(map_csv(v));
+            }
+            if ui.button("Save CSV…").clicked()
+                && let Some(f) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.csv", v.name))
+                    .add_filter("CSV", &["csv"])
+                    .save_file()
+            {
+                let _ = std::fs::write(f, map_csv(v));
+            }
+            if !v.edited.is_empty() && ui.button("Revert this map").clicked() {
+                self.send(Cmd::RevertMap(v.name.clone()));
+            }
+        });
+        let mode = if v.y.is_empty() && self.map_mode == MapMode::Surface {
+            MapMode::Table
+        } else {
+            self.map_mode
+        };
+        match mode {
+            MapMode::Table => self.map_table(ui, v),
+            MapMode::Heat if v.y.is_empty() => map_curve(ui, v),
+            MapMode::Heat => map_heat(ui, v),
+            MapMode::Surface => map_surface(ui, v),
+        }
+        if mode == MapMode::Table {
+            if let Some(k) = self.map_sel.filter(|&k| k < v.values.len()) {
+                ui.horizontal(|ui| {
+                    ui.label(format!("value {k}:"));
+                    let r =
+                        ui.add(egui::TextEdit::singleline(&mut self.map_input).desired_width(90.0));
+                    ui.label(&v.unit);
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Set").clicked() || enter {
+                        match self.map_input.trim().replace(',', ".").parse::<f64>() {
+                            Ok(x) => self.send(Cmd::SetCell(v.name.clone(), k, x)),
+                            Err(_) => self.map_input = format!("{} ?", self.map_input.trim()),
+                        }
+                    }
+                });
+            }
+            ui.label(format!(
+                "values in {}; shaded: cells read in the sampled windows; underlined: changed in \
+                 the emulated flash; click a cell to change it",
+                v.unit
+            ));
+        }
+    }
+
+    fn map_table(&mut self, ui: &mut egui::Ui, v: &MapView) {
+        let top = v.hot.first().map_or(1, |h| h.1).max(1);
+        let heat = |k: usize| -> Option<egui::Color32> {
+            let r = v.hot.iter().find(|h| h.0 == k)?.1;
+            let a = (40.0 + 200.0 * r as f64 / top as f64) as u8;
+            Some(egui::Color32::from_rgba_unmultiplied(0xe8, 0x8b, 0x3a, a))
+        };
+        let diff = self.map_diff_view;
+        egui::ScrollArea::both()
+            .id_salt("maptable")
+            .max_height(ui.available_height() - 60.0)
+            .show(ui, |ui| {
+                egui::Grid::new("maptable").striped(true).show(ui, |ui| {
+                    let nx = v.x.len().max(1);
+                    ui.monospace(if v.y.is_empty() { "x" } else { "y \\ x" });
+                    for x in &v.x {
+                        ui.monospace(crate::cal::fmt_num(*x));
+                    }
+                    ui.end_row();
+                    let rows = v.y.len().max(1);
+                    for j in 0..rows {
+                        ui.monospace(
+                            v.y.get(j)
+                                .map_or(v.unit.clone(), |y| crate::cal::fmt_num(*y)),
+                        );
+                        for i in 0..nx {
+                            let k = v.cell(i, j);
+                            let here = v.values.get(k).copied();
+                            let there = v.other.as_ref().and_then(|o| o.get(k).copied());
+                            let changed = matches!((here, there), (Some(a), Some(b)) if a != b);
+                            let t = match (here, there) {
+                                (Some(a), Some(b)) if diff && changed => {
+                                    format!("{}→{}", crate::cal::fmt_num(a), crate::cal::fmt_num(b))
+                                }
+                                (Some(a), _) => crate::cal::fmt_num(a),
+                                _ => String::new(),
+                            };
+                            let mut rt = egui::RichText::new(t).monospace();
+                            if diff && changed {
+                                rt = rt.color(egui::Color32::from_rgb(236, 98, 99));
+                            } else if let Some(c) = heat(k) {
+                                rt = rt.background_color(c);
+                                if c.a() > 140 {
+                                    rt = rt.color(egui::Color32::BLACK);
+                                }
+                            }
+                            if v.edited.contains(&k) {
+                                rt = rt.underline().strong();
+                            }
+                            let r = ui.selectable_label(self.map_sel == Some(k), rt);
+                            if r.clicked() {
+                                self.map_sel = Some(k);
+                                self.map_input = here.map(crate::cal::fmt_num).unwrap_or_default();
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
     }
 
     fn variables(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
@@ -1084,6 +1452,196 @@ pub fn main(o: Opts) -> Result<(), String> {
     r
 }
 
+/// How the Maps tab draws the chosen object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MapMode {
+    #[default]
+    Table,
+    Heat,
+    Surface,
+}
+
+/// The object's values as CSV: the x axis across, the y axis down.
+fn map_csv(v: &MapView) -> String {
+    let f = |x: f64| x.to_string();
+    let mut out = String::new();
+    if v.x.is_empty() {
+        out += &v.values.iter().map(|&x| f(x)).collect::<Vec<_>>().join(",");
+        out.push('\n');
+        return out;
+    }
+    let nx = v.x.len();
+    out += if v.y.is_empty() { "x" } else { "y\\x" };
+    for &x in &v.x {
+        out += &format!(",{}", f(x));
+    }
+    out.push('\n');
+    for j in 0..v.y.len().max(1) {
+        out += &v.y.get(j).map_or(v.unit.clone(), |&y| f(y));
+        for i in 0..nx {
+            out += &format!(
+                ",{}",
+                v.values.get(v.cell(i, j)).map_or(String::new(), |&x| f(x))
+            );
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A light-to-dark blue step for `t` in 0..=1 (one hue: magnitude).
+fn ramp(t: f64) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0) as f32;
+    let (a, b): ([u8; 3], [u8; 3]) = ([0xdb, 0xea, 0xfb], [0x0b, 0x3d, 0x91]);
+    let m = |i: usize| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t) as u8;
+    egui::Color32::from_rgb(m(0), m(1), m(2))
+}
+
+fn span(v: &[f64]) -> (f64, f64) {
+    let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (lo, if hi > lo { hi } else { lo + 1.0 })
+}
+
+/// A map as a heat map: each cell coloured by its value, the hovered one read out.
+fn map_heat(ui: &mut egui::Ui, v: &MapView) {
+    let (nx, ny) = (v.x.len().max(1), v.y.len().max(1));
+    let (lo, hi) = span(&v.values);
+    let size = egui::vec2(
+        ui.available_width().min(640.0),
+        (ui.available_height() - 40.0).clamp(120.0, 480.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let (cw, ch) = (rect.width() / nx as f32, rect.height() / ny as f32);
+    for j in 0..ny {
+        for i in 0..nx {
+            let Some(&x) = v.values.get(v.cell(i, j)) else {
+                continue;
+            };
+            let r = egui::Rect::from_min_size(
+                rect.min + egui::vec2(i as f32 * cw, j as f32 * ch),
+                egui::vec2(cw - 1.0, ch - 1.0),
+            );
+            p.rect_filled(r, 0.0, ramp((x - lo) / (hi - lo)));
+        }
+    }
+    let mut read = format!(
+        "{} to {} {}",
+        crate::cal::fmt_num(lo),
+        crate::cal::fmt_num(hi),
+        v.unit
+    );
+    if let Some(h) = resp.hover_pos() {
+        let i = (((h.x - rect.min.x) / cw) as usize).min(nx - 1);
+        let j = (((h.y - rect.min.y) / ch) as usize).min(ny - 1);
+        if let Some(&x) = v.values.get(v.cell(i, j)) {
+            read = format!(
+                "x {} · y {} → {} {}",
+                v.x.get(i)
+                    .map_or(String::new(), |&a| crate::cal::fmt_num(a)),
+                v.y.get(j)
+                    .map_or(String::new(), |&a| crate::cal::fmt_num(a)),
+                crate::cal::fmt_num(x),
+                v.unit
+            );
+        }
+    }
+    ui.label(read);
+}
+
+/// A curve: its values over the x axis.
+fn map_curve(ui: &mut egui::Ui, v: &MapView) {
+    let (xl, xh) = span(&v.x);
+    let (lo, hi) = span(&v.values);
+    let size = egui::vec2(ui.available_width().min(640.0), 260.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let at = |x: f64, y: f64| {
+        egui::pos2(
+            rect.min.x + ((x - xl) / (xh - xl)) as f32 * rect.width(),
+            rect.max.y - ((y - lo) / (hi - lo)) as f32 * rect.height(),
+        )
+    };
+    let pts: Vec<egui::Pos2> = v.x.iter().zip(&v.values).map(|(&x, &y)| at(x, y)).collect();
+    p.line(pts.clone(), egui::Stroke::new(2.0, ramp(0.7)));
+    for q in &pts {
+        p.circle_filled(*q, 3.0, ramp(0.9));
+    }
+    let mut read = format!(
+        "{} to {} {}",
+        crate::cal::fmt_num(lo),
+        crate::cal::fmt_num(hi),
+        v.unit
+    );
+    if let Some(h) = resp.hover_pos()
+        && let Some(k) = pts
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1.x - h.x).abs().total_cmp(&(b.1.x - h.x).abs()))
+            .map(|e| e.0)
+    {
+        read = format!(
+            "x {} → {} {}",
+            crate::cal::fmt_num(v.x[k]),
+            crate::cal::fmt_num(v.values[k]),
+            v.unit
+        );
+    }
+    ui.label(read);
+}
+
+/// A map as a surface seen from above at an angle, turned by dragging.
+fn map_surface(ui: &mut egui::Ui, v: &MapView) {
+    let (nx, ny) = (v.x.len().max(1), v.y.len().max(1));
+    let (lo, hi) = span(&v.values);
+    let size = egui::vec2(
+        ui.available_width().min(640.0),
+        (ui.available_height() - 40.0).clamp(160.0, 480.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::drag());
+    let id = ui.id().with("surface_turn");
+    let mut turn: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.35);
+    turn += resp.drag_delta().x * 0.01;
+    ui.data_mut(|d| d.insert_temp(id, turn));
+    let p = ui.painter_at(rect);
+    let (c, sn) = (turn.cos(), turn.sin());
+    let proj = |i: usize, j: usize| -> Option<(egui::Pos2, f64)> {
+        let z = *v.values.get(v.cell(i, j))?;
+        let u = i as f32 / (nx.max(2) - 1) as f32 - 0.5;
+        let w = j as f32 / (ny.max(2) - 1) as f32 - 0.5;
+        let t = ((z - lo) / (hi - lo)) as f32;
+        let (rx, ry) = (u * c - w * sn, u * sn + w * c);
+        let scale = rect.width() * 0.8;
+        Some((
+            egui::pos2(
+                rect.center().x + rx * scale,
+                rect.center().y + ry * scale * 0.35 - (t - 0.5) * rect.height() * 0.5,
+            ),
+            f64::from(t),
+        ))
+    };
+    for j in 0..ny {
+        for i in 0..nx {
+            let Some((a, t)) = proj(i, j) else { continue };
+            for (di, dj) in [(1, 0), (0, 1)] {
+                if let Some((b, u)) = proj(i + di, j + dj)
+                    && i + di < nx
+                    && j + dj < ny
+                {
+                    p.line_segment([a, b], egui::Stroke::new(1.5, ramp((t + u) / 2.0)));
+                }
+            }
+        }
+    }
+    ui.label(format!(
+        "{} to {} {}; drag to turn",
+        crate::cal::fmt_num(lo),
+        crate::cal::fmt_num(hi),
+        v.unit
+    ));
+}
+
 /// How a fault check's status byte reads: 0 failing now (any of the low three bits), 1
 /// healed with the fault stored (bit 7), 2 test not completed. As measured on the
 /// Cayenne's firmware: 0x28 healthy, 0x20 not completed, 0x27/0xBB/0xFB failing, 0xA8
@@ -1221,6 +1779,7 @@ mod tests {
         };
         let args: Vec<String> = args.split_whitespace().map(String::from).collect();
         let o = crate::opts(&args).expect("boot options");
+        let flash = o.flash.clone();
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let shared2 = shared.clone();
@@ -1272,6 +1831,31 @@ mod tests {
                 tx.send(Cmd::Map(n)).unwrap();
             }
             wait(&|s| s.map_view.is_some());
+            // One cell of it changed in the emulated flash, and the calibration compared
+            // with the image as loaded: that object, and only it, differs by one value.
+            let (name, k, x) = {
+                let s = shared.lock().unwrap();
+                let v = s.map_view.as_ref().unwrap();
+                // A cell near the top left, so the picture shows it.
+                let k = v.cell(
+                    1.min(v.x.len().saturating_sub(1)),
+                    2.min(v.y.len().saturating_sub(1)),
+                );
+                (v.name.clone(), k, v.values[k])
+            };
+            let new = if x == 0.0 { 1.0 } else { x * 1.1 };
+            tx.send(Cmd::SetCell(name.clone(), k, new)).unwrap();
+            wait(&|s| s.map_view.as_ref().is_some_and(|v| v.edited == [k]));
+            // Compared with a copy named as a user would name the file they started from.
+            let copy = std::env::temp_dir().join(format!("tc179x-{}", std::process::id()));
+            std::fs::create_dir_all(&copy).unwrap();
+            let copy = copy.join("original.bin");
+            std::fs::copy(flash.as_ref().unwrap(), &copy).unwrap();
+            tx.send(Cmd::Compare(Some(copy.to_string_lossy().into_owned())))
+                .unwrap();
+            wait(&|s| s.compare.is_some());
+            let s = shared.lock().unwrap().clone();
+            assert_eq!(s.map_diffs, [(name.clone(), 1)], "{}", s.map_note);
         }
         if plugin.is_some() {
             wait(&|s| s.plugins.first().is_some_and(|p| p.log.len() >= 2));
@@ -1301,12 +1885,21 @@ mod tests {
         if with_cal {
             tabs.push((Tab::Maps, "maps"));
         }
+        let surface = with_cal;
         for (tab, name) in tabs {
             h.state_mut().tab = tab;
             h.run_steps(3);
             let f = shot.replace(".png", &format!("-{name}.png"));
             h.render().unwrap().save(&f).unwrap();
             eprintln!("{f}");
+        }
+        if surface {
+            h.state_mut().tab = Tab::Maps;
+            h.state_mut().map_mode = MapMode::Surface;
+            h.run_steps(3);
+            let f = shot.replace(".png", "-maps-surface.png");
+            h.render().unwrap().save(&f).unwrap();
+            h.state_mut().map_mode = MapMode::Table;
         }
         if let Some(w) = &plugin {
             let dir =
@@ -1361,7 +1954,11 @@ mod tests {
                 values: vec![10.0, 11.0, 12.0, 13.0],
                 column_dir: true,
                 hot: vec![(3, 100), (1, 20)],
+                edited: vec![2],
+                other: Some(vec![10.0, 11.0, 12.5, 13.0]),
             }),
+            compare: Some("other.bin".into()),
+            map_diffs: vec![("Trq_MAP".into(), 1)],
             ..Snapshot::default()
         };
         assert_eq!(snap.map_view.as_ref().unwrap().cell(1, 1), 3);
@@ -1375,5 +1972,30 @@ mod tests {
         if let Ok(shot) = std::env::var("TC179X_GUI_MAPS_SHOT") {
             h.render().unwrap().save(&shot).unwrap();
         }
+        // The other views draw too.
+        for mode in [MapMode::Heat, MapMode::Surface] {
+            h.state_mut().map_mode = mode;
+            h.run_steps(2);
+        }
+        h.state_mut().map_filter = "DIFF".into();
+        h.run_steps(2);
+    }
+
+    /// A map as CSV: the x axis across, the y axis down, column-wise storage undone.
+    #[test]
+    fn a_map_is_written_as_csv() {
+        let v = MapView {
+            name: "M".into(),
+            desc: String::new(),
+            unit: "Nm".into(),
+            x: vec![1000.0, 2000.0],
+            y: vec![0.0, 50.0],
+            values: vec![10.0, 11.0, 12.0, 13.0],
+            column_dir: true,
+            hot: Vec::new(),
+            edited: Vec::new(),
+            other: None,
+        };
+        assert_eq!(map_csv(&v), "y\\x,1000,2000\n0,10,12\n50,11,13\n");
     }
 }

@@ -16,6 +16,7 @@ use a2l::{A2l, CalIndex, Characteristic, Placed};
 use std::collections::{BTreeMap, HashMap};
 
 /// An image and a reader over it.
+#[derive(Clone)]
 pub(crate) struct Image {
     bytes: Vec<u8>,
 }
@@ -35,6 +36,30 @@ impl Image {
         };
         let o = a.checked_sub(0x8000_0000)? as usize;
         self.bytes.get(o..o + n).map(<[u8]>::to_vec)
+    }
+
+    /// Writes `b` at flash address `a` (either alias); false outside the image.
+    pub(crate) fn write(&mut self, a: u32, b: &[u8]) -> bool {
+        let a = if a >> 28 == 0xA {
+            a & 0x0FFF_FFFF | 0x8000_0000
+        } else {
+            a
+        };
+        let Some(o) = a.checked_sub(0x8000_0000).map(|o| o as usize) else {
+            return false;
+        };
+        match self.bytes.get_mut(o..o + b.len()) {
+            Some(d) => {
+                d.copy_from_slice(b);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The whole image.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub(crate) fn reader(&self) -> impl Fn(u32, usize) -> Option<Vec<u8>> + '_ {

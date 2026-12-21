@@ -153,7 +153,8 @@ in the window) and a plot of them over ECU time, the fault checks that are not h
 the engine model, the CAN bus, memory, an ELM327 console on the bus, the plugins, and sliders for the
 ADC inputs given with `--adc`. With an A2L file that describes the calibration, a Maps tab
 lists the maps the firmware reads (every second, the flash reads of 20 ms of ECU time are
-traced and named) and draws the one chosen with the cells in use shaded; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
+traced and named) and draws the one chosen with the cells in use shaded, as a table, a
+heat map (a curve for a curve) or a surface to turn; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
 
 The pictures are from the screenshots test (`the_window_draws_a_running_ecu`, run with
 `TC179X_GUI_ARGS` set to the boot options and `TC179X_GUI_MAPS=1`) on a Cayenne's
@@ -177,10 +178,30 @@ speed.*
 read from the car's EEPROM as they were), two are healed with the fault kept, and the rest
 have not finished their test in four seconds.*
 
-![The maps tab: the maps the firmware reads, and the base torque to quantity map with the cells in use shaded](docs/img/gui-maps.png)
+![The maps tab: the maps the firmware reads, one changed in the running ECU and compared with the file it started from](docs/img/gui-maps.png)
 
-*The maps the firmware read in two windows of 20 ms, and one drawn: the conversion of torque
-to injected quantity, read along the two engine speed columns either side of idle.*
+*The maps the firmware read in the sampled windows, and one drawn with the cells in use
+shaded. One cell has been changed in the running ECU (underlined), and the calibration is
+compared with the file it started from: that map is marked `Δ1` in the list and the cell
+reads old → new.*
+
+**Changing a map.** In the table, click a cell, type the value in physical units and press
+Set: the A2L's conversion is inverted and the value stored in the object's own type (out of
+range is refused, with why) in the emulated flash, where the firmware's next reads find it.
+Translated code over a changed byte (JIT, native library) is dropped. Changed cells are
+underlined; "Revert this map" puts back the loaded file's bytes, and "Save flash as…" writes
+the image with the changes. Its checksums are not recomputed: it is for the emulator and for
+study, not for an ECU. "Copy" and "Save CSV…" give the object as text, axes included.
+
+**Comparing with another file.** "Compare with a flash…" reads a second image, as
+calibration editors compare an original with a modified file: every object of the A2L is
+decoded in both, the list marks the ones that differ with how many values and axis points
+(`Δ12`), the filter `DIFF` keeps only those, and "Differences" shows each cell as this
+flash has it → as the other file has it.
+
+![The same map as a surface](docs/img/gui-maps-surface.png)
+
+*The same map as a surface; dragging turns it.*
 
 ![The code tab: TriCore disassembly around the program counter](docs/img/gui-code.png)
 
