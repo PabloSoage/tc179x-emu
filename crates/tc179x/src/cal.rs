@@ -16,18 +16,18 @@ use a2l::{A2l, CalIndex, Characteristic, Placed};
 use std::collections::{BTreeMap, HashMap};
 
 /// An image and a reader over it.
-struct Image {
+pub(crate) struct Image {
     bytes: Vec<u8>,
 }
 
 impl Image {
-    fn load(path: &str) -> Result<Self, String> {
+    pub(crate) fn load(path: &str) -> Result<Self, String> {
         Ok(Self {
             bytes: crate::load_image(path)?,
         })
     }
 
-    fn read(&self, a: u32, n: usize) -> Option<Vec<u8>> {
+    pub(crate) fn read(&self, a: u32, n: usize) -> Option<Vec<u8>> {
         let a = if a >> 28 == 0xA {
             a & 0x0FFF_FFFF | 0x8000_0000
         } else {
@@ -37,7 +37,7 @@ impl Image {
         self.bytes.get(o..o + n).map(<[u8]>::to_vec)
     }
 
-    fn reader(&self) -> impl Fn(u32, usize) -> Option<Vec<u8>> + '_ {
+    pub(crate) fn reader(&self) -> impl Fn(u32, usize) -> Option<Vec<u8>> + '_ {
         move |a, n| self.read(a, n)
     }
 }
@@ -48,12 +48,12 @@ fn load_a2l(path: &str) -> Result<A2l, String> {
 }
 
 /// Physical values of an object: axes, then values.
-struct Decoded {
-    axes: Vec<Vec<f64>>,
-    values: Vec<f64>,
+pub(crate) struct Decoded {
+    pub(crate) axes: Vec<Vec<f64>>,
+    pub(crate) values: Vec<f64>,
 }
 
-fn decode(a: &A2l, c: &Characteristic, p: &Placed, img: &Image) -> Option<Decoded> {
+pub(crate) fn decode(a: &A2l, c: &Characteristic, p: &Placed, img: &Image) -> Option<Decoded> {
     let r = img.reader();
     let axes = p
         .axes
@@ -74,7 +74,7 @@ fn decode(a: &A2l, c: &Characteristic, p: &Placed, img: &Image) -> Option<Decode
     Some(Decoded { axes, values })
 }
 
-fn fmt_num(v: f64) -> String {
+pub(crate) fn fmt_num(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e9 {
         format!("{v:.0}")
     } else if v.abs() >= 100.0 {

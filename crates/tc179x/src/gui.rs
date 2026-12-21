@@ -4,7 +4,10 @@
 //! orders over a channel; about every 30 ms it publishes a [`Snapshot`] the window
 //! draws from, so drawing never waits on the emulation. The window shows the CPU, the
 //! firmware's variables by name (`--a2l`/`--show`), the engine model, the CAN bus, memory
-//! and an ELM327 console on the bus, and lets the ADC inputs of `--adc` be moved.
+//! and an ELM327 console on the bus, and lets the ADC inputs of `--adc` be moved. With an
+//! A2L file that describes the calibration, the Maps tab lists the maps the firmware reads
+//! (sampled: every second the flash reads of about 20 ms of ECU time are traced with the
+//! JIT off) and draws the one chosen, its most-read cells marked.
 
 use crate::rig::Rig;
 use crate::{Opts, load_a2l, show_value, shown};
@@ -36,6 +39,8 @@ pub enum Cmd {
     Unwatch(String),
     /// One ELM327 line onto the bus, answered in virtual time.
     Elm(String),
+    /// Show this calibration object in the Maps tab.
+    Map(String),
     /// End the emulation thread.
     Quit,
 }
@@ -90,6 +95,192 @@ pub struct Snapshot {
     pub elm: Vec<String>,
     /// ADC inputs the window may move: kernel, channel, volts now.
     pub adc: Vec<(usize, usize, f64)>,
+    /// Calibration objects the firmware read in the sampled windows: name, reads, and the
+    /// most-read value cell as text (axis values and value).
+    pub maps: Vec<(String, u64, String)>,
+    /// Sampled windows so far.
+    pub map_samples: u64,
+    /// The object chosen in the Maps tab, decoded.
+    pub map_view: Option<MapView>,
+}
+
+/// A calibration object drawn in the Maps tab.
+#[derive(Clone, Debug, Default)]
+pub struct MapView {
+    /// Name and description.
+    pub name: String,
+    /// Description.
+    pub desc: String,
+    /// Unit of the values.
+    pub unit: String,
+    /// Axis points (x, y as the object has them).
+    pub x: Vec<f64>,
+    /// See [`MapView::x`].
+    pub y: Vec<f64>,
+    /// Values, indexed by [`MapView::cell`].
+    pub values: Vec<f64>,
+    /// Values stored column by column.
+    pub column_dir: bool,
+    /// Reads per value index in the sampled windows.
+    pub hot: Vec<(usize, u64)>,
+}
+
+impl MapView {
+    /// Value index of the cell at x index `i`, y index `j`.
+    #[must_use]
+    pub fn cell(&self, i: usize, j: usize) -> usize {
+        let (nx, ny) = (self.x.len().max(1), self.y.len().max(1));
+        if self.column_dir {
+            i * ny + j
+        } else {
+            j * nx + i
+        }
+    }
+}
+
+/// ECU time each map-sampling window traces, CPU cycles (about 20 ms).
+const MAP_WINDOW: u64 = 20_000 * CYCLES_PER_US;
+
+/// One object's reads in the sampled windows: total, and per value index.
+type MapUse = (u64, std::collections::HashMap<usize, u64>);
+
+/// What the sampled windows saw of the calibration.
+struct MapTrace {
+    a2l: a2l::A2l,
+    img: crate::cal::Image,
+    idx: a2l::CalIndex,
+    /// Per object: reads, and reads per value index.
+    uses: std::collections::HashMap<String, MapUse>,
+    samples: u64,
+    /// The window being traced ends at this cycle; the JIT setting to restore.
+    until: Option<(u64, bool)>,
+    last: Instant,
+    chosen: Option<String>,
+}
+
+impl MapTrace {
+    fn new(o: &Opts) -> Option<Self> {
+        let path = o.a2l.as_ref()?;
+        let text = std::fs::read(path).ok()?;
+        let a2l = a2l::A2l::parse(&String::from_utf8_lossy(&text));
+        if a2l.characteristics.is_empty() {
+            return None;
+        }
+        let img = crate::cal::Image::load(o.flash.as_ref()?).ok()?;
+        let idx = a2l::CalIndex::build(&a2l, &img.reader());
+        Some(Self {
+            a2l,
+            img,
+            idx,
+            uses: std::collections::HashMap::new(),
+            samples: 0,
+            until: None,
+            last: Instant::now(),
+            chosen: None,
+        })
+    }
+
+    /// Opens a window every second while running, and closes the one that is due.
+    fn tick(&mut self, rig: &mut Rig, running: bool) {
+        let now = rig.cycles();
+        match self.until {
+            None if running && self.last.elapsed() >= Duration::from_secs(1) => {
+                let jit = rig.m.use_jit;
+                rig.m.use_jit = false;
+                rig.m.trace_accesses(true);
+                self.until = Some((now + MAP_WINDOW, jit));
+            }
+            Some((end, jit)) if now >= end || !running => {
+                let callers = rig.m.take_caller_trace();
+                rig.m.trace_accesses(false);
+                rig.m.use_jit = jit;
+                self.until = None;
+                self.last = Instant::now();
+                self.samples += 1;
+                for (&(_, addr, _), &n) in &callers {
+                    let addr = if addr >> 28 == 0xA {
+                        addr & 0x0FFF_FFFF | 0x8000_0000
+                    } else {
+                        addr
+                    };
+                    let Some(name) = self.idx.at(addr) else {
+                        continue;
+                    };
+                    let c = &self.a2l.characteristics[name];
+                    if c.kind.dims() == 0 {
+                        continue;
+                    }
+                    let e = self.uses.entry(name.to_string()).or_default();
+                    e.0 += u64::from(n);
+                    if let Some(p) = self.a2l.place(c, &self.img.reader()) {
+                        if p.values.contains(addr) {
+                            let k = (addr - p.values.address) as usize / p.values.dtype.size();
+                            *e.1.entry(k).or_default() += u64::from(n);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn publish(&self, snap: &mut Snapshot) {
+        let mut v: Vec<(&String, &MapUse)> = self.uses.iter().collect();
+        v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+        snap.map_samples = self.samples;
+        snap.maps = v
+            .iter()
+            .take(300)
+            .map(|(n, (reads, cells))| {
+                let c = &self.a2l.characteristics[n.as_str()];
+                let hot = cells.iter().max_by_key(|e| *e.1).map(|(&k, _)| k);
+                let text = match (hot, self.a2l.place(c, &self.img.reader())) {
+                    (Some(k), Some(p)) => crate::cal::decode(&self.a2l, c, &p, &self.img)
+                        .map(|d| {
+                            let (i, j) = p.xy(k);
+                            let ax = |a: Option<&Vec<f64>>, i: usize| {
+                                a.and_then(|v| v.get(i))
+                                    .map_or(String::new(), |&x| crate::cal::fmt_num(x))
+                            };
+                            let mut t = format!("x={}", ax(d.axes.first(), i));
+                            if d.axes.len() > 1 {
+                                t += &format!(" y={}", ax(d.axes.get(1), j));
+                            }
+                            format!(
+                                "{t} → {}",
+                                d.values
+                                    .get(k)
+                                    .map_or(String::new(), |&x| crate::cal::fmt_num(x))
+                            )
+                        })
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                ((*n).clone(), *reads, text)
+            })
+            .collect();
+        snap.map_view = self.chosen.as_ref().and_then(|n| {
+            let c = self.a2l.characteristics.get(n)?;
+            let p = self.a2l.place(c, &self.img.reader())?;
+            let d = crate::cal::decode(&self.a2l, c, &p, &self.img)?;
+            let mut hot: Vec<(usize, u64)> = self
+                .uses
+                .get(n)
+                .map(|e| e.1.iter().map(|(&k, &r)| (k, r)).collect())
+                .unwrap_or_default();
+            hot.sort_by_key(|h| std::cmp::Reverse(h.1));
+            Some(MapView {
+                name: n.clone(),
+                desc: c.desc.clone(),
+                unit: self.a2l.unit(&c.conversion).to_string(),
+                x: d.axes.first().cloned().unwrap_or_default(),
+                y: d.axes.get(1).cloned().unwrap_or_default(),
+                values: d.values,
+                column_dir: p.column_dir,
+                hot,
+            })
+        });
+    }
 }
 
 /// The emulation thread: builds the bench from `o`, then serves `cmds` and publishes to
@@ -130,6 +321,7 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     let mut pace = (Instant::now(), rig.cycles());
     let mut rate = (Instant::now(), rig.cycles());
     let mut last_pub = Instant::now() - Duration::from_secs(1);
+    let mut maps = MapTrace::new(o);
     loop {
         let order = if snap.running {
             cmds.try_recv().map_err(|e| match e {
@@ -203,7 +395,15 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                         .map(|l| format!("  {l}")),
                 );
             }
+            Ok(Cmd::Map(name)) => {
+                if let Some(m) = maps.as_mut() {
+                    m.chosen = Some(name);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(m) = maps.as_mut() {
+            m.tick(&mut rig, snap.running);
         }
         if snap.running {
             // About 2 ms of ECU time a slice; in real time, no further than the clock.
@@ -288,6 +488,9 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
             });
             let base = snap.mem.0;
             snap.mem.1 = (0..MEM_LEN as u32).map(|k| m.peek(base + k)).collect();
+            if let Some(mt) = maps.as_ref() {
+                mt.publish(&mut snap);
+            }
             *shared.lock().expect("snapshot") = snap.clone();
         }
     }
@@ -312,6 +515,7 @@ enum Tab {
     Console,
     Faults,
     Plot,
+    Maps,
 }
 
 /// The window.
@@ -427,6 +631,7 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
                 ui.selectable_value(&mut self.tab, Tab::Plot, "Plot");
                 ui.selectable_value(&mut self.tab, Tab::Faults, "Faults");
+                ui.selectable_value(&mut self.tab, Tab::Maps, "Maps");
                 ui.selectable_value(&mut self.tab, Tab::Console, "ELM327 console");
             });
             ui.separator();
@@ -437,7 +642,104 @@ impl App {
                 Tab::Console => self.console(ui, &s),
                 Tab::Faults => faults(ui, &s),
                 Tab::Plot => plot(ui, &s),
+                Tab::Maps => self.maps(ui, &s),
             }
+        });
+    }
+
+    fn maps(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        if s.maps.is_empty() {
+            ui.label(if s.map_samples == 0 {
+                "Run with an A2L file that describes the calibration (--a2l): every second the \
+                 flash reads of 20 ms of ECU time are traced and the maps read listed here."
+            } else {
+                "No map read in the sampled windows yet."
+            });
+            return;
+        }
+        ui.label(format!(
+            "{} maps read in {} sampled windows of 20 ms; click one to draw it",
+            s.maps.len(),
+            s.map_samples
+        ));
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(560.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("maplist")
+                    .show(ui, |ui| {
+                        egui::Grid::new("maps").striped(true).show(ui, |ui| {
+                            for (n, reads, hot) in &s.maps {
+                                let chosen = s.map_view.as_ref().is_some_and(|v| &v.name == n);
+                                if ui
+                                    .selectable_label(chosen, egui::RichText::new(n).monospace())
+                                    .clicked()
+                                {
+                                    self.send(Cmd::Map(n.clone()));
+                                }
+                                ui.monospace(format!("{reads:>8}"));
+                                ui.monospace(hot);
+                                ui.end_row();
+                            }
+                        });
+                    });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                let Some(v) = &s.map_view else {
+                    ui.label("Choose a map on the left.");
+                    return;
+                };
+                ui.heading(&v.name);
+                ui.label(&v.desc);
+                let top = v.hot.first().map_or(1, |h| h.1).max(1);
+                let heat = |k: usize| -> Option<egui::Color32> {
+                    let r = v.hot.iter().find(|h| h.0 == k)?.1;
+                    let a = (40.0 + 200.0 * r as f64 / top as f64) as u8;
+                    Some(egui::Color32::from_rgba_unmultiplied(0xe8, 0x8b, 0x3a, a))
+                };
+                egui::ScrollArea::both().id_salt("maptable").show(ui, |ui| {
+                    egui::Grid::new("maptable").striped(true).show(ui, |ui| {
+                        let nx = v.x.len().max(1);
+                        ui.monospace(if v.y.is_empty() {
+                            "x".to_string()
+                        } else {
+                            "y \\ x".to_string()
+                        });
+                        for x in &v.x {
+                            ui.monospace(crate::cal::fmt_num(*x));
+                        }
+                        ui.end_row();
+                        let rows = v.y.len().max(1);
+                        for j in 0..rows {
+                            ui.monospace(
+                                v.y.get(j)
+                                    .map_or(v.unit.clone(), |y| crate::cal::fmt_num(*y)),
+                            );
+                            for i in 0..nx {
+                                let k = v.cell(i, j);
+                                let t = v
+                                    .values
+                                    .get(k)
+                                    .map_or(String::new(), |x| crate::cal::fmt_num(*x));
+                                let mut rt = egui::RichText::new(t).monospace();
+                                if let Some(c) = heat(k) {
+                                    rt = rt.background_color(c);
+                                    if c.a() > 140 {
+                                        rt = rt.color(egui::Color32::BLACK);
+                                    }
+                                }
+                                ui.label(rt);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.label(format!(
+                    "values in {}; shaded: cells read in the sampled windows",
+                    v.unit
+                ));
+            });
         });
     }
 
@@ -704,6 +1006,21 @@ mod tests {
         tx.send(Cmd::Watch("Epm_nEng".into())).unwrap();
         tx.send(Cmd::Run).unwrap();
         wait(&|s| s.cycles > 180_000_000 && !s.can.is_empty() && !s.faults.is_empty());
+        let with_cal = std::env::var("TC179X_GUI_MAPS").is_ok();
+        if with_cal {
+            wait(&|s| s.map_samples >= 2 && !s.maps.is_empty());
+            let top = shared
+                .lock()
+                .unwrap()
+                .maps
+                .iter()
+                .find(|m| !m.2.is_empty())
+                .map(|m| m.0.clone());
+            if let Some(n) = top {
+                tx.send(Cmd::Map(n)).unwrap();
+            }
+            wait(&|s| s.map_view.is_some());
+        }
         tx.send(Cmd::Pause).unwrap();
         tx.send(Cmd::Elm("ATSH7E0".into())).unwrap();
         tx.send(Cmd::Elm("22F189".into())).unwrap();
@@ -719,7 +1036,11 @@ mod tests {
         h.run_steps(3);
         let can = shot.replace(".png", "-can.png");
         h.render().unwrap().save(&can).unwrap();
-        for (tab, name) in [(Tab::Plot, "plot"), (Tab::Faults, "faults")] {
+        let mut tabs = vec![(Tab::Plot, "plot"), (Tab::Faults, "faults")];
+        if with_cal {
+            tabs.push((Tab::Maps, "maps"));
+        }
+        for (tab, name) in tabs {
             h.state_mut().tab = tab;
             h.run_steps(3);
             let f = shot.replace(".png", &format!("-{name}.png"));
@@ -738,5 +1059,37 @@ mod tests {
         eprintln!("{shot}\n{can}");
         tx.send(Cmd::Quit).unwrap();
         t.join().unwrap();
+    }
+
+    /// The Maps tab from a made-up snapshot: list, chosen map, shaded cells.
+    #[test]
+    fn the_maps_tab_draws_a_chosen_map() {
+        let (tx, _rx) = channel();
+        let snap = Snapshot {
+            maps: vec![("Trq_MAP".into(), 120, "x=1000 y=50 → 13".into())],
+            map_samples: 3,
+            map_view: Some(MapView {
+                name: "Trq_MAP".into(),
+                desc: "torque".into(),
+                unit: "Nm".into(),
+                x: vec![1000.0, 2000.0],
+                y: vec![0.0, 50.0],
+                values: vec![10.0, 11.0, 12.0, 13.0],
+                column_dir: true,
+                hot: vec![(3, 100), (1, 20)],
+            }),
+            ..Snapshot::default()
+        };
+        assert_eq!(snap.map_view.as_ref().unwrap().cell(1, 1), 3);
+        let shared = Arc::new(Mutex::new(snap));
+        let mut app = App::new(tx, shared);
+        app.tab = Tab::Maps;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 700.0))
+            .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        h.run_steps(3);
+        if let Ok(shot) = std::env::var("TC179X_GUI_MAPS_SHOT") {
+            h.render().unwrap().save(&shot).unwrap();
+        }
     }
 }
