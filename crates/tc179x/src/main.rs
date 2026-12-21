@@ -1056,7 +1056,7 @@ fn uds(args: &[String]) -> Result<(), String> {
     if t.stop != session::Stop::Budget {
         return Err(format!("boot stopped early: {:?}", t.stop));
     }
-    send_requests(&mut m, &o.reqs, o.req_reads.as_deref())
+    send_requests(&mut m, &o.reqs, o.req_reads.as_deref(), None)
 }
 
 /// A valve leg: GPTA unit, input line or LTC, and whether it is an LTC's output.
@@ -1264,14 +1264,67 @@ pub(crate) fn step_engine(
 }
 
 /// Send each UDS request to the engine ECU on the CAN bus and print the replies.
-fn send_requests(m: &mut Machine, reqs: &[Vec<u8>], reads: Option<&str>) -> Result<(), String> {
+/// The machine as a CAN port that keeps the bench going while a tool talks to it: every
+/// [`HOLD_WINDOW`] instructions `tick` runs (holds, other nodes' frames, the engine model),
+/// as in `boot`'s windowed loop. Without it the plants would stand still during a long
+/// series of requests and the ECU would see a frozen engine.
+struct BenchPort<'a, 'b> {
+    m: &'a mut Machine,
+    tick: Option<&'b mut dyn FnMut(&mut Machine)>,
+    stopped: Option<tricore::StepError>,
+    steps: u64,
+    since: u64,
+}
+
+impl bridge::CanPort for BenchPort<'_, '_> {
+    fn send(&mut self, f: tc1797::can::Frame) {
+        self.m.can_receive(&f);
+    }
+
+    fn run(&mut self, steps: u64) {
+        if self.stopped.is_some() {
+            return;
+        }
+        for _ in 0..steps {
+            if let Err(e) = self.m.step() {
+                self.stopped = Some(e);
+                return;
+            }
+            self.steps += 1;
+            self.since += 1;
+            if self.since >= HOLD_WINDOW {
+                self.since = 0;
+                if let Some(t) = self.tick.as_mut() {
+                    t(self.m);
+                }
+            }
+        }
+    }
+
+    fn take_sent(&mut self) -> Vec<tc1797::can::Frame> {
+        self.m.can_outbox()
+    }
+}
+
+fn send_requests(
+    m: &mut Machine,
+    reqs: &[Vec<u8>],
+    reads: Option<&str>,
+    tick: Option<&mut dyn FnMut(&mut Machine)>,
+) -> Result<(), String> {
     use bridge::{IsoTp, Uds};
     use std::fmt::Write as _;
     let uds = Uds {
         tp: IsoTp::engine(),
     };
     let mut log = String::new();
-    let mut port = session::Port::new(m);
+    let mut port = BenchPort {
+        m,
+        tick,
+        stopped: None,
+        steps: 0,
+        since: 0,
+    };
     for req in reqs {
         let before = port.steps;
         if reads.is_some() {
@@ -1485,7 +1538,21 @@ fn boot(args: &[String]) -> Result<(), String> {
     println!("boot: {} instruction(s); stopped: {:?}", t.steps, t.stop);
     // Requests go before the report, so that what it shows and dumps is the state the
     // answers came from.
-    send_requests(&mut m, &o.reqs, o.req_reads.as_deref())?;
+    {
+        let q_eng = &mut eng;
+        let can_rx = &mut can_rx;
+        let mut tick = |m: &mut Machine| {
+            apply_hold(m);
+            let q = |name: &str| q_eng.as_ref().and_then(|(e, _)| e.quantity(name));
+            for p in can_rx.iter_mut() {
+                p.send_due(m, &q);
+            }
+            if let Some((e, at)) = q_eng.as_mut() {
+                step_engine(m, e, at, &o.engine_sensors, &egr, &o.engine_actuators);
+            }
+        };
+        send_requests(&mut m, &o.reqs, o.req_reads.as_deref(), Some(&mut tick))?;
+    }
     if let Some((e, _)) = &eng {
         println!(
             "  engine: {:.0} rpm, {} injection(s), {:.1} mg of fuel ({:.2} mg each), friction {:.1} N·m",
