@@ -6,8 +6,12 @@
 //! Read: `MEASUREMENT` (name, description, datatype, conversion, `ECU_ADDRESS`,
 //! `BIT_MASK`, `ARRAY_SIZE`/`MATRIX_DIM`), `COMPU_METHOD` (`IDENTICAL`, `LINEAR`,
 //! `RAT_FUNC`, `TAB_VERB`) and `COMPU_VTAB`. Strings may escape quotes as `\"` or `""`.
+//! The calibration (`CHARACTERISTIC`, `AXIS_PTS`, `RECORD_LAYOUT`): see [`cal`].
 
 use std::collections::HashMap;
+
+pub mod cal;
+pub use cal::{AxisPoints, CalIndex, CalKind, Characteristic, Placed, Run};
 
 /// Scalar datatypes of a measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +179,12 @@ pub struct A2l {
     pub measurements: HashMap<String, Measurement>,
     /// Conversion methods by name.
     pub methods: HashMap<String, CompuMethod>,
+    /// Calibration objects by name.
+    pub characteristics: HashMap<String, cal::Characteristic>,
+    /// Shared axes by name.
+    pub axis_pts: HashMap<String, cal::AxisPts>,
+    /// Record layouts by name.
+    pub layouts: HashMap<String, Vec<cal::LayoutItem>>,
 }
 
 fn tokens(text: &str) -> Vec<&str> {
@@ -272,8 +282,31 @@ impl A2l {
         let mut a = Self::default();
         let mut vtabs: HashMap<String, (HashMap<i64, String>, Option<String>)> = HashMap::new();
         let mut methods: Vec<(String, String, String, Vec<&str>)> = Vec::new();
-        for (kind, b) in blocks(&t, &["MEASUREMENT", "COMPU_METHOD", "COMPU_VTAB"]) {
+        for (kind, b) in blocks(
+            &t,
+            &[
+                "MEASUREMENT",
+                "COMPU_METHOD",
+                "COMPU_VTAB",
+                "CHARACTERISTIC",
+                "AXIS_PTS",
+                "RECORD_LAYOUT",
+            ],
+        ) {
             match kind {
+                "CHARACTERISTIC" => {
+                    if let Some(c) = cal::parse_characteristic(&b) {
+                        a.characteristics.insert(c.name.clone(), c);
+                    }
+                }
+                "AXIS_PTS" => {
+                    if let Some(x) = cal::parse_axis_pts(&b) {
+                        a.axis_pts.insert(x.name.clone(), x);
+                    }
+                }
+                "RECORD_LAYOUT" if !b.is_empty() => {
+                    a.layouts.insert(b[0].to_string(), cal::parse_layout(&b));
+                }
                 "MEASUREMENT" if b.len() >= 8 => {
                     let Some(dtype) = DataType::parse(b[2]) else {
                         continue;
@@ -409,5 +442,84 @@ mod tests {
         assert_eq!(a.value(s, &[0b010]), Value::Text("RUN".into()));
         assert_eq!(a.value(s, &[0b110]), Value::Text("?".into()));
         assert_eq!(a.find("eng_").len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod cal_tests {
+    use super::*;
+
+    const CAL: &str = r#"
+/begin COMPU_METHOD Nm "" LINEAR "%6.1" "Nm" COEFFS_LINEAR 0.1 0 /end COMPU_METHOD
+/begin COMPU_METHOD EngN "" RAT_FUNC "%6.1" "rpm" COEFFS 0 1 0 0 0 1 /end COMPU_METHOD
+/begin RECORD_LAYOUT Map_Xs16Ys16Ws16
+  NO_AXIS_PTS_X 1 SWORD NO_AXIS_PTS_Y 2 SWORD AXIS_PTS_X 3 SWORD INDEX_INCR DIRECT
+  AXIS_PTS_Y 4 SWORD INDEX_INCR DIRECT FNC_VALUES 5 SWORD COLUMN_DIR DIRECT
+/end RECORD_LAYOUT
+/begin RECORD_LAYOUT Val_Wu8 FNC_VALUES 1 UBYTE ROW_DIR DIRECT /end RECORD_LAYOUT
+/begin RECORD_LAYOUT Ax_s16 NO_AXIS_PTS_X 1 UWORD AXIS_PTS_X 2 SWORD INDEX_INCR DIRECT /end RECORD_LAYOUT
+/begin RECORD_LAYOUT Cur_Ws16 FNC_VALUES 1 SWORD ROW_DIR DIRECT /end RECORD_LAYOUT
+/begin CHARACTERISTIC Trq_MAP "torque" MAP 0x80000010 Map_Xs16Ys16Ws16 0 Nm -3276.8 3276.7
+  /begin AXIS_DESCR STD_AXIS Eng_n EngN 4 0 8000 /end AXIS_DESCR
+  /begin AXIS_DESCR STD_AXIS Pedal NO_COMPU_METHOD 3 0 100 /end AXIS_DESCR
+/end CHARACTERISTIC
+/begin CHARACTERISTIC Sw_C "switch" VALUE 0x80000001 Val_Wu8 0 NO_COMPU_METHOD 0 255 /end CHARACTERISTIC
+/begin CHARACTERISTIC Com_CUR "shared axis" CURVE 0x80000040 Cur_Ws16 0 Nm 0 1000
+  /begin AXIS_DESCR COM_AXIS Eng_n EngN 4 0 8000 AXIS_PTS_REF N_AX /end AXIS_DESCR
+/end CHARACTERISTIC
+/begin AXIS_PTS N_AX "" 0x80000060 Eng_n Ax_s16 0 EngN 4 0 8000 /end AXIS_PTS
+"#;
+
+    fn image() -> Vec<u8> {
+        let mut img = vec![0u8; 0x100];
+        img[1] = 7;
+        // map at 0x10: 2 x points, 2 y points, x 1000 2000, y 0 50, values 10..13 (×0.1 Nm)
+        let w: [i16; 10] = [2, 2, 1000, 2000, 0, 50, 100, 110, 120, 130];
+        for (i, v) in w.iter().enumerate() {
+            img[0x10 + 2 * i..0x12 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        // shared axis at 0x60: 3 points; curve at 0x40: 3 values
+        for (i, v) in [3i16, 800, 1600, 2400].iter().enumerate() {
+            img[0x60 + 2 * i..0x62 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [500i16, 600, 700].iter().enumerate() {
+            img[0x40 + 2 * i..0x42 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        img
+    }
+
+    #[test]
+    fn places_maps_values_and_shared_axes() {
+        let a = A2l::parse(CAL);
+        let img = image();
+        let read = |addr: u32, n: usize| -> Option<Vec<u8>> {
+            let o = (addr - 0x8000_0000) as usize;
+            img.get(o..o + n).map(<[u8]>::to_vec)
+        };
+        let m = &a.characteristics["Trq_MAP"];
+        let p = a.place(m, &read).unwrap();
+        assert_eq!(p.axes.len(), 2);
+        let AxisPoints::Stored(x) = &p.axes[0] else {
+            panic!()
+        };
+        assert_eq!(cal::read_run(x, &read).unwrap(), vec![1000.0, 2000.0]);
+        assert_eq!(p.values.address, 0x8000_001C);
+        assert_eq!(p.values.count, 4);
+        assert_eq!(p.size, 20);
+        let v = cal::read_run(&p.values, &read).unwrap();
+        assert!(p.column_dir);
+        // column by column: cell (x=1, y=0) is the third value
+        assert_eq!(p.cell(1, 0), 2);
+        assert_eq!(p.xy(1), (0, 1));
+        assert_eq!(a.phys("Nm", v[p.cell(1, 1)]), 13.0);
+        let s = a.place(&a.characteristics["Sw_C"], &read).unwrap();
+        assert_eq!((s.values.count, s.size), (1, 1));
+        let c = a.place(&a.characteristics["Com_CUR"], &read).unwrap();
+        assert_eq!(c.values.count, 3, "count from the shared axis");
+        assert_eq!(c.size, 6);
+        let idx = CalIndex::build(&a, &read);
+        assert_eq!(idx.at(0x8000_0020), Some("Trq_MAP"));
+        assert_eq!(idx.at(0x8000_0041), Some("Com_CUR"));
+        assert_eq!(idx.at(0x8000_0030), None);
     }
 }

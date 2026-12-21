@@ -53,7 +53,7 @@ is verifiable with nothing proprietary present.
 | 4 | Diagnostics over the emulated CAN bus (UDS) | **working**: ISO-TP and a UDS client, an ELM327, a Scanmatik SM3 and a J2534 DLL; the firmware answers sessions, identification and data-identifier reads, and DTC reads; frames from other bus nodes are sent periodically with the counters and checksums the firmware checks, end-to-end CRC-8 with data identifier included (`--can-rx ...,cnt=,xor=,sum=,crc=`) |
 | 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | **in progress**: a crankshaft driven by the injector pulses (closed loop, the ECU holds its idle), coolant warm-up, charge air, exhaust, boost, battery, an air-mass meter with a frequency output, EGR, throttle, swirl-flap and turbocharger actuators on their bridges with position feedback, oxygen for the lambda probe, crank-synchronous cylinder pressure; sensors through curves onto ADC inputs or GPTA lines; the car around it (`--vehicle`): an eight-speed automatic with a torque converter and lock-up clutch, shifting by itself in `D`, the car's mass, rolling and air resistance, grade and brake, its speed sent to the ECU in the other nodes' frames (`--can-rx ...,sig=kmh@BIT:BITS*SCALE`) |
 | 6 | Validation against a real ECU / bench | parked for now |
-| 7 | Calibration comparison and map-access tracing | **in progress**: data accesses per instruction (`--access-trace`), flash reads with the call site that consumes them (`FILE.ra`), executed program counters (`--pc-list`), a peripheral census (`--census`) |
+| 7 | Calibration comparison and map-access tracing | **done**: calibrations compared object by object with their names (`caldiff`); the maps a run reads, named, with the cell and its axis values, marked where another image differs (`touched`); setpoints over a speed × pedal grid for one image or two (`maps`); underneath, data accesses per instruction (`--access-trace`), flash reads with the call site that consumes them (`FILE.ra`), executed program counters (`--pc-list`), a peripheral census (`--census`) |
 
 ### Where it stands
 
@@ -170,6 +170,27 @@ cargo build --release -p j2534 --target i686-pc-windows-msvc   # 32-bit tools
 It carries CAN and ISO 15765 (flow control, pass/block filters, padding, loopback,
 periodic messages); `cargo run -p j2534 --example uds -- HOST:PORT 22F189 1003` talks
 UDS through it to a running `tc179x sm3`.
+
+### Calibrations
+
+With the A2L file that belongs to the image (its `CHARACTERISTIC`, `AXIS_PTS` and
+`RECORD_LAYOUT` blocks: standard, shared and fixed axes, row- and column-wise values):
+
+```sh
+# Object by object, what differs between two images (values and axis points), named;
+# --show prints both tables. With --a2l-b, objects are matched by name across two A2Ls.
+tc179x caldiff --a2l your.a2l stock.bin tuned.bin [--show SOME_MAP]
+
+# Which maps a run read, how often, from how many call sites, and the cell it read most
+# with its axis values; --compare marks the ones another image changes.
+tc179x boot --flash stock.bin <bench options> --access-trace 0:run.tsv
+tc179x touched --a2l your.a2l --flash stock.bin --trace run.tsv.ra --compare tuned.bin --maps
+
+# What the ECU asks for over a speed x pedal grid, one image or two side by side: each
+# point is a run with the crank held at that speed and the pedal tracks at those volts,
+# the setpoints read by name from RAM after --settle instructions; points run in parallel.
+tc179x maps --flash stock.bin <bench options> --a2l your.a2l --set SOME_SETPOINT ...     --rpm-list 900,1500,2500 --pedal 0.6,0.7 --pedal-list 0.75:0.375,1.8:0.9 --compare tuned.bin
+```
 
 ## Layout
 

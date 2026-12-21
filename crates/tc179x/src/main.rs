@@ -20,7 +20,9 @@ use tricore::{Cpu, FlatMem, csfr};
 
 /// Instructions between re-pins of `--hold` bytes when not sampling. Small enough that the
 /// firmware cannot run far on an unheld value, large enough not to slow the run.
+mod cal;
 mod canrx;
+mod grid;
 mod gui;
 mod rig;
 
@@ -48,6 +50,9 @@ fn main() -> ExitCode {
             gui::main(o)
         }),
         Some("a2l") => a2l_find(rest),
+        Some("caldiff") => cal::caldiff(rest),
+        Some("touched") => cal::touched(rest),
+        Some("maps") => grid::maps(rest),
         Some("aot-compile") => aot_compile(rest),
         Some("aot-verify") => aot_verify(rest),
         _ => Err("usage:
@@ -71,6 +76,12 @@ fn main() -> ExitCode {
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
   tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
   tc179x a2l  --a2l FILE --show TEXT
+  tc179x maps <boot options> --a2l FILE --set NAME ... --rpm-list R,... --pedal K.CH[,K.CH]
+              --pedal-list V[:V],... [--settle N] [--compare IMAGE2 [--a2l-b FILE]] [--jobs N]
+                                       (setpoints over a speed x pedal grid, one image or two)
+  tc179x caldiff --a2l FILE A B [--a2l-b FILE] [--show NAME ...]     (calibration, object by object)
+  tc179x touched --a2l FILE --flash IMAGE --trace FILE.ra [--compare IMAGE2] [--top N] [--maps]
+                                       (the maps a run read: boot --access-trace FROM:FILE)
   tc179x uds  --flash <image> [--erase ...] [--steps N] --req \"22 F1 90\" [--req ...]
   tc179x aot-compile <boot options> --out LIBRARY [--warmup-steps N]
   tc179x aot-verify  <boot options> --aot LIBRARY [--chunk N]"
@@ -257,7 +268,7 @@ pub(crate) fn parse_u32(s: &str) -> Result<u32, String> {
         .map_err(|e| format!("bad number {s:?}: {e}"))
 }
 
-fn opts(args: &[String]) -> Result<Opts, String> {
+pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         node: 0,
         port: None,
@@ -773,7 +784,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
 }
 
 /// Load an image as a flat program-flash buffer (from the flash base).
-fn load_image(path: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn load_image(path: &str) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
     if bytes.first() == Some(&b':') {
         let hex = IntelHex::parse(&bytes).map_err(|e| e.to_string())?;
@@ -1916,7 +1927,7 @@ fn shown(a: Option<&a2l::A2l>, pats: &[String]) -> Result<Vec<a2l::Measurement>,
     Ok(out)
 }
 
-fn show_value(m: &Machine, a: Option<&a2l::A2l>, v: &a2l::Measurement) -> String {
+pub(crate) fn show_value(m: &Machine, a: Option<&a2l::A2l>, v: &a2l::Measurement) -> String {
     let n = v.dtype.size();
     let one = |k: usize| -> String {
         let at = v.address + (k * n) as u32;
