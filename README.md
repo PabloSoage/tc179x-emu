@@ -272,6 +272,22 @@ tc179x touched --a2l your.a2l --flash stock.bin --trace run.tsv.ra --compare tun
 tc179x maps --flash stock.bin <bench options> --a2l your.a2l --set SOME_SETPOINT ...     --rpm-list 900,1500,2500 --pedal 0.6,0.7 --pedal-list 0.75:0.375,1.8:0.9 --compare tuned.bin
 ```
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/flash-map-dark.png">
+  <img src="docs/img/flash-map.png" alt="The Cayenne's 4 MiB flash, one row per 64 KiB: code from 0x80000000 to 0x80218000, most of it run in the emulator, data tables at the start, then the calibration from 0x80280000 to 0x803A0000, about half of it named by the A2L and the rest typed by structure or unnamed">
+</picture>
+
+*The Cayenne's flash as this project has mapped it, byte by byte, one pixel per 64 bytes.
+The code is found by recursive disassembly from the vectors and the pointers in the data;
+1 069 KiB of it ran in the emulator (1.2 G instructions on the bench: start and idle) and 882 KiB did
+not. The calibration takes 800 KiB: 412 KiB (52 %) are objects of the A2L this project
+rebuilt from three reference calibrations of the same family, 253 KiB are curves and maps
+typed by their own internal axes that no reference names, and 134 KiB are values nobody
+names yet. The same mapping on the three references, each with its own A2L, finds 86 %,
+92 % and 86 % of their calibration named and the same share of code run (about 1 MiB of
+2 MiB): the gap on the Cayenne is a calibration that differs from theirs, not code the
+emulator has not reached.*
+
 ## Layout
 
 | Path | What |
