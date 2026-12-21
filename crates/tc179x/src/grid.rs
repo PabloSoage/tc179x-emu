@@ -194,7 +194,7 @@ pub fn maps(args: &[String]) -> Result<(), String> {
     let a2l_path = o.a2l.clone().ok_or("maps needs --a2l FILE")?;
     let read = |p: &str| -> Result<a2l::A2l, String> {
         let t = std::fs::read(p).map_err(|e| format!("cannot read {p:?}: {e}"))?;
-        Ok(a2l::A2l::parse(&String::from_utf8_lossy(&t)))
+        Ok(a2l::A2l::parse_bytes(&t))
     };
     let a = read(&a2l_path)?;
     let va = run_grid(&o, &a, &g)?;

@@ -44,7 +44,7 @@ impl Image {
 
 fn load_a2l(path: &str) -> Result<A2l, String> {
     let text = std::fs::read(path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
-    Ok(A2l::parse(&String::from_utf8_lossy(&text)))
+    Ok(A2l::parse_bytes(&text))
 }
 
 /// Physical values of an object: axes, then values.

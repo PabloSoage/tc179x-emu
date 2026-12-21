@@ -275,6 +275,16 @@ fn blocks<'a>(t: &[&'a str], kinds: &[&str]) -> Vec<(&'a str, Vec<&'a str>)> {
 }
 
 impl A2l {
+    /// Parse an A2L file's bytes: UTF-8 when they are valid UTF-8, Latin-1 otherwise
+    /// (DAMOS files are Latin-1 in practice: a "für" must not come out as "f�r").
+    #[must_use]
+    pub fn parse_bytes(bytes: &[u8]) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(t) => Self::parse(t),
+            Err(_) => Self::parse(&bytes.iter().map(|&b| char::from(b)).collect::<String>()),
+        }
+    }
+
     /// Parse A2L text.
     #[must_use]
     pub fn parse(text: &str) -> Self {
@@ -442,6 +452,17 @@ mod tests {
         assert_eq!(a.value(s, &[0b010]), Value::Text("RUN".into()));
         assert_eq!(a.value(s, &[0b110]), Value::Text("?".into()));
         assert_eq!(a.find("eng_").len(), 2);
+    }
+
+    #[test]
+    fn reads_latin1_and_utf8_files() {
+        let latin1 = b"/begin MEASUREMENT M \"f\xfcr\" UBYTE NO_COMPU_METHOD 1 0 0 255 ECU_ADDRESS 0xD0000000 /end MEASUREMENT";
+        assert_eq!(A2l::parse_bytes(latin1).measurements["M"].desc, "für");
+        let utf8 = "/begin MEASUREMENT M \"für\" UBYTE NO_COMPU_METHOD 1 0 0 255 ECU_ADDRESS 0xD0000000 /end MEASUREMENT";
+        assert_eq!(
+            A2l::parse_bytes(utf8.as_bytes()).measurements["M"].desc,
+            "für"
+        );
     }
 }
 

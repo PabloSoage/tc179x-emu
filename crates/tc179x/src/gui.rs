@@ -175,7 +175,7 @@ impl MapTrace {
     fn new(o: &Opts) -> Option<Self> {
         let path = o.a2l.as_ref()?;
         let text = std::fs::read(path).ok()?;
-        let a2l = a2l::A2l::parse(&String::from_utf8_lossy(&text));
+        let a2l = a2l::A2l::parse_bytes(&text);
         if a2l.characteristics.is_empty() {
             return None;
         }
@@ -205,12 +205,20 @@ impl MapTrace {
             }
             Some((end, jit)) if now >= end || !running => {
                 let callers = rig.m.take_caller_trace();
-                rig.m.trace_accesses(false);
+                // The width of each read: interpolation routines load two 16-bit cells
+                // with one word read, and both are in use.
+                let widths: std::collections::HashMap<(u32, u32), u8> = rig
+                    .m
+                    .trace_accesses(false)
+                    .keys()
+                    .map(|&(pc, a, w)| ((pc, a), w))
+                    .collect();
                 rig.m.use_jit = jit;
                 self.until = None;
                 self.last = Instant::now();
                 self.samples += 1;
-                for (&(_, addr, _), &n) in &callers {
+                for (&(pc, addr, _), &n) in &callers {
+                    let width = widths.get(&(pc, addr)).copied().unwrap_or(1).max(1);
                     let addr = if addr >> 28 == 0xA {
                         addr & 0x0FFF_FFFF | 0x8000_0000
                     } else {
@@ -226,9 +234,12 @@ impl MapTrace {
                     let e = self.uses.entry(name.to_string()).or_default();
                     e.0 += u64::from(n);
                     if let Some(p) = self.a2l.place(c, &self.img.reader()) {
-                        if p.values.contains(addr) {
-                            let k = (addr - p.values.address) as usize / p.values.dtype.size();
-                            *e.1.entry(k).or_default() += u64::from(n);
+                        let size = p.values.dtype.size();
+                        for b in (0..u32::from(width)).step_by(size) {
+                            if p.values.contains(addr + b) {
+                                let k = (addr + b - p.values.address) as usize / size;
+                                *e.1.entry(k).or_default() += u64::from(n);
+                            }
                         }
                     }
                 }
@@ -1019,23 +1030,42 @@ pub fn main(o: Opts) -> Result<(), String> {
     r
 }
 
-/// The fault checks that are not healthy, by status.
+/// How a fault check's status byte reads: 0 failing now (any of the low three bits), 1
+/// healed with the fault stored (bit 7), 2 test not completed. As measured on the
+/// Cayenne's firmware: 0x28 healthy, 0x20 not completed, 0x27/0xBB/0xFB failing, 0xA8
+/// healed.
+fn fault_class(b: u8) -> u8 {
+    if b & 0x07 != 0 {
+        0
+    } else if b & 0x80 != 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// The fault checks that are not healthy: failing first, then stored, then untested.
 fn faults(ui: &mut egui::Ui, s: &Snapshot) {
+    let mut list: Vec<&(String, u8)> = s.faults.iter().collect();
+    list.sort_by_key(|(n, b)| (fault_class(*b), n.clone()));
+    let count = |c| list.iter().filter(|(_, b)| fault_class(*b) == c).count();
     ui.label(format!(
-        "{} healthy, {} not (status byte; 0xDB a defect, 0x9B stored, 0x07 not yet tested)",
+        "{} healthy (0x28); {} failing, {} healed with the fault stored, {} not yet tested to the end",
         s.healthy,
-        s.faults.len()
+        count(0),
+        count(1),
+        count(2)
     ));
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("faults").striped(true).show(ui, |ui| {
-            for (n, b) in &s.faults {
-                let colour = match b {
-                    0xDB | 0xBB | 0xFB => egui::Color32::LIGHT_RED,
-                    0x07 => egui::Color32::GRAY,
-                    _ => egui::Color32::LIGHT_YELLOW,
+            for (n, b) in list {
+                let colour = match fault_class(*b) {
+                    0 => egui::Color32::LIGHT_RED,
+                    1 => egui::Color32::from_rgb(255, 170, 60),
+                    _ => egui::Color32::GRAY,
                 };
                 ui.monospace(egui::RichText::new(format!("{b:#04X}")).color(colour));
-                ui.monospace(n);
+                ui.monospace(egui::RichText::new(n).color(colour));
                 ui.end_row();
             }
         });
@@ -1167,7 +1197,13 @@ mod tests {
                 .unwrap()
                 .maps
                 .iter()
-                .find(|m| !m.2.is_empty())
+                .find(|m| {
+                    // A named map that holds values (not a placeholder name with an address).
+                    !m.2.is_empty()
+                        && !m.2.ends_with("→ 0")
+                        && !m.0.contains("_KF_")
+                        && !m.0.contains("_D000")
+                })
                 .map(|m| m.0.clone());
             if let Some(n) = top {
                 tx.send(Cmd::Map(n)).unwrap();
@@ -1190,6 +1226,7 @@ mod tests {
         let can = shot.replace(".png", "-can.png");
         h.render().unwrap().save(&can).unwrap();
         let mut tabs = vec![
+            (Tab::Variables, "vars"),
             (Tab::Plot, "plot"),
             (Tab::Faults, "faults"),
             (Tab::Interrupts, "irqs"),

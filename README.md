@@ -8,6 +8,8 @@ without the car.
 The first target is a **Bosch EDC17CP44** (TC1797) from a **Porsche Cayenne 3.0 V6 TDI**
 (92A facelift, model year 2016/2017, EA897 engine).
 
+![tc179x gui on a Cayenne EDC17CP44 image, idling at 680 rpm on its own injection: the variables by name from an A2L](docs/img/gui-vars.png)
+
 It is the sibling of [`sh705x-emu`](https://github.com/PabloSoage/sh705x-emu), which does
 the same for a Denso ECU on a Renesas SH7059. This repository reuses that project's shape
 and its rules; what differs is the chip (TriCore instead of SH-2E, little-endian instead
@@ -152,6 +154,45 @@ the engine model, the CAN bus, memory, an ELM327 console on the bus, and sliders
 ADC inputs given with `--adc`. With an A2L file that describes the calibration, a Maps tab
 lists the maps the firmware reads (every second, the flash reads of 20 ms of ECU time are
 traced and named) and draws the one chosen with the cells in use shaded; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
+
+The pictures are from the screenshots test (`the_window_draws_a_running_ecu`, run with
+`TC179X_GUI_ARGS` set to the boot options and `TC179X_GUI_MAPS=1`) on a Cayenne's
+EDC17CP44 image with its EEPROM, after four seconds of ECU time idling on the closed-loop
+engine model; the A2L is the one this project rebuilt for that calibration. The CAN tab is
+left out: what the bench puts on the bus stays with the bench.
+
+![The variables tab: injection quantity, engine state and speed, named from the A2L](docs/img/gui-vars.png)
+
+*Variables by name: the firmware's own engine state (`CoEng_st` = running) and the quantity
+it injects, 3 mg a stroke at 677 rpm.*
+
+![The plot tab: two seconds of injection quantity and engine speed](docs/img/gui-plot.png)
+
+*The same variables over two seconds of ECU time: the idle controller trading quantity for
+speed.*
+
+![The faults tab: the checks that are failing, stored or not yet tested](docs/img/gui-faults.png)
+
+*The fault checks that are not healthy, failing first: on this bench six fail (two of them
+read from the car's EEPROM as they were), two are healed with the fault kept, and the rest
+have not finished their test in four seconds.*
+
+![The maps tab: the maps the firmware reads, and the base torque to quantity map with the cells in use shaded](docs/img/gui-maps.png)
+
+*The maps the firmware read in two windows of 20 ms, and one drawn: the conversion of torque
+to injected quantity, read along the two engine speed columns either side of idle.*
+
+![The code tab: TriCore disassembly around the program counter](docs/img/gui-code.png)
+
+*The code around the PC through Capstone; a click on an address sets a breakpoint.*
+
+![The interrupts tab: interrupts taken by priority and their rate](docs/img/gui-irqs.png)
+
+*Interrupts by priority, with their rate over the last ECU second: three at 1 kHz and one at 2 kHz among them.*
+
+![The ELM327 console: the ECU's software version read over UDS](docs/img/gui-console.png)
+
+*An ELM327 console on the emulated bus: `22F189`, the software version, over UDS.*
 
 ### Talking to the emulated ECU
 

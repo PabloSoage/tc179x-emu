@@ -2070,9 +2070,7 @@ fn load_a2l(o: &Opts) -> Result<Option<a2l::A2l>, String> {
         };
     };
     let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
-    // A2L files are Latin-1 in practice.
-    let text: String = bytes.iter().map(|&b| char::from(b)).collect();
-    let a = a2l::A2l::parse(&text);
+    let a = a2l::A2l::parse_bytes(&bytes);
     say!(
         "a2l: {p}: {} measurement(s), {} conversion(s)",
         a.measurements.len(),
