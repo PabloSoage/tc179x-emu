@@ -21,6 +21,8 @@ a2l.workspace = true
 board.workspace = true
 engine.workspace = true
 tc179x-aot.workspace = true
+plugins.workspace = true
+rfd = "0.17"
 serde_json = "1.0.140"
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
 

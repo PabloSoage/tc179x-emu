@@ -25,6 +25,7 @@ mod canrx;
 mod grid;
 mod gui;
 mod mcp;
+mod pluginview;
 mod rig;
 
 const HOLD_WINDOW: u64 = 50_000;

@@ -45,6 +45,10 @@ pub enum Cmd {
     Break(u32),
     /// The Code tab lists from this address (`None`: around the PC).
     Code(Option<u32>),
+    /// Load a plugin: its module, and the file it came from.
+    LoadPlugin(Vec<u8>, String),
+    /// Unload the plugin at this index.
+    UnloadPlugin(usize),
     /// End the emulation thread.
     Quit,
 }
@@ -63,6 +67,10 @@ const CODE_LINES: usize = 48;
 pub struct Snapshot {
     /// Running (not paused).
     pub running: bool,
+    /// The plugins loaded.
+    pub plugins: Vec<plugins::Status>,
+    /// What the last plugin load did.
+    pub plugin_note: Option<String>,
     /// Following the wall clock.
     pub real_time: bool,
     /// Why the ECU stopped for good, if it did.
@@ -350,6 +358,19 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     let mut irq_base: (std::collections::BTreeMap<u8, u64>, u64) = (Default::default(), 0);
     // Where the Code tab lists from (`None`: around the PC).
     let mut code_at: Option<u32> = None;
+    // The plugins, those enabled in the library loaded at power-on.
+    let mut host = plugins::Host::default();
+    let (enabled, failed) = crate::pluginview::enabled();
+    let mut notes = failed;
+    for (wasm, file) in enabled {
+        if let Err(e) = host.load(&wasm, &file) {
+            notes.push(format!("{file}: {e}"));
+        }
+    }
+    if !notes.is_empty() {
+        snap.plugin_note = Some(notes.join("; "));
+    }
+    snap.plugins = host.status();
     loop {
         let order = if snap.running {
             cmds.try_recv().map_err(|e| match e {
@@ -372,7 +393,7 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                     if let Err(e) = rig.advance(n) {
                         snap.stopped = Some(e);
                     }
-                    log_can(&mut snap, &mut rig);
+                    log_can(&mut snap, &mut rig, &mut host);
                 }
             }
             Ok(Cmd::RealTime(on)) => {
@@ -437,6 +458,17 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                 snap.breakpoints.clone_from(&rig.breakpoints);
             }
             Ok(Cmd::Code(at)) => code_at = at,
+            Ok(Cmd::LoadPlugin(wasm, file)) => {
+                snap.plugin_note = Some(match host.load(&wasm, &file) {
+                    Ok(i) => format!("{file}: loaded ({})", host.plugins[i].manifest.name),
+                    Err(e) => format!("{file}: {e}"),
+                });
+                snap.plugins = host.status();
+            }
+            Ok(Cmd::UnloadPlugin(i)) => {
+                host.unload(i);
+                snap.plugins = host.status();
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
         if let Some(m) = maps.as_mut() {
@@ -461,7 +493,7 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                     snap.running = false;
                     snap.note = format!("breakpoint at {pc:08X}");
                 }
-                log_can(&mut snap, &mut rig);
+                log_can(&mut snap, &mut rig, &mut host);
             }
         }
         if last_pub.elapsed() >= Duration::from_millis(30) {
@@ -565,14 +597,21 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     }
 }
 
-fn log_can(snap: &mut Snapshot, rig: &mut Rig) {
+/// Logs the frames the ECU sent, gives them to the plugins and puts theirs on the bus.
+fn log_can(snap: &mut Snapshot, rig: &mut Rig, host: &mut plugins::Host) {
     let us = rig.cycles() / CYCLES_PER_US;
-    for f in rig.take_sent() {
+    let sent = rig.take_sent();
+    for &f in &sent {
         snap.can_total += 1;
         if snap.can.len() == CAN_KEEP {
             snap.can.pop_front();
         }
         snap.can.push_back((us, f));
+    }
+    if !host.plugins.is_empty() {
+        let node = rig.node;
+        host.step(&mut rig.m, &sent, node, CYCLES_PER_US);
+        snap.plugins = host.status();
     }
 }
 
@@ -587,6 +626,7 @@ enum Tab {
     Maps,
     Interrupts,
     Code,
+    Plugins,
 }
 
 /// The window.
@@ -599,6 +639,7 @@ pub struct App {
     watch_text: String,
     can_filter: String,
     code_text: String,
+    plugins: crate::pluginview::PluginView,
 }
 
 impl App {
@@ -613,6 +654,7 @@ impl App {
             can_filter: String::new(),
             watch_text: String::new(),
             code_text: String::new(),
+            plugins: Default::default(),
         }
     }
 
@@ -708,6 +750,7 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Interrupts, "Interrupts");
                 ui.selectable_value(&mut self.tab, Tab::Code, "Code");
                 ui.selectable_value(&mut self.tab, Tab::Console, "ELM327 console");
+                ui.selectable_value(&mut self.tab, Tab::Plugins, "Plugins");
             });
             ui.separator();
             match self.tab {
@@ -720,6 +763,17 @@ impl App {
                 Tab::Maps => self.maps(ui, &s),
                 Tab::Interrupts => interrupts(ui, &s),
                 Tab::Code => self.code(ui, &s),
+                Tab::Plugins => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        crate::pluginview::show(
+                            ui,
+                            &s.plugins,
+                            s.plugin_note.as_deref(),
+                            &mut self.plugins,
+                            &self.cmds,
+                        );
+                    });
+                }
             }
         });
     }
@@ -1187,6 +1241,15 @@ mod tests {
             }
         };
         tx.send(Cmd::Watch("Epm_nEng".into())).unwrap();
+        // With TC179X_PLUGIN (a built plugin, such as plugins/bus-monitor), it runs too and
+        // the Plugins tab is drawn on a library of its own.
+        let plugin = std::env::var("TC179X_PLUGIN")
+            .ok()
+            .map(|p| std::fs::read(&p).expect("the plugin"));
+        if let Some(w) = &plugin {
+            tx.send(Cmd::LoadPlugin(w.clone(), "bus-monitor.wasm".into()))
+                .unwrap();
+        }
         tx.send(Cmd::Run).unwrap();
         wait(&|s| s.cycles > 180_000_000 && !s.can.is_empty() && !s.faults.is_empty());
         let with_cal = std::env::var("TC179X_GUI_MAPS").is_ok();
@@ -1209,6 +1272,9 @@ mod tests {
                 tx.send(Cmd::Map(n)).unwrap();
             }
             wait(&|s| s.map_view.is_some());
+        }
+        if plugin.is_some() {
+            wait(&|s| s.plugins.first().is_some_and(|p| p.log.len() >= 2));
         }
         tx.send(Cmd::Pause).unwrap();
         tx.send(Cmd::Elm("ATSH7E0".into())).unwrap();
@@ -1241,6 +1307,29 @@ mod tests {
             let f = shot.replace(".png", &format!("-{name}.png"));
             h.render().unwrap().save(&f).unwrap();
             eprintln!("{f}");
+        }
+        if let Some(w) = &plugin {
+            let dir =
+                std::env::temp_dir().join(format!("tc179x-gui-plugins-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lib = plugins::Library::new(&dir);
+            lib.add("bus-monitor.wasm", w).unwrap();
+            lib.set_enabled("bus-monitor.wasm", true).unwrap();
+            lib.save_sources(&[plugins::Source {
+                name: "My plugins".into(),
+                kind: plugins::Kind::GitHub,
+                location: "me/tc179x-plugins".into(),
+                reference: "main".into(),
+                token: "made-up".into(),
+            }])
+            .unwrap();
+            h.state_mut().plugins = crate::pluginview::PluginView::with_library(lib);
+            h.state_mut().tab = Tab::Plugins;
+            h.run_steps(3);
+            let f = shot.replace(".png", "-plugins.png");
+            h.render().unwrap().save(&f).unwrap();
+            eprintln!("{f}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
         assert!(
             shared

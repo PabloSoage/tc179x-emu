@@ -1,0 +1,24 @@
+[package]
+name = "bus-monitor"
+description = "An example plugin for tc179x-emu: counts the frames the ECU sends, by identifier, and logs them every five seconds"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Pablo Soage <p.soage@udc.es>"]
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tc179x-plugin = { path = "../sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = "debuginfo"
+
+# Built on its own for wasm32, outside the emulator's workspace.
+[workspace]

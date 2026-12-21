@@ -150,7 +150,7 @@ firmware's variables by name; `--req HEX` sends UDS requests after the run and
 paused: run, pause and single-step it, at full speed or following the wall clock; the
 CPU registers, the firmware's variables by name (`--a2l FILE --show NAME ...`, or added
 in the window) and a plot of them over ECU time, the fault checks that are not healthy,
-the engine model, the CAN bus, memory, an ELM327 console on the bus, and sliders for the
+the engine model, the CAN bus, memory, an ELM327 console on the bus, the plugins, and sliders for the
 ADC inputs given with `--adc`. With an A2L file that describes the calibration, a Maps tab
 lists the maps the firmware reads (every second, the flash reads of 20 ms of ECU time are
 traced and named) and draws the one chosen with the cells in use shaded; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
@@ -251,6 +251,23 @@ can drive the ECU with tools instead of a command line. Register
 On the P1248, 5 s of ECU time take about 5 s, and `010C` answers the same speed as
 `Epm_nEng`.
 
+### Plugins
+
+The window runs plugins beside the ECU: WebAssembly modules, each in a sandbox with a
+budget of work per call. A plugin hears every frame the ECU sends on its CAN bus and can
+put frames of its own on it, as another node of the car would. It reads the memory its
+manifest names and can write RAM. It cannot reach the network or the disk. Its Plugins
+tab installs them from a file, or from a source: a repository of your own (GitHub,
+GitLab, Gitea) with a token scoped to it, or any HTTPS directory, each with its own token.
+A plugin can stay in a private repository and never be published; the API, the SDK for
+Rust and an example are in [`plugins/`](plugins/README.md). The contract is the one
+`sh705x-emu` uses, with the module named `tc179x`.
+
+![The Plugins tab: the example bus monitor running, installed, and a source](docs/img/gui-plugins.png)
+
+*The example plugin (`plugins/bus-monitor`) after five seconds: 3 421 frames from 19
+identifiers heard. The source is made up by the screenshots test.*
+
 ### Calibrations
 
 With the A2L file that belongs to the image (its `CHARACTERISTIC`, `AXIS_PTS` and
@@ -301,7 +318,9 @@ emulator has not reached.*
 | `crates/bridge/` | CAN port, ISO-TP transport, a UDS client, an ELM327 and a Scanmatik SM3, in virtual or real time |
 | `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, oxygen, EGR, throttle, swirl flap, turbocharger |
 | `crates/a2l/` | Reader for ASAM MCD-2 MC (A2L) files: measurements and their conversions |
-| `crates/session/` | Drives the ECU and records a boot trace |
+| `crates/session/` | Drives the ECU and records a boot trace; the disassembly and breakpoints the window and the MCP server use |
+| `crates/plugins/` | Plugins: WebAssembly modules on the ECU's bus, in a sandbox, and the library and sources they are installed from |
+| `plugins/` | The plugin API, its Rust SDK and an example (built for wasm32 on their own) |
 | `crates/j2534/` | J2534 pass-thru DLL whose adapter is the emulated SM3 |
 | `crates/tc179x/` | Command-line front end |
 

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Plugins are built for wasm32 on their own (see plugins/README.md).
+exclude = ["plugins"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +23,7 @@ engine = { path = "crates/engine" }
 bridge = { path = "crates/bridge" }
 session = { path = "crates/session" }
 a2l = { path = "crates/a2l" }
+plugins = { path = "crates/plugins" }
 
 [profile.release]
 lto = "fat"

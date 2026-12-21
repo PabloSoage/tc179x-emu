@@ -28,3 +28,6 @@ aot/target*/
 *.so
 *.dll
 *.o
+
+# Plugins build on their own
+plugins/*/target/
