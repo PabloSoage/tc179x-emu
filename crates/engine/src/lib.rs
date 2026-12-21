@@ -311,6 +311,10 @@ impl Engine {
             "turbine_rpm" => self.vehicle.map_or(0.0, |v| v.turbine_rpm()),
             "converter_nm" => self.vehicle.map_or(0.0, |v| v.converter_nm),
             "rail_bar" => self.rail_bar,
+            // Pressure drop over the particle filter, hPa: proportional to the exhaust flow
+            // (`[SUP]`: 0.4 hPa per kg/h, about 15 hPa at a warm idle with exhaust gas
+            // recirculation as the car shows, a few hundred at full load).
+            "dpf_hpa" => 0.4 * (self.air_kgh() + self.flow_mgs * 3.6e-3),
             "battery_v" => {
                 if self.rpm() > 400.0 {
                     14.0
@@ -323,7 +327,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 24] = [
+    pub const QUANTITIES: [&'static str; 25] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -348,6 +352,7 @@ impl Engine {
         "turbine_rpm",
         "converter_nm",
         "rail_bar",
+        "dpf_hpa",
     ];
 
     /// Air–fuel ratio over the stoichiometric 14.5 of diesel; 20 (`[SUP]`, as lean as
