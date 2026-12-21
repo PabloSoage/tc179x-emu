@@ -8,6 +8,12 @@
 //! end-to-end scheme of the EDC17's receive check (routine and nibble tables of the P1248
 //! firmware, bitácora 2026-12-16; the CRC table itself is the standard one). The data
 //! identifier is fixed or picked by the frame's counter value.
+//!
+//! A frame can also carry live signals (`sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]`): before each
+//! send, a quantity of the engine or vehicle model (`kmh`, `rpm`, `gear`…) is written as an
+//! unsigned field, Intel bit order (bit 0 is byte 0's least significant bit), raw =
+//! (value − offset) / scale rounded and clamped to the field. Counter and checksum are
+//! computed after it.
 
 use tc1797::Machine;
 use tc1797::can::Frame;
@@ -84,6 +90,64 @@ impl Checksum {
     }
 }
 
+/// A live field of a frame: an engine/vehicle quantity, scaled into `bits` bits at `bit`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signal {
+    /// Quantity name (`engine::Engine::quantity`).
+    pub quantity: String,
+    /// First bit, Intel order.
+    pub bit: u8,
+    /// Width in bits (1–32).
+    pub bits: u8,
+    /// Physical value of one raw step.
+    pub scale: f64,
+    /// Physical value of raw 0.
+    pub offset: f64,
+}
+
+impl Signal {
+    /// `QUANTITY@BIT:BITS*SCALE[+OFFSET]` (offset may be negative: `+-40`).
+    fn parse(x: &str, dlc: usize) -> Option<Self> {
+        let (q, rest) = x.split_once('@')?;
+        let (pos, sc) = rest.split_once('*')?;
+        let (bit, bits) = pos.split_once(':')?;
+        let (scale, offset) = match sc.split_once('+') {
+            Some((s, o)) => (s.parse().ok()?, o.parse().ok()?),
+            None => (sc.parse().ok()?, 0.0),
+        };
+        let (bit, bits): (u8, u8) = (bit.parse().ok()?, bits.parse().ok()?);
+        if q.is_empty()
+            || bits == 0
+            || bits > 32
+            || usize::from(bit) + usize::from(bits) > 8 * dlc
+            || scale == 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            quantity: q.to_string(),
+            bit,
+            bits,
+            scale,
+            offset,
+        })
+    }
+
+    /// Write `value` into `data`.
+    pub fn put(&self, data: &mut [u8; 8], value: f64) {
+        let max = if self.bits == 32 {
+            u32::MAX as f64
+        } else {
+            ((1u64 << self.bits) - 1) as f64
+        };
+        let raw = ((value - self.offset) / self.scale).round().clamp(0.0, max) as u64;
+        let mut word = u64::from_le_bytes(*data);
+        let mask = ((1u64 << self.bits) - 1) << self.bit;
+        word = (word & !mask) | (raw << self.bit & mask);
+        *data = word.to_le_bytes();
+    }
+}
+
 /// A periodic frame from another node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeriodicFrame {
@@ -95,20 +159,23 @@ pub struct PeriodicFrame {
     pub counter: Option<Counter>,
     /// Checksum byte, if any.
     pub checksum: Option<Checksum>,
+    /// Live signals written before each send.
+    pub signals: Vec<Signal>,
     next: u64,
     seq: u32,
 }
 
 impl PeriodicFrame {
     /// Parses `NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]]
-    /// [,crc=BYTE:DATAID[/BYTES]]`; ids above 0x7FF are extended. `BYTES` lists the covered
+    /// [,crc=BYTE:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]...`; ids above 0x7FF
+    /// are extended. `BYTES` lists the covered
     /// bytes as digits (default: every byte but the checksum's own). `DATAID` is one hex byte
     /// or 16 (one per counter value).
     pub fn parse(v: &str, f_cpu: f64) -> Result<Self, String> {
         let bad = || {
             format!(
                 "--can-rx {v:?}: expected NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]][,crc=BYTE:DATAID[/BYTES]], \
-                 e.g. 0:0x420=0011223344556677@20,cnt=1.0,xor=7 or ...,sum=7^ff/01235 or ...,cnt=1.0,crc=0:aa"
+                 e.g. 0:0x420=0011223344556677@20,cnt=1.0,xor=7 or ...,sum=7^ff/01235 or ...,cnt=1.0,crc=0:aa; live fields: ,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]"
             )
         };
         let (node, rest) = v.split_once(':').ok_or_else(bad)?;
@@ -128,8 +195,11 @@ impl PeriodicFrame {
         }
         let mut counter = None;
         let mut checksum = None;
+        let mut signals = Vec::new();
         for p in parts {
-            if let Some(c) = p.strip_prefix("cnt=") {
+            if let Some(x) = p.strip_prefix("sig=") {
+                signals.push(Signal::parse(x, dlc).ok_or_else(bad)?);
+            } else if let Some(c) = p.strip_prefix("cnt=") {
                 let (c, modulo) = match c.split_once('%') {
                     Some((c, m)) => (c, Some(m.parse::<u32>().map_err(|_| bad())?)),
                     None => (c, None),
@@ -217,6 +287,7 @@ impl PeriodicFrame {
             period: (ms * 1e-3 * f_cpu) as u64,
             counter,
             checksum,
+            signals,
             next: 0,
             seq: 0,
         })
@@ -245,8 +316,20 @@ impl PeriodicFrame {
     }
 
     /// The next frame to send, with counter and checksum filled in.
+    #[cfg(test)]
     pub fn next_frame(&mut self) -> Frame {
+        self.next_frame_with(&|_| None)
+    }
+
+    /// The next frame, its live signals taken from `values` (a quantity it does not know
+    /// leaves the field as given).
+    pub fn next_frame_with(&mut self, values: &dyn Fn(&str) -> Option<f64>) -> Frame {
         let mut f = self.frame;
+        for s in &self.signals {
+            if let Some(v) = values(&s.quantity) {
+                s.put(&mut f.data, v);
+            }
+        }
         let mut value = 0;
         if let Some(c) = self.counter {
             let mask = ((1u16 << c.bits) - 1) as u8;
@@ -266,10 +349,11 @@ impl PeriodicFrame {
         self.next = now + self.period;
     }
 
-    /// Delivers every frame due by the machine's current cycle.
-    pub fn send_due(&mut self, m: &mut Machine) {
+    /// Delivers every frame due by the machine's current cycle; live signals from
+    /// `values`.
+    pub fn send_due(&mut self, m: &mut Machine, values: &dyn Fn(&str) -> Option<f64>) {
         while m.cycles() >= self.next {
-            let f = self.next_frame();
+            let f = self.next_frame_with(values);
             m.can_receive(&f);
             self.next += self.period;
         }
@@ -333,6 +417,31 @@ mod tests {
         let want = !crc8_j1850(d[1..].iter().fold(0xFF, |c, &b| crc8_j1850(c, b)), 0x11);
         assert_eq!(h.data[0], want);
         assert!(PeriodicFrame::parse("0:0x40=0000@20,crc=0:abc", 1e6).is_err());
+    }
+
+    /// A live signal: vehicle speed in 0.01 km/h at bits 32–47 (the Cayenne's 0x100), then
+    /// the XOR checksum over it.
+    #[test]
+    fn live_signal_goes_in_before_the_checksum() {
+        let mut p = PeriodicFrame::parse(
+            "0:0x100=0000000000000000@20,cnt=1.0:4,xor=0^ab,sig=kmh@32:16*0.01,sig=t@48:8*1+-40",
+            180e6,
+        )
+        .unwrap();
+        let f = p.next_frame_with(&|q| match q {
+            "kmh" => Some(123.45),
+            "t" => Some(20.0),
+            _ => None,
+        });
+        assert_eq!(u16::from_le_bytes([f.data[4], f.data[5]]), 12345);
+        assert_eq!(f.data[6], 60, "20 °C with -40 offset");
+        let x = f.data[1..].iter().fold(0u8, |a, &d| a ^ d) ^ 0xab;
+        assert_eq!(f.data[0], x);
+        // out of range clamps; an unknown quantity leaves the payload
+        let g = p.next_frame_with(&|q| (q == "kmh").then_some(1e9));
+        assert_eq!(u16::from_le_bytes([g.data[4], g.data[5]]), 0xFFFF);
+        assert_eq!(g.data[6], 0);
+        assert!(PeriodicFrame::parse("0:0x100=00@20,sig=kmh@4:8*1", 180e6).is_err());
     }
 
     #[test]

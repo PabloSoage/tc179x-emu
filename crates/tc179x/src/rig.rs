@@ -32,7 +32,9 @@ impl Rig {
                 m.add_probe(tc1797::gpta_io::Probe::new((u, k), true));
             }
             let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
-            Some((engine::Engine::new(o.engine_params, rpm), m.cycles()))
+            let mut e = engine::Engine::new(o.engine_params, rpm);
+            e.vehicle = o.vehicle;
+            Some((e, m.cycles()))
         };
         let egr = o
             .engine_valves
@@ -77,7 +79,10 @@ impl Ecu for Rig {
             advance_machine(&mut self.m, chunk, &mut self.ring, &mut self.head)?;
             left -= chunk;
             for p in &mut self.can_rx {
-                p.send_due(&mut self.m);
+                let eng = &self.eng;
+                p.send_due(&mut self.m, &|n: &str| {
+                    eng.as_ref().and_then(|(e, _)| e.quantity(n))
+                });
             }
             if let Some((e, at)) = &mut self.eng {
                 step_engine(&mut self.m, e, at, &self.sensors, &self.egr);

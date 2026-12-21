@@ -23,7 +23,7 @@
 //! output-mode (M) lines propagate only from a timer to the compare cells it feeds; a disabled compare cell passes its upper neighbour's event down like an
 //! inactive one; the ADC trigger lines `TRIGxx` are those of GPTA0. LTCA2 counts the
 //! GPTA0 clock bus through its own 24-word multiplexer array (LIMCR only, §22.5.2.3,
-//! p. 2110; its output multiplexer is not decoded).
+//! p. 2110) and drives its outputs through its own OMCR words (Figure 22-90, p. 2111).
 
 use crate::periph::Regs;
 

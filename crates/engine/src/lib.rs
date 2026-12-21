@@ -18,6 +18,9 @@
 //! dead time, and a constant indicated efficiency. Combustion is instantaneous at the
 //! end of each pulse; there is no cylinder, phasing or misfire model.
 
+pub mod vehicle;
+pub use vehicle::Vehicle;
+
 /// Nominal idle speed of the EA897, used as a default. `[SUP]` — to be set from a log.
 pub const IDLE_RPM: u16 = 750;
 
@@ -191,6 +194,9 @@ pub struct Engine {
     /// a spring like the valves, resting at 0 %): position 0–1 and drive −1..1, positive
     /// towards 100 %.
     vgt: (f64, f64),
+    /// The car around the engine, when it is in one (`--vehicle`): its converter takes
+    /// torque off the crankshaft.
+    pub vehicle: Option<Vehicle>,
 }
 
 /// Where a valve motor against a spring settles under `drive` (−1..1, positive opening):
@@ -219,6 +225,7 @@ impl Engine {
             throttle: (p.throttle_rest, 0.0),
             switch: (0.0, 0.0),
             vgt: (0.0, 0.0),
+            vehicle: None,
         }
     }
 
@@ -249,6 +256,10 @@ impl Engine {
             "o2_pct" => 20.9 * (1.0 - 1.0 / self.lambda()).max(0.0),
             "vsw_pos" => self.switch.0 * 100.0,
             "vgt_pos" => self.vgt.0 * 100.0,
+            "kmh" => self.vehicle.map_or(0.0, |v| v.kmh()),
+            "gear" => self.vehicle.map_or(0.0, |v| f64::from(v.gear)),
+            "turbine_rpm" => self.vehicle.map_or(0.0, |v| v.turbine_rpm()),
+            "converter_nm" => self.vehicle.map_or(0.0, |v| v.converter_nm),
             "battery_v" => {
                 if self.rpm() > 400.0 {
                     14.0
@@ -261,7 +272,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 19] = [
+    pub const QUANTITIES: [&'static str; 23] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -281,6 +292,10 @@ impl Engine {
         "vgt_pos",
         "lambda",
         "o2_pct",
+        "kmh",
+        "gear",
+        "turbine_rpm",
+        "converter_nm",
     ];
 
     /// Air–fuel ratio over the stoichiometric 14.5 of diesel; 20 (`[SUP]`, as lean as
@@ -399,10 +414,14 @@ impl Engine {
         self.switch.0 += (t - self.switch.0) * k;
         let t = valve_target(0.0, self.vgt.1, &p);
         self.vgt.0 += (t - self.vgt.0) * k;
+        let conv = match &mut self.vehicle {
+            Some(v) => v.step(self.omega, dt),
+            None => 0.0,
+        };
         if self.omega <= 0.0 {
             return;
         }
-        let t = self.friction_nm() + p.load_nm;
+        let t = self.friction_nm() + p.load_nm + conv;
         self.omega = (self.omega - t / p.inertia * dt).max(0.0);
     }
 }

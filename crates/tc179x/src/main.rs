@@ -65,7 +65,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc=B:DATAID[/BYTES]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -236,6 +236,8 @@ pub(crate) struct Opts {
     engine: Vec<(usize, u8)>,
     /// The engine model's figures.
     engine_params: engine::Params,
+    /// `--vehicle key=value`: the car around the engine (gearbox, converter, road).
+    vehicle: Option<engine::Vehicle>,
     /// Engine quantities wired to ADC inputs (or, as a frequency, to GPTA input lines)
     /// through a sensor curve.
     engine_sensors: Vec<EngineSensor>,
@@ -325,6 +327,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         echoes: Vec::new(),
         engine: Vec::new(),
         engine_params: engine::Params::default(),
+        vehicle: None,
         engine_sensors: Vec::new(),
         engine_valves: Vec::new(),
         cam_edges: Vec::new(),
@@ -567,9 +570,9 @@ fn opts(args: &[String]) -> Result<Opts, String> {
                 o.adc_crank.push(parse_adc_crank(v)?);
             }
             "--at" => {
-                let v = it
-                    .next()
-                    .ok_or("--at needs N:adc:K.CH=VOLTS or N:engine:KEY=VALUE")?;
+                let v = it.next().ok_or(
+                    "--at needs N:adc:K.CH=VOLTS, N:engine:KEY=VALUE or N:vehicle:KEY=VALUE",
+                )?;
                 o.at.push(parse_at(v, &o.engine_params)?);
                 o.at.sort_by_key(|a| a.0);
             }
@@ -659,6 +662,12 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--engine-param" => {
                 let v = it.next().ok_or("--engine-param needs key=value")?;
                 o.engine_params.set(v)?;
+            }
+            "--vehicle" => {
+                let v = it.next().ok_or("--vehicle needs key=value")?;
+                o.vehicle
+                    .get_or_insert_with(engine::Vehicle::default)
+                    .set(v)?;
             }
             "--echo-pulse" => {
                 let v = it
@@ -1280,7 +1289,9 @@ fn boot(args: &[String]) -> Result<(), String> {
             m.add_probe(tc1797::gpta_io::Probe::new((u, k), true));
         }
         let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
-        Some((engine::Engine::new(o.engine_params, rpm), m.cycles()))
+        let mut e = engine::Engine::new(o.engine_params, rpm);
+        e.vehicle = o.vehicle;
+        Some((e, m.cycles()))
     };
     let egr: Vec<(String, [usize; 2])> = o
         .engine_valves
@@ -1346,8 +1357,9 @@ fn boot(args: &[String]) -> Result<(), String> {
             }
             let t = run(&mut m, chunk);
             done += t.steps;
+            let q = |name: &str| eng.as_ref().and_then(|(e, _)| e.quantity(name));
             for p in &mut can_rx {
-                p.send_due(&mut m);
+                p.send_due(&mut m, &q);
             }
             if let Some((e, at)) = &mut eng {
                 step_engine(&mut m, e, at, &o.engine_sensors, &egr);
@@ -1362,6 +1374,18 @@ fn boot(args: &[String]) -> Result<(), String> {
                     .map(|v| format!("{}={}", v.name, show_value(&m, a2l.as_ref(), v)))
                     .collect();
                 if let Some((e, _)) = &eng {
+                    if let Some(v) = &e.vehicle {
+                        vals.insert(
+                            0,
+                            format!(
+                                "km/h={:.1} gear={}{} conv={:.0}Nm",
+                                v.kmh(),
+                                v.gear,
+                                if v.locked() { "L" } else { "" },
+                                v.converter_nm
+                            ),
+                        );
+                    }
                     vals.insert(0, format!("rpm={:.0}", e.rpm()));
                 }
                 println!("  @{done:>11}  {}", vals.join("  "));
@@ -2543,6 +2567,8 @@ enum At {
     Adc(usize, usize, f64),
     /// An engine model figure to a new value, as `key=value`.
     Engine(String),
+    /// A vehicle figure (gear, brake, grade…), as `key=value`.
+    Vehicle(String),
 }
 
 impl At {
@@ -2555,6 +2581,11 @@ impl At {
                     let _ = e.p.set(kv);
                 }
             }
+            Self::Vehicle(kv) => {
+                if let Some(v) = engine.and_then(|e| e.vehicle.as_mut()) {
+                    let _ = v.set(kv);
+                }
+            }
         }
     }
 }
@@ -2564,6 +2595,7 @@ impl std::fmt::Display for At {
         match self {
             Self::Adc(k, c, v) => write!(f, "adc {k}.{c} = {v} V"),
             Self::Engine(kv) => write!(f, "engine {kv}"),
+            Self::Vehicle(kv) => write!(f, "vehicle {kv}"),
         }
     }
 }
@@ -2580,9 +2612,12 @@ fn parse_adc(v: &str) -> Result<(usize, usize, f64), String> {
     Ok((k, c, volts.parse().map_err(|_| bad())?))
 }
 
-/// `N:adc:K.CH=VOLTS` or `N:engine:KEY=VALUE`, N in instructions (`_` allowed).
+/// `N:adc:K.CH=VOLTS`, `N:engine:KEY=VALUE` or `N:vehicle:KEY=VALUE`, N in instructions
+/// (`_` allowed).
 fn parse_at(v: &str, params: &engine::Params) -> Result<(u64, At), String> {
-    let bad = || format!("--at {v:?}: expected N:adc:K.CH=VOLTS or N:engine:KEY=VALUE");
+    let bad = || {
+        format!("--at {v:?}: expected N:adc:K.CH=VOLTS, N:engine:KEY=VALUE or N:vehicle:KEY=VALUE")
+    };
     let mut parts = v.splitn(3, ':');
     let (Some(n), Some(kind), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(bad());
@@ -2596,6 +2631,10 @@ fn parse_at(v: &str, params: &engine::Params) -> Result<(u64, At), String> {
         "engine" => {
             params.clone().set(rest)?;
             At::Engine(rest.to_string())
+        }
+        "vehicle" => {
+            engine::Vehicle::default().set(rest)?;
+            At::Vehicle(rest.to_string())
         }
         _ => return Err(bad()),
     };
