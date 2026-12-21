@@ -19,9 +19,12 @@
 //! holds. Gear 0 is neutral/park: the converter turns free and only the brake and the road
 //! act on the car.
 //!
-//! `[SUP]` every figure: the ratios are the ZF/Aisin eight-speed's published set as found
-//! for the 958 Cayenne Diesel, the rest are rough values for a 2.2 t SUV, not
-//! measurements of the owner's car.
+//! The gear ratios are the Aisin TR-8 set (4.596 … 0.685) and the overall drive is fitted
+//! to the car: in its recordings the speed per 1000 rpm clusters at 22.4, 29.1, 34.6, 41.9,
+//! 51.0 and 61.4 km/h, the steps of gears 3–8 of that box, and 6th (1.000) at 41.9 km/h
+//! gives a 3.19 final drive with 0.355 m wheels. With them every gear's speed/turbine ratio
+//! lands inside the window the ECU checks it against (`[MED]`). The rest are rough values
+//! for a 2.2 t SUV (`[SUP]`), not measurements of the owner's car.
 
 /// Standard gravity, m/s².
 const G: f64 = 9.81;
@@ -89,8 +92,8 @@ impl Default for Vehicle {
             rho_air: 1.2,
             // 255/55 R18: 0.369 m unloaded.
             wheel_radius_m: 0.355,
-            final_drive: 3.70,
-            gears: [4.714, 3.143, 2.106, 1.667, 1.285, 1.000, 0.839, 0.667],
+            final_drive: 3.19,
+            gears: [4.596, 2.724, 1.863, 1.464, 1.231, 1.000, 0.824, 0.685],
             drivetrain_eff: 0.90,
             grade: 0.0,
             brake: 0.0,
@@ -286,12 +289,13 @@ impl Vehicle {
 mod tests {
     use super::*;
 
-    /// 6th gear (1.000 × 3.70) at 2000 rpm with 0.355 m wheels: about 72 km/h.
+    /// 6th gear (1.000 × 3.19) at 2000 rpm with 0.355 m wheels: about 84 km/h (the car's
+    /// recordings: 41.9 km/h per 1000 rpm).
     #[test]
     fn speed_and_ratio() {
         let mut v = Vehicle::default();
         v.set("gear=6").unwrap();
-        v.set("kmh=72").unwrap();
+        v.set("kmh=83.8").unwrap();
         assert!(
             (v.turbine_rpm() - 2000.0).abs() < 20.0,
             "{}",

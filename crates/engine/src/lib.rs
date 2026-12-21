@@ -62,8 +62,22 @@ pub struct Params {
     pub radiator_w_k: f64,
     /// Thermostat opening temperature, °C.
     pub thermostat_c: f64,
-    /// Boost above ambient per mg/s of fuel, hPa.
+    /// Boost above ambient per mg/s of fuel, hPa (the exhaust's push with the turbo
+    /// barely turning).
     pub boost_hpa_per_mgs: f64,
+    /// Turbocharger: the boost it builds settles at `min(turbo_gain · (flow − turbo_f0)³,
+    /// turbo_max) ·
+    /// (0.05 + 0.95 · VGT)` hPa above that, for a fuel flow in mg/s and the VGT actuator's
+    /// position 0–1 (towards 100 % the vanes close and the turbine takes more of the
+    /// exhaust), following it with a lag of `turbo_tau` s.
+    pub turbo_gain: f64,
+    /// See [`Params::turbo_gain`]: fuel flow below which the turbo adds nothing, mg/s.
+    pub turbo_f0: f64,
+    /// See [`Params::turbo_gain`]: the most the energy term reaches, hPa (the compressor's
+    /// limit; without it the cube ran away at high flow and overboosted with the vanes open).
+    pub turbo_max: f64,
+    /// See [`Params::turbo_gain`]: time constant, s.
+    pub turbo_tau: f64,
     /// Exhaust temperature above 120 °C per mg/s of fuel, K.
     pub exhaust_k_per_mgs: f64,
     /// Volumetric efficiency: charge drawn per cycle over the swept volume at intake
@@ -124,6 +138,15 @@ impl Default for Params {
             radiator_w_k: 2_000.0,
             thermostat_c: 88.0,
             boost_hpa_per_mgs: 0.15,
+            // About +1500 hPa at full load (some 880 mg/s of this model's flow below 1600 rpm;
+            // 25 mg at 1850 rpm gives 650, idle 270) with the vanes at 85 %, so the ECU's 2600 hPa
+            // setpoint is reachable with actuator left and part load needs the vanes half open
+            // (`[SUP]`; the
+            // car's recordings: 2500–2600 hPa at full load below 2000 rpm).
+            turbo_gain: 9.1e-6,
+            turbo_f0: 300.0,
+            turbo_max: 1800.0,
+            turbo_tau: 0.8,
             exhaust_k_per_mgs: 0.30,
             vol_eff: 0.90,
             egr_rate: 0.0,
@@ -137,7 +160,9 @@ impl Default for Params {
             meun_shut_a: 1.8,
             pcv_bar_per_a: 1400.0,
             pcv_flow: 50.0,
-            rail_leak: 5.0,
+            // 2 mm³/s per bar: with 5 the pump (600 mm³/rev) lost the rail after a 1-2 upshift
+            // at full load (DFC_RailMeUn0, bitácora §60); idle still settles at 255 bar.
+            rail_leak: 2.0,
             // 15 000 bar over 30 000 mm³ of rail and pipes.
             rail_stiffness: 0.5,
         }
@@ -147,7 +172,8 @@ impl Default for Params {
 impl Params {
     /// Set one figure from `key=value`: `inertia`, `load`, `dead`, `mgus`, `jmg`,
     /// `fmep0`, `fmep1`, `fmep2`, `displacement`, `ambient`, `pambient`, `start`,
-    /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `exhaust`, `voleff`,
+    /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `turbo`, `turbof0`, `turbomax`,
+    /// `turbotau`, `exhaust`, `voleff`,
     /// `egr`, `egrmax`, `egrpreload`, `egrgain`, `egrtau`, `throttlerest`, and the rail's
     /// `pump`, `meunopen`, `meunshut`, `pcvbar`, `pcvflow`, `leak`, `stiffness`.
     ///
@@ -180,6 +206,10 @@ impl Params {
             "radiator" => self.radiator_w_k = v,
             "thermostat" => self.thermostat_c = v,
             "boost" => self.boost_hpa_per_mgs = v,
+            "turbo" => self.turbo_gain = v,
+            "turbof0" => self.turbo_f0 = v,
+            "turbomax" => self.turbo_max = v,
+            "turbotau" => self.turbo_tau = v,
             "exhaust" => self.exhaust_k_per_mgs = v,
             "voleff" => self.vol_eff = v,
             "egr" => self.egr_rate = v.clamp(0.0, 1.0),
@@ -233,6 +263,8 @@ pub struct Engine {
     /// a spring like the valves, resting at 0 %): position 0–1 and drive −1..1, positive
     /// towards 100 %.
     vgt: (f64, f64),
+    /// Boost the turbocharger adds, hPa ([`Params::turbo_gain`]).
+    turbo_hpa: f64,
     /// The car around the engine, when it is in one (`--vehicle`): its converter takes
     /// torque off the crankshaft.
     pub vehicle: Option<Vehicle>,
@@ -271,6 +303,7 @@ impl Engine {
             throttle: (p.throttle_rest, 0.0),
             switch: (0.0, 0.0),
             vgt: (0.0, 0.0),
+            turbo_hpa: 0.0,
             vehicle: None,
             rail_bar: 0.0,
             meun_a: 0.0,
@@ -293,7 +326,7 @@ impl Engine {
             "charge_air_c" => p.ambient_c + 10.0 + 0.02 * self.flow_mgs,
             "fuel_c" => p.ambient_c + 0.25 * (self.coolant_c - p.ambient_c),
             "exhaust_c" => 120.0 + p.exhaust_k_per_mgs * self.flow_mgs,
-            "boost_hpa" => p.ambient_hpa + p.boost_hpa_per_mgs * self.flow_mgs,
+            "boost_hpa" => p.ambient_hpa + p.boost_hpa_per_mgs * self.flow_mgs + self.turbo_hpa,
             "ambient_hpa" => p.ambient_hpa,
             "ambient_c" => p.ambient_c,
             "fuel_mgs" => self.flow_mgs,
@@ -518,6 +551,9 @@ impl Engine {
         self.switch.0 += (t - self.switch.0) * k;
         let t = valve_target(0.0, self.vgt.1, &p);
         self.vgt.0 += (t - self.vgt.0) * k;
+        let to = (p.turbo_gain * (self.flow_mgs - p.turbo_f0).max(0.0).powi(3)).min(p.turbo_max)
+            * (0.05 + 0.95 * self.vgt.0);
+        self.turbo_hpa += (to - self.turbo_hpa) * (dt / p.turbo_tau.max(1e-6)).min(1.0);
         self.run_rail(dt);
         let conv = match &mut self.vehicle {
             Some(v) => v.step(self.omega, dt),
@@ -581,6 +617,28 @@ mod tests {
     }
 
     /// The coolant warms with the fuel burnt and the thermostat holds it near its
+    /// The turbo adds nothing at idle flow and some 1500 hPa at full-load flow with the
+    /// vanes at 85 %, less with them open.
+    #[test]
+    fn turbo_builds_boost_with_flow_and_vanes() {
+        let p = Params::default();
+        let settle = |flow: f64, vgt: f64| {
+            let mut e = Engine::new(p, 1800.0);
+            e.vgt = (vgt, 0.0);
+            e.p.egr_tau = 1e9; // keep the valves where they are
+            for _ in 0..100 {
+                e.flow_mgs = flow;
+                e.fuel_pending = flow * 0.1;
+                e.run(0.1);
+            }
+            e.quantity("boost_hpa").unwrap() - p.ambient_hpa
+        };
+        assert!(settle(250.0, 1.0) < 50.0);
+        let closed = settle(880.0, 0.85);
+        assert!((1350.0..1750.0).contains(&closed), "{closed} hPa");
+        assert!(settle(880.0, 0.0) < closed / 2.0);
+    }
+
     /// opening temperature; boost sits near ambient at idle.
     #[test]
     fn coolant_warms_up_and_the_thermostat_holds_it() {
@@ -682,7 +740,10 @@ mod tests {
     /// its opening pressure.
     #[test]
     fn rail_settles_where_the_flows_balance() {
-        let p = Params::default();
+        let p = Params {
+            rail_leak: 5.0,
+            ..Params::default()
+        };
         let mut e = Engine::new(p, 1500.0);
         // 1500 rpm, metering unit half shut: delivery 0.5 · 600 · 25 = 7500 mm³/s, leak 5
         // per bar -> 1500 bar.

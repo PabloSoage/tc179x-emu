@@ -13,7 +13,8 @@
 //! send, a quantity of the engine or vehicle model (`kmh`, `rpm`, `gear`…) is written as an
 //! unsigned field, Intel bit order (bit 0 is byte 0's least significant bit), raw =
 //! (value − offset) / scale rounded and clamped to the field. Counter and checksum are
-//! computed after it.
+//! computed after it. A code table (`#R0;R1;...`) turns the value into an enumeration code
+//! instead (entry `value` of the list).
 
 use tc1797::Machine;
 use tc1797::can::Frame;
@@ -103,11 +104,32 @@ pub struct Signal {
     pub scale: f64,
     /// Physical value of raw 0.
     pub offset: f64,
+    /// Code table: when not empty, the scaled value (rounded) picks entry `i` as the raw
+    /// field, for enumerations whose codes are not the values themselves (a gear 8 sent as
+    /// 0xB). Values past the end take the last entry.
+    pub codes: Vec<u32>,
 }
 
 impl Signal {
-    /// `QUANTITY@BIT:BITS*SCALE[+OFFSET]` (offset may be negative: `+-40`).
+    /// `QUANTITY@BIT:BITS*SCALE[+OFFSET][#R0;R1;...]` (offset may be negative: `+-40`; codes
+    /// in decimal or 0x hex).
     fn parse(x: &str, dlc: usize) -> Option<Self> {
+        let (x, codes) = match x.split_once('#') {
+            Some((s, c)) => {
+                let codes = c
+                    .split(';')
+                    .map(|r| match r.strip_prefix("0x") {
+                        Some(h) => u32::from_str_radix(h, 16).ok(),
+                        None => r.parse().ok(),
+                    })
+                    .collect::<Option<Vec<u32>>>()?;
+                if codes.is_empty() {
+                    return None;
+                }
+                (s, codes)
+            }
+            None => (x, Vec::new()),
+        };
         let (q, rest) = x.split_once('@')?;
         let (pos, sc) = rest.split_once('*')?;
         let (bit, bits) = pos.split_once(':')?;
@@ -130,6 +152,7 @@ impl Signal {
             bits,
             scale,
             offset,
+            codes,
         })
     }
 
@@ -140,7 +163,14 @@ impl Signal {
         } else {
             ((1u64 << self.bits) - 1) as f64
         };
-        let raw = ((value - self.offset) / self.scale).round().clamp(0.0, max) as u64;
+        let scaled = ((value - self.offset) / self.scale).round();
+        let raw = match self.codes.last() {
+            Some(&last) => {
+                let i = scaled.max(0.0) as usize;
+                u64::from(self.codes.get(i).copied().unwrap_or(last))
+            }
+            None => scaled.clamp(0.0, max) as u64,
+        };
         let mut word = u64::from_le_bytes(*data);
         let mask = ((1u64 << self.bits) - 1) << self.bit;
         word = (word & !mask) | (raw << self.bit & mask);
@@ -167,7 +197,7 @@ pub struct PeriodicFrame {
 
 impl PeriodicFrame {
     /// Parses `NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]]
-    /// [,crc=BYTE:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]...`; ids above 0x7FF
+    /// [,crc=BYTE:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET][#R0;R1;...]]...`; ids above 0x7FF
     /// are extended. `BYTES` lists the covered
     /// bytes as digits (default: every byte but the checksum's own). `DATAID` is one hex byte
     /// or 16 (one per counter value).
@@ -175,7 +205,7 @@ impl PeriodicFrame {
         let bad = || {
             format!(
                 "--can-rx {v:?}: expected NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]][,crc=BYTE:DATAID[/BYTES]], \
-                 e.g. 0:0x420=0011223344556677@20,cnt=1.0,xor=7 or ...,sum=7^ff/01235 or ...,cnt=1.0,crc=0:aa; live fields: ,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]"
+                 e.g. 0:0x420=0011223344556677@20,cnt=1.0,xor=7 or ...,sum=7^ff/01235 or ...,cnt=1.0,crc=0:aa; live fields: ,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET][#CODE0;CODE1;...]"
             )
         };
         let (node, rest) = v.split_once(':').ok_or_else(bad)?;
@@ -442,6 +472,21 @@ mod tests {
         assert_eq!(u16::from_le_bytes([g.data[4], g.data[5]]), 0xFFFF);
         assert_eq!(g.data[6], 0);
         assert!(PeriodicFrame::parse("0:0x100=00@20,sig=kmh@4:8*1", 180e6).is_err());
+    }
+
+    /// A code table: gear 8 goes out as 0xB, 7 as 7, past the end as the last entry.
+    #[test]
+    fn signal_code_table() {
+        let mut p = PeriodicFrame::parse(
+            "0:0x102=0000000000000000@20,sig=gear@24:4*1#0;1;2;3;4;5;6;7;0xB",
+            180e6,
+        )
+        .unwrap();
+        for (g, code) in [(8.0, 0xB), (7.0, 7), (0.0, 0), (12.0, 0xB)] {
+            let f = p.next_frame_with(&|q| (q == "gear").then_some(g));
+            assert_eq!(f.data[3] & 0xF, code, "gear {g}");
+        }
+        assert!(PeriodicFrame::parse("0:0x102=00@20,sig=gear@0:4*1#1;x", 180e6).is_err());
     }
 
     #[test]
