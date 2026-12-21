@@ -1,5 +1,5 @@
 //! `tc179x mcp`: an MCP server (Model Context Protocol, revision 2025-06-18) on stdio, so
-//! an agent can drive the emulated EDC17 with tools instead of a command line: power it
+//! an MCP client can drive the emulated EDC17 with tools instead of a command line: power it
 //! on with the same boot options as `tc179x boot`, run it in ECU time, step it, set
 //! breakpoints, watch a word, read and write memory, disassemble, read firmware variables
 //! by their A2L name, move the A/D inputs, talk to it as an ELM327 would, and read its
@@ -21,7 +21,7 @@ use std::io::{BufRead, Write};
 
 /// The protocol revision answered.
 pub const PROTOCOL: &str = "2025-06-18";
-/// The longest a single `run` may go, ECU ms: past it the agent calls again.
+/// The longest a single `run` may go, ECU ms: past it the client calls again.
 const MAX_RUN_MS: f64 = 600_000.0;
 /// Bytes a single `read_memory` may return.
 const MAX_READ: u32 = 4096;
@@ -59,7 +59,7 @@ pub struct Server {
     ecu: Option<Ecu>,
 }
 
-/// A tool's failure, shown to the agent as an error result (not a protocol error).
+/// A tool's failure, shown to the client as an error result (not a protocol error).
 type ToolResult = Result<String, String>;
 
 /// Serves stdin/stdout until stdin closes.
@@ -605,7 +605,7 @@ fn list(v: &[u32]) -> String {
         .join(", ")
 }
 
-/// What the server tells the agent at the start.
+/// What the server tells the client at the start.
 const INSTRUCTIONS: &str = "Emulated Bosch EDC17 (Infineon TC1797, TriCore 1.3.1). Call open \
 first with the boot options of `tc179x boot` (--flash IMAGE, and as needed --entry, --dflash, \
 --a2l, --engine/--wheel, --can-rx, --adc...; --steps defaults to 0 here); nothing runs between \

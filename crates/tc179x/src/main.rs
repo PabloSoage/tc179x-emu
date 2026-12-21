@@ -94,7 +94,7 @@ fn main() -> ExitCode {
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
   tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
-  tc179x mcp                                                         (MCP server on stdio, for agents)
+  tc179x mcp                                                         (MCP server on stdio)
   tc179x a2l  --a2l FILE --show TEXT
   tc179x maps <boot options> --a2l FILE --set NAME ... --rpm-list R,... --pedal K.CH[,K.CH]
               --pedal-list V[:V],... [--settle N] [--compare IMAGE2 [--a2l-b FILE]] [--jobs N]

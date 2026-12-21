@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a2l"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "accesskit"
@@ -213,14 +213,14 @@ dependencies = [
 
 [[package]]
 name = "board"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tc1797",
 ]
 
 [[package]]
 name = "bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tc1797",
  "tricore",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "epaint"
@@ -1158,7 +1158,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "j2534"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bridge",
 ]
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "pcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tricore",
 ]
@@ -1942,7 +1942,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugins"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bridge",
  "serde_json",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bridge",
  "capstone",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "tc1797"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pcp",
  "tricore",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "tc179x"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "a2l",
  "board",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "tc179x-aot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pcp",
  "tc1797",
@@ -2736,11 +2736,11 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tricore"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tricore-jit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tricore",
 ]

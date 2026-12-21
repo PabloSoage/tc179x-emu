@@ -51,7 +51,7 @@ is verifiable with nothing proprietary present.
 | 0 | Boot bring-up: find where the firmware waits on hardware | **done** on three EDC17CP44 images and a full read of a car's ECU |
 | 1 | TriCore 1.3.1 core and the TC1797 memory map, in Rust | **done**: all 16-bit formats, the integer 32-bit groups, packed byte/halfword arithmetic, MADD/MSUB, the packed-halfword and Q-format DSP multiplies (MUL/MADD/MSUB .H/.Q with their saturating, rounding and multi-precision forms), circular and bit-reverse addressing, the FPU, the context model and traps, interrupts, and the Q31 conversions FTOQ31/FTOQ31Z/Q31TOF (from the architecture manual; QEMU lacks them) |
 | 2 | On-chip peripherals | **done** for what the firmware uses (every peripheral register a 600 M-instruction run of the car's software touches belongs to a modelled module, `--census`): interrupt system, STM, PCP coprocessor, MultiCAN, SSC, MSC, ADC conversions with their request sources and triggers, GPTA/LTCA (clock bus, PLL, FPC, DCM, global timers and cells, local timer cells, multiplexers, trigger lines), DMA, ports as far as they reach the GPTA, SCU clocks, oscillator/PLL status and die-temperature sensor, watchdog, data flash (program, erase, sector swap), PMI, MLI, ASC (UART, LIN echo), identification registers, LTCA2 with its own input and output multiplexers |
-| 3 | The EDC17 board: EEPROM contents, monitor chips, pin-to-sensor map | **done for what the firmware checks**: EEPROM from a real read in data flash (`--dflash`, `--dflash-out` keeps what the firmware writes, afterrun included); the monitoring/supply chip and its shut-off paths, the injector driver's feedback, the lambda-probe interface, an LM74 temperature sensor, the external ADC over MLI, the LIN glow-plug unit and the oil level and temperature sensor that talks in pulse widths (`--mm`, `--echo-pulse`, `--cj125`, `--lm74`, `--mli-adc`, `--lin`, `--pulse-train`); the pin-to-sensor map found by sweeping inputs; the urea system's heater-current and pump-pressure inputs at rest. Not yet: the urea level sensor's own diagnosis |
+| 3 | The EDC17 board: EEPROM contents, monitor chips, pin-to-sensor map | **done for what the firmware checks**: EEPROM from a real read in data flash (`--dflash`, `--dflash-out` keeps what the firmware writes, afterrun included); the monitoring/supply chip and its shut-off paths, the injector driver's feedback, the lambda-probe interface, an LM74 temperature sensor, the external ADC over MLI, the LIN glow-plug unit and the oil level and temperature sensor that talks in pulse widths (`--mm`, `--echo-pulse`, `--cj125`, `--lm74`, `--mli-adc`, `--lin`, `--pulse-train`); the pin-to-sensor map found by sweeping inputs; the urea system's heater-current and pump-pressure inputs at rest, and its level sensor, a pulse-width signal on a GPTA input (`--pulse-train`) |
 | 4 | Diagnostics over the emulated CAN bus (UDS) | **done**: ISO-TP and a UDS client, an ELM327, a Scanmatik SM3 and a J2534 DLL; the firmware answers sessions, identification and data-identifier reads, and DTC reads; frames from other bus nodes are sent periodically with the counters and checksums the firmware checks, end-to-end CRC-8 with data identifier included, SAE J1850 or AUTOSAR H2F (`--can-rx ...,cnt=,xor=,sum=,crc=,crc2f=`) |
 | 5 | Simulated engine (V6 TDI: rail, EGR, air, VGT) | **done** up to the plants below: a crankshaft driven by the injector pulses (closed loop, the ECU holds its idle), coolant warm-up, charge air, exhaust, a turbocharger whose boost follows the exhaust flow and the vanes, battery, an air-mass meter with a frequency output, EGR, throttle, swirl-flap and turbocharger actuators on their bridges with position feedback, oxygen for the lambda probe, crank-synchronous cylinder pressure, the rail (pump with a normally open metering unit, leakage, the pressure control valve, the fuel's compressibility) on the metering-unit and valve currents the ECU commands to its power stage (`--engine-actuator`); sensors through curves onto ADC inputs or GPTA lines; the car around it (`--vehicle`): an eight-speed automatic (the Aisin ratios, overall drive fitted to the car's recordings) with a torque converter and lock-up clutch, shifting by itself in `D`, its gear and turbine speed on the bus so the ECU's gear detection follows it through the gears, the car's mass, rolling and air resistance, grade and brake, its speed sent to the ECU in the other nodes' frames (`--can-rx ...,sig=kmh@BIT:BITS*SCALE`, with a code table for enumerations: `#0;1;...;0xB`) |
 | 6 | Validation against a real ECU / bench | **half done**: the car's recorded diagnostic answers at a warm idle (opendash recordings) against the emulator's, identifier by identifier, with the bench at the car's conditions: 19 identifiers in both, 16 inside the car's range (engine and inner torque, rail, air-mass and smoke setpoints, air flow, boost, particle-filter pressure); still apart: the boost setpoint (1005 against 1065 hPa) and the air mass, just under the car's range. A real ECU on a bench: not started |
@@ -88,12 +88,21 @@ is verifiable with nothing proprietary present.
   model's road speed, gear, turbine speed and outside temperature, so the ECU's speed, gear
   detection (it checks every gear's speed-to-turbine ratio against its window), exhaust gas
   recirculation and torque structure work as on the road.
-- **It answers like the car.** Asked the identifiers the owner's car was recorded with at
+- **Its fault checks.** On the full read with its EEPROM and the car's network on the bus
+  (the other nodes' frames, their counters and end-to-end checksums), 1 032 of the fault
+  checks are healthy after 1.2 G instructions and 6 fail; two of those come stored in the
+  car's own EEPROM.
+- **It answers like the car.** Asked the identifiers the car was recorded with at
   a warm idle, the emulated ECU, under the car's conditions, gives 16 of 19 inside the
   car's own range (torques, rail and air setpoints, limits, air flow, boost).
 - **Calibrations, named.** `caldiff`, `touched` and `maps` compare two images object by
   object, show which maps a run reads and at which cell, and lay setpoints over a speed ×
   pedal grid, all through the image's A2L file.
+- **A window on it.** `tc179x gui` shows the running ECU: registers, variables by name,
+  plots, fault checks and codes, the maps it reads (changed in the running ECU, compared
+  with another file), the engine model's history, an oscilloscope on the timer lines,
+  the TriCore code with breakpoints, the CAN bus, an ELM327 console and plugins. `tc179x
+  mcp` serves the same over the Model Context Protocol.
 - **Encrypted blocks.** The flash containers the reference images come from carry two
   start-up blocks encrypted; the application calls into them through function tables.
   `--erase START..END` makes a range read as erased flash, so a run can treat such a
@@ -287,8 +296,8 @@ UDS through it to a running `tc179x sm3`.
 
 ### MCP server
 
-`tc179x mcp` is an MCP server (Model Context Protocol 2025-06-18) on stdio, so an agent
-can drive the ECU with tools instead of a command line. Register
+`tc179x mcp` is an MCP server (Model Context Protocol 2025-06-18) on stdio, so another
+program can drive the ECU with tools instead of a command line: register
 `/path/to/tc179x mcp` as a stdio server in an MCP client.
 
 - `open` takes the same boot options as `tc179x boot` (`--steps` defaults to 0).
