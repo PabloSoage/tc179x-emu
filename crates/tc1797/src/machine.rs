@@ -522,6 +522,12 @@ impl Machine {
         self.regs.set_tone(u, line, hz);
     }
 
+    /// Send a repeating pulse train on GPTA unit `u`'s input line `line`: (high, low) µs
+    /// per step (see [`crate::gpta_io::Regs::set_pulse_train`]; empty stops it).
+    pub fn set_pulse_train(&mut self, u: usize, line: u8, steps_us: &[(f64, f64)]) {
+        self.regs.set_pulse_train(u, line, steps_us);
+    }
+
     /// Change the wheel generator's speed, from its next crank edge on.
     pub fn set_rpm(&mut self, rpm: f64) {
         self.regs.set_rpm(rpm);

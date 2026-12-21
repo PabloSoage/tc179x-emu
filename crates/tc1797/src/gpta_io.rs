@@ -250,6 +250,23 @@ pub struct Tone {
     pub level: bool,
 }
 
+/// A repeating train of pulses on an input line: each step is a high time then a low time,
+/// in CPU cycles; after the last step the first comes again. For sensors that talk in pulse
+/// widths (a frame of a sync pulse and data pulses).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PulseTrain {
+    /// Unit and input line.
+    pub to: (usize, u8),
+    /// (high, low) of each step, CPU cycles (both at least 1).
+    pub steps: Vec<(u64, u64)>,
+    /// Step being sent.
+    pub at: usize,
+    /// The line is in the step's high part.
+    pub high: bool,
+    /// CPU cycle of the next edge.
+    pub next: u64,
+}
+
 /// The share of time an input line spends high: the mean voltage a load sees on an
 /// output pin (an H-bridge leg, a PWM-driven valve), read back on the line it carries.
 /// Or the same for an LTC's output, for outputs that go to no pin read back (those
@@ -692,6 +709,23 @@ impl Regs {
                 self.gpta_input(to.0, to.1, level);
             }
         }
+        for i in 0..self.gpta.trains.len() {
+            while self.gpta.trains[i].next <= self.now {
+                let t = &mut self.gpta.trains[i];
+                // High phase ends: go low for this step's low time; low phase ends: next
+                // step's high time.
+                if t.high {
+                    t.high = false;
+                    t.next += t.steps[t.at].1;
+                } else {
+                    t.at = (t.at + 1) % t.steps.len();
+                    t.high = true;
+                    t.next += t.steps[t.at].0;
+                }
+                let (to, level) = (t.to, t.high);
+                self.gpta_input(to.0, to.1, level);
+            }
+        }
         if let Some(mut w) = self.gpta.wheel {
             let own_cam = w.cam_edges.is_some();
             loop {
@@ -754,10 +788,12 @@ impl Regs {
             .filter(|t| t.half > 0)
             .map(|t| t.next)
             .min();
+        let tr = self.gpta.trains.iter().map(|t| t.next).min();
         p.into_iter()
             .chain(w)
             .chain(c)
             .chain(t)
+            .chain(tr)
             .min()
             .unwrap_or(u64::MAX)
     }
@@ -1300,6 +1336,28 @@ impl Regs {
         t.half = half;
         self.gpta.due = self.gpta.due.min(t.next);
     }
+
+    /// Send a repeating pulse train on input line `line` of unit `u`: `steps_us` are (high,
+    /// low) times in µs, the first high part starting now. Replaces a train on that line.
+    pub fn set_pulse_train(&mut self, u: usize, line: u8, steps_us: &[(f64, f64)]) {
+        self.gpta.trains.retain(|t| t.to != (u, line));
+        if steps_us.is_empty() {
+            self.gpta_input(u, line, false);
+            return;
+        }
+        let cyc = |us: f64| ((us * CYCLES_PER_US).round() as u64).max(1);
+        let steps: Vec<(u64, u64)> = steps_us.iter().map(|&(h, l)| (cyc(h), cyc(l))).collect();
+        let next = self.now + steps[0].0;
+        self.gpta.trains.push(PulseTrain {
+            to: (u, line),
+            steps,
+            at: 0,
+            high: true,
+            next,
+        });
+        self.gpta_input(u, line, true);
+        self.gpta.due = self.gpta.due.min(next);
+    }
 }
 
 #[cfg(test)]
@@ -1311,6 +1369,29 @@ mod tests {
     /// puts it, not where the old one would have).
     /// A tone toggles its line every half period and a new frequency applies from the
     /// edge after the one already due.
+    #[test]
+    fn pulse_train_repeats_its_steps() {
+        let mut r = Regs::default();
+        r.set_pulse_train(1, 14, &[(10.0, 20.0), (30.0, 40.0)]);
+        let mut edges = Vec::new();
+        let mut last = true;
+        assert!(bit(r.gpta.units[1].io.inputs, 14), "starts high");
+        while r.now < (200.0 * CYCLES_PER_US) as u64 {
+            r.now += 1;
+            r.gpta_io_tick();
+            let l = bit(r.gpta.units[1].io.inputs, 14);
+            if l != last {
+                edges.push((r.now as f64 / CYCLES_PER_US).round() as u64);
+                last = l;
+            }
+        }
+        // fall at 10, rise 30, fall 60, rise 100, then again: fall 110, rise 130, fall 160
+        assert_eq!(&edges[..7], &[10, 30, 60, 100, 110, 130, 160]);
+        r.set_pulse_train(1, 14, &[]);
+        assert!(!bit(r.gpta.units[1].io.inputs, 14));
+        assert_eq!(r.gpta_io_due(), u64::MAX);
+    }
+
     #[test]
     fn tone_toggles_its_line_every_half_period() {
         let mut r = Regs::default();

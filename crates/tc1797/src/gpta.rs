@@ -474,6 +474,8 @@ pub struct Gpta {
     pub(crate) wheel: Option<crate::gpta_io::Wheel>,
     /// Square waves on input lines ([`crate::gpta_io::Tone`]).
     pub(crate) tones: Vec<crate::gpta_io::Tone>,
+    /// Pulse trains on input lines ([`crate::gpta_io::PulseTrain`]).
+    pub(crate) trains: Vec<crate::gpta_io::PulseTrain>,
     /// Input lines whose time spent high is measured ([`crate::gpta_io::Meter`]).
     pub(crate) meters: Vec<crate::gpta_io::Meter>,
     /// Board parts answering an LTC output on an input line ([`crate::gpta_io::Echo`]).
@@ -513,6 +515,7 @@ impl Default for Gpta {
             pending: Vec::new(),
             wheel: None,
             tones: Vec::new(),
+            trains: Vec::new(),
             meters: Vec::new(),
             echoes: Vec::new(),
             echo_pending: Vec::new(),

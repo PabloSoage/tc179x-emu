@@ -70,7 +70,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -243,6 +243,8 @@ pub(crate) struct Opts {
     wheel: Option<tc1797::gpta_io::Wheel>,
     /// LTC outputs echoed onto input lines by a board part.
     echoes: Vec<tc1797::gpta_io::Echo>,
+    /// `--pulse-train`: unit, input line, (high, low) µs per step.
+    pulse_trains: Vec<PulseTrainOpt>,
     /// Injector outputs (unit, LTC; active low) driving the closed-loop engine model.
     engine: Vec<(usize, u8)>,
     /// The engine model's figures.
@@ -338,6 +340,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         sample: 0,
         wheel: None,
         echoes: Vec::new(),
+        pulse_trains: Vec::new(),
         engine: Vec::new(),
         engine_params: engine::Params::default(),
         vehicle: None,
@@ -695,6 +698,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                     .ok_or("--echo-pulse needs U.K>[~]U.IN@DELAY_US,WIDTH_US")?;
                 o.echoes.push(parse_echo(v, true)?);
             }
+            "--pulse-train" => {
+                let v = it
+                    .next()
+                    .ok_or("--pulse-train needs U.IN@HIGH_US:LOW_US,...")?;
+                o.pulse_trains.push(parse_pulse_train(v)?);
+            }
             "--cam-invert" => o.cam_invert = true,
             "--cam-toggle" => o.cam_toggle = true,
             "--cam-low" => {
@@ -949,6 +958,9 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         }
     }
     m.set_wheel(wheel);
+    for (u, line, steps) in &o.pulse_trains {
+        m.set_pulse_train(*u, *line, steps);
+    }
     for &e in &o.echoes {
         m.add_echo(e);
     }
@@ -2808,4 +2820,29 @@ fn parse_adc_crank(v: &str) -> Result<tc1797::adc::CrankInput, String> {
         .collect::<Result<Vec<_>, String>>()?;
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(tc1797::adc::CrankInput { kernel, ch, points })
+}
+
+/// A `--pulse-train`: GPTA unit, input line, (high, low) µs per step.
+type PulseTrainOpt = (usize, u8, Vec<(f64, f64)>);
+
+/// `U.IN@HIGH_US:LOW_US,...`: a repeating pulse train on GPTA unit `U`, input line `IN`.
+fn parse_pulse_train(v: &str) -> Result<PulseTrainOpt, String> {
+    let bad =
+        || format!("--pulse-train {v:?}: expected U.IN@HIGH_US:LOW_US,... (U 0 or 1, IN 0-55)");
+    let (line, steps) = v.split_once('@').ok_or_else(bad)?;
+    let (u, k) = line.split_once('.').ok_or_else(bad)?;
+    let (u, k): (usize, u8) = (u.parse().map_err(|_| bad())?, k.parse().map_err(|_| bad())?);
+    if u > 1 || k > 55 {
+        return Err(bad());
+    }
+    let steps = steps
+        .split(',')
+        .map(|s| {
+            let (h, l) = s.split_once(':')?;
+            let (h, l): (f64, f64) = (h.parse().ok()?, l.parse().ok()?);
+            (h > 0.0 && l > 0.0).then_some((h, l))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)?;
+    Ok((u, k, steps))
 }
