@@ -3,11 +3,12 @@
 //! other bytes, or an end-to-end CRC), the protections receivers commonly check on periodic
 //! frames.
 //!
-//! The CRC is the 8-bit SAE J1850 polynomial (0x1D) with start value 0xFF over the covered
-//! bytes in order, then over one data-identifier byte, complemented at the end: the
-//! end-to-end scheme of the EDC17's receive check (routine and nibble tables of the P1248
-//! firmware, bitácora 2026-12-16; the CRC table itself is the standard one). The data
-//! identifier is fixed or picked by the frame's counter value.
+//! The CRC (`crc=`) is the 8-bit SAE J1850 polynomial (0x1D) with start value 0xFF over the
+//! covered bytes in order, then over one data-identifier byte, complemented at the end.
+//! `crc2f=` is the same scheme with the AUTOSAR CRC-8H2F polynomial (0x2F), which is what
+//! the P1248's end-to-end receive check (`8019ee0e`) really computes: its two nibble tables,
+//! once a constant 0x42 folded into both is removed, are those of 0x2F (bitácora
+//! 2026-12-21). The data identifier is fixed or picked by the frame's counter value.
 //!
 //! A frame can also carry live signals (`sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]`): before each
 //! send, a quantity of the engine or vehicle model (`kmh`, `rpm`, `gear`…) is written as an
@@ -39,18 +40,25 @@ pub enum ChecksumOp {
     Xor,
     /// Sum of the covered bytes, modulo 256.
     Sum,
-    /// CRC-8 SAE J1850 (start 0xFF, complemented) over the covered bytes and a data
-    /// identifier: entry `counter % 16` of the table (all 16 equal for a fixed identifier).
-    Crc([u8; 16]),
+    /// CRC-8 with polynomial `.1` (0x1D SAE J1850, 0x2F AUTOSAR H2F; start 0xFF,
+    /// complemented) over the covered bytes and a data identifier: entry `counter % 16` of
+    /// the table (all 16 equal for a fixed identifier).
+    Crc([u8; 16], u8),
 }
 
-/// One CRC-8 step, polynomial 0x1D.
-fn crc8_j1850(mut c: u8, b: u8) -> u8 {
+/// One CRC-8 step with polynomial `poly`.
+fn crc8(poly: u8, mut c: u8, b: u8) -> u8 {
     c ^= b;
     for _ in 0..8 {
-        c = if c & 0x80 != 0 { c << 1 ^ 0x1D } else { c << 1 };
+        c = if c & 0x80 != 0 { c << 1 ^ poly } else { c << 1 };
     }
     c
+}
+
+/// One CRC-8 step, polynomial 0x1D (SAE J1850).
+#[cfg(test)]
+fn crc8_j1850(c: u8, b: u8) -> u8 {
+    crc8(0x1D, c, b)
 }
 
 /// A checksum byte: `op` over the covered bytes, then XORed with `out`.
@@ -70,13 +78,13 @@ impl Checksum {
     /// The checksum of `data`; `counter` picks the CRC's data identifier.
     #[must_use]
     pub fn of(&self, data: &[u8], counter: u32) -> u8 {
-        if let ChecksumOp::Crc(ids) = self.op {
+        if let ChecksumOp::Crc(ids, poly) = self.op {
             let c = data
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| self.covers >> i & 1 != 0)
-                .fold(0xFF, |c, (_, &d)| crc8_j1850(c, d));
-            return !crc8_j1850(c, ids[counter as usize % 16]) ^ self.out;
+                .fold(0xFF, |c, (_, &d)| crc8(poly, c, d));
+            return !crc8(poly, c, ids[counter as usize % 16]) ^ self.out;
         }
         let v = data
             .iter()
@@ -85,7 +93,7 @@ impl Checksum {
             .fold(0u8, |a, (_, &d)| match self.op {
                 ChecksumOp::Xor => a ^ d,
                 ChecksumOp::Sum => a.wrapping_add(d),
-                ChecksumOp::Crc(_) => unreachable!(),
+                ChecksumOp::Crc(..) => unreachable!(),
             });
         v ^ self.out
     }
@@ -197,14 +205,14 @@ pub struct PeriodicFrame {
 
 impl PeriodicFrame {
     /// Parses `NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]]
-    /// [,crc=BYTE:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET][#R0;R1;...]]...`; ids above 0x7FF
+    /// [,crc|crc2f=BYTE:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET][#R0;R1;...]]...`; ids above 0x7FF
     /// are extended. `BYTES` lists the covered
     /// bytes as digits (default: every byte but the checksum's own). `DATAID` is one hex byte
     /// or 16 (one per counter value).
     pub fn parse(v: &str, f_cpu: f64) -> Result<Self, String> {
         let bad = || {
             format!(
-                "--can-rx {v:?}: expected NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]][,crc=BYTE:DATAID[/BYTES]], \
+                "--can-rx {v:?}: expected NODE:ID=HEX@MS[,cnt=BYTE.SHIFT[:BITS][%MOD]][,xor|sum=BYTE[^HEX][/BYTES]][,crc|crc2f=BYTE:DATAID[/BYTES]], \
                  e.g. 0:0x420=0011223344556677@20,cnt=1.0,xor=7 or ...,sum=7^ff/01235 or ...,cnt=1.0,crc=0:aa; live fields: ,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET][#CODE0;CODE1;...]"
             )
         };
@@ -261,7 +269,11 @@ impl PeriodicFrame {
                 })
                 .or_else(|| {
                     p.strip_prefix("crc=")
-                        .map(|x| Self::parse_crc(x).ok_or_else(bad))
+                        .map(|x| Self::parse_crc(x, 0x1D).ok_or_else(bad))
+                })
+                .or_else(|| {
+                    p.strip_prefix("crc2f=")
+                        .map(|x| Self::parse_crc(x, 0x2F).ok_or_else(bad))
                 })
                 .transpose()?
             {
@@ -323,8 +335,9 @@ impl PeriodicFrame {
         })
     }
 
-    /// `BYTE:DATAID[/BYTES]` of a `crc=` part: the CRC op and `BYTE[/BYTES]`.
-    fn parse_crc(x: &str) -> Option<(ChecksumOp, String)> {
+    /// `BYTE:DATAID[/BYTES]` of a `crc=`/`crc2f=` part (polynomial `poly`): the CRC op and
+    /// `BYTE[/BYTES]`.
+    fn parse_crc(x: &str, poly: u8) -> Option<(ChecksumOp, String)> {
         let (byte, rest) = x.split_once(':')?;
         let (id, list) = match rest.split_once('/') {
             Some((i, l)) => (i, Some(l)),
@@ -342,7 +355,7 @@ impl PeriodicFrame {
             _ => return None,
         }
         let tail = list.map_or(String::new(), |l| format!("/{l}"));
-        Some((ChecksumOp::Crc(ids), format!("{byte}{tail}")))
+        Some((ChecksumOp::Crc(ids, poly), format!("{byte}{tail}")))
     }
 
     /// The next frame to send, with counter and checksum filled in.
@@ -447,6 +460,22 @@ mod tests {
         let want = !crc8_j1850(d[1..].iter().fold(0xFF, |c, &b| crc8_j1850(c, b)), 0x11);
         assert_eq!(h.data[0], want);
         assert!(PeriodicFrame::parse("0:0x40=0000@20,crc=0:abc", 1e6).is_err());
+    }
+
+    #[test]
+    fn end_to_end_crc_h2f() {
+        // AUTOSAR CRC-8H2F check value: "123456789" gives 0xDF (start 0xFF, complemented).
+        let c = b"123456789".iter().fold(0xFF, |c, &b| crc8(0x2F, c, b));
+        assert_eq!(!c, 0xDF);
+        let mut f =
+            PeriodicFrame::parse("0:0x3a4=0000000000000000@20,cnt=1.0,crc2f=0:ac", 1e6).unwrap();
+        let d = f.next_frame().data;
+        let want = !crc8(
+            0x2F,
+            d[1..].iter().fold(0xFF, |c, &b| crc8(0x2F, c, b)),
+            0xAC,
+        );
+        assert_eq!(d[0], want);
     }
 
     /// A live signal: vehicle speed in 0.01 km/h at bits 32–47 (the Cayenne's 0x100), then
