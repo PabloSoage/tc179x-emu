@@ -1,0 +1,10 @@
+[versions]
+agp = "9.4.1"
+core = "1.19.0"
+
+[libraries]
+androidx-core = { module = "androidx.core:core", version.ref = "core" }
+junit = { module = "junit:junit", version = "4.13.2" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }

@@ -9,6 +9,7 @@
 //! (sampled: every second the flash reads of about 20 ms of ECU time are traced with the
 //! JIT off) and draws the one chosen, its most-read cells marked.
 
+use crate::files::{self, Purpose};
 use crate::rig::Rig;
 use crate::{Opts, load_a2l, show_value, shown};
 use bridge::link::{CYCLES_PER_US, Ecu, Frame, VirtualLink};
@@ -463,9 +464,14 @@ impl MapTrace {
     /// Writes the image with the changes to `path`.
     fn save(&mut self, path: &str) {
         self.note = match std::fs::write(path, self.img.bytes()) {
-            Ok(()) => format!(
-                "saved to {path} (its checksums are not recomputed: for the emulator, not for an ECU)"
-            ),
+            Ok(()) => {
+                let to = if files::written(std::path::Path::new(path)) {
+                    "saved".to_string()
+                } else {
+                    format!("saved to {path}")
+                };
+                format!("{to} (its checksums are not recomputed: for the emulator, not for an ECU)")
+            }
             Err(e) => format!("{path}: {e}"),
         };
     }
@@ -632,7 +638,7 @@ impl MapTrace {
 
 /// The emulation thread: builds the bench from `o`, then serves `cmds` and publishes to
 /// `shared` until told to quit or the window goes away.
-pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
+pub(crate) fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     let a2l = load_a2l(o).ok().flatten();
     let mut vars = shown(a2l.as_ref(), &o.show).unwrap_or_default();
     // The fault checks' status bytes, by name.
@@ -1025,6 +1031,10 @@ fn log_can(snap: &mut Snapshot, rig: &mut Rig, host: &mut plugins::Host) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
+    /// The CPU's registers, a panel of its own in a wide window.
+    Cpu,
+    /// The engine model and the ADC inputs, a panel of their own in a wide window.
+    Inputs,
     Variables,
     Can,
     Memory,
@@ -1038,6 +1048,16 @@ enum Tab {
     Scope,
     Plugins,
 }
+
+/// In a window narrower than this (in points: a phone, either way up) the side panels
+/// become tabs.
+const PANELS: f32 = 1000.0;
+
+/// With less width than this (a phone held upright) a list and what it lists take turns.
+const NARROW: f32 = 760.0;
+
+/// A row of the Maps tab: name, reads, hot cell, values that differ.
+type MapRow = (String, u64, String, Option<usize>);
 
 /// The window.
 pub struct App {
@@ -1055,6 +1075,10 @@ pub struct App {
     map_sel: Option<usize>,
     map_input: String,
     map_diff_view: bool,
+    /// In a narrow window, the chosen map covers the list.
+    map_open: bool,
+    /// Where to keep the load screen's fields for the next start (the phone's app).
+    remember: Option<std::path::PathBuf>,
     /// The load screen, while no ECU is powered on.
     load: Option<LoadForm>,
     /// The emulation thread.
@@ -1081,6 +1105,8 @@ pub struct LoadForm {
     pub eeprom: String,
     /// A2L file, optional.
     pub a2l: String,
+    /// The image's native library (`tc179x aot-compile`), optional.
+    pub native: String,
     /// Further `boot` options, as on the command line.
     pub options: String,
     /// Why the last power-on failed.
@@ -1099,6 +1125,7 @@ impl LoadForm {
                 "--flash" => &mut f.flash,
                 "--dflash" => &mut f.eeprom,
                 "--a2l" => &mut f.a2l,
+                "--aot" => &mut f.native,
                 _ => {
                     rest.push(a.clone());
                     continue;
@@ -1119,12 +1146,55 @@ impl LoadForm {
         if !self.a2l.trim().is_empty() {
             a.extend(["--a2l".to_string(), self.a2l.trim().to_string()]);
         }
+        if !self.native.trim().is_empty() {
+            a.extend(["--aot".to_string(), self.native.trim().to_string()]);
+        }
         a.extend(self.options.split_whitespace().map(String::from));
         a
     }
 
-    /// Takes a dropped or chosen file by what it looks like: an A2L by its name, an image
-    /// of 64 KiB or less as the EEPROM, anything else as the flash.
+    /// The form kept in the file at `path` (see [`App::remembering`]); empty without one.
+    pub fn remembered(path: &std::path::Path) -> Self {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let get = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        Self {
+            flash: get("flash"),
+            eeprom: get("eeprom"),
+            a2l: get("a2l"),
+            native: get("native"),
+            options: get("options"),
+            error: None,
+        }
+    }
+
+    /// Keeps the form in the file at `path`.
+    fn keep(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let v = serde_json::json!({
+            "flash": self.flash, "eeprom": self.eeprom, "a2l": self.a2l,
+            "native": self.native, "options": self.options,
+        });
+        std::fs::write(path, v.to_string())
+    }
+
+    /// Takes a file chosen for one of the fields.
+    fn choose(&mut self, purpose: Purpose, path: &std::path::Path) {
+        let p = path.to_string_lossy().into_owned();
+        match purpose {
+            Purpose::Flash => self.flash = p,
+            Purpose::Eeprom => self.eeprom = p,
+            Purpose::A2l => self.a2l = p,
+            Purpose::Native => self.native = p,
+            Purpose::Options => match std::fs::read_to_string(path) {
+                Ok(t) => self.options = t.split_whitespace().collect::<Vec<_>>().join(" "),
+                Err(e) => self.error = Some(format!("{p}: {e}")),
+            },
+            _ => {}
+        }
+    }
+
+    /// Takes a dropped file by what it looks like: an A2L or a native library by its name,
+    /// an image of 64 KiB or less as the EEPROM, anything else as the flash.
     fn take(&mut self, path: &std::path::Path) {
         let p = path.to_string_lossy().into_owned();
         let ext = path
@@ -1134,6 +1204,8 @@ impl LoadForm {
         let len = std::fs::metadata(path).map_or(0, |m| m.len());
         if ext == "a2l" {
             self.a2l = p;
+        } else if ext == "dll" || ext == "so" {
+            self.native = p;
         } else if ext != "hex" && len > 0 && len <= 64 * 1024 {
             self.eeprom = p;
         } else {
@@ -1149,6 +1221,12 @@ impl App {
         let mut a = Self::new(tx, Arc::new(Mutex::new(Snapshot::default())));
         a.load = Some(form);
         a
+    }
+
+    /// Keeps the load screen's fields in the file at `path` at every power-on.
+    pub fn remembering(mut self, path: std::path::PathBuf) -> Self {
+        self.remember = Some(path);
+        self
     }
 
     /// Powers on the ECU the load screen describes.
@@ -1169,20 +1247,39 @@ impl App {
         self.thread = Some(std::thread::spawn(move || run(&o, &rx, &shared2)));
         self.cmds = tx;
         self.shared = shared;
+        if cfg!(target_os = "android") {
+            // Flat out is for whoever asks for it: a phone has a battery.
+            let _ = self.cmds.send(Cmd::RealTime(true));
+        }
         self.last_form = form.clone();
+        if let Some(p) = &self.remember {
+            // Losing it only means choosing the files again.
+            let _ = form.keep(p);
+        }
         self.load = None;
     }
 
     /// Powers the ECU off and goes back to the load screen, keeping what it was given.
     fn power_off(&mut self, form: LoadForm) {
-        self.send(Cmd::Quit);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.quit();
         self.load = Some(LoadForm {
             error: None,
             ..form
         });
+    }
+
+    /// Ends the emulation thread.
+    pub fn quit(&mut self) {
+        self.send(Cmd::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// The phone's back gesture: from a map to the list of maps. False when there is
+    /// nothing to go back to.
+    pub fn back(&mut self) -> bool {
+        std::mem::take(&mut self.map_open)
     }
 
     /// The load screen.
@@ -1200,54 +1297,119 @@ impl App {
             for d in &dropped {
                 form.take(d);
             }
+            while let Some((p, f)) = files::take(&[
+                Purpose::Flash,
+                Purpose::Eeprom,
+                Purpose::A2l,
+                Purpose::Native,
+                Purpose::Options,
+            ]) {
+                form.choose(p, &f);
+            }
+            let narrow = root.available_width() < NARROW;
             egui::CentralPanel::default().show(root, |ui| {
-                ui.heading("TC179x emulator");
-                ui.label(
-                    "Choose the ECU's flash image (a .bin of 4 MiB or Intel HEX), and if you \
-                     have them its EEPROM (the data flash, 64 KiB) and the A2L file of its \
-                     calibration; or drop the files onto the window. Nothing comes with the \
-                     emulator: the images are your own.",
-                );
-                ui.add_space(8.0);
-                egui::Grid::new("load").num_columns(3).show(ui, |ui| {
-                    let row = |ui: &mut egui::Ui, label: &str, v: &mut String, exts: &[&str]| {
-                        ui.label(label);
-                        ui.add_sized([620.0, 20.0], egui::TextEdit::singleline(v));
-                        if ui.button("Choose…").clicked()
-                            && let Some(f) = rfd::FileDialog::new()
-                                .set_title(label)
-                                .add_filter(label, exts)
-                                .add_filter("Any file", &["*"])
-                                .pick_file()
-                        {
-                            *v = f.to_string_lossy().into_owned();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("TC179x emulator");
+                    ui.label(if cfg!(target_os = "android") {
+                        "Choose the ECU's flash image (a .bin of 4 MiB or Intel HEX), and if you \
+                         have them its EEPROM (the data flash, 64 KiB), the A2L file of its \
+                         calibration and its native library. Nothing comes with the emulator: \
+                         the images are your own, and stay in the app."
+                    } else {
+                        "Choose the ECU's flash image (a .bin of 4 MiB or Intel HEX), and if you \
+                         have them its EEPROM (the data flash, 64 KiB) and the A2L file of its \
+                         calibration; or drop the files onto the window. Nothing comes with the \
+                         emulator: the images are your own."
+                    });
+                    ui.add_space(8.0);
+                    let row = |ui: &mut egui::Ui, label: &str, v: &mut String, p: Purpose| {
+                        let choose = |ui: &mut egui::Ui| {
+                            if ui.button("Choose…").clicked() {
+                                files::open(p);
+                            }
+                        };
+                        if narrow {
+                            ui.horizontal(|ui| {
+                                ui.label(label);
+                                choose(ui);
+                                if !v.is_empty() && ui.button("✖").clicked() {
+                                    v.clear();
+                                }
+                            });
+                            if !v.is_empty() {
+                                let name = std::path::Path::new(v.as_str())
+                                    .file_name()
+                                    .map_or(v.clone(), |n| n.to_string_lossy().into_owned());
+                                ui.label(egui::RichText::new(name).monospace());
+                            }
+                        } else {
+                            ui.label(label);
+                            ui.add_sized([620.0, 20.0], egui::TextEdit::singleline(v));
+                            choose(ui);
+                            ui.end_row();
                         }
-                        ui.end_row();
                     };
-                    row(ui, "Flash", &mut form.flash, &["bin", "hex", "ori"]);
-                    row(ui, "EEPROM (optional)", &mut form.eeprom, &["bin", "eep"]);
-                    row(ui, "A2L (optional)", &mut form.a2l, &["a2l"]);
-                    ui.label("Bench options");
-                    ui.add_sized(
-                        [620.0, 60.0],
-                        egui::TextEdit::multiline(&mut form.options)
-                            .desired_rows(3)
-                            .hint_text(
-                                "as for `tc179x boot`: --wheel …, --engine …, --adc …, --steps N",
-                            ),
-                    );
-                    ui.end_row();
+                    let hint = "as for `tc179x boot`: --wheel …, --engine …, --adc …, --steps N";
+                    let mut fields = |ui: &mut egui::Ui| {
+                        row(ui, "Flash", &mut form.flash, Purpose::Flash);
+                        row(ui, "EEPROM (optional)", &mut form.eeprom, Purpose::Eeprom);
+                        row(ui, "A2L (optional)", &mut form.a2l, Purpose::A2l);
+                        row(
+                            ui,
+                            "Native code (optional)",
+                            &mut form.native,
+                            Purpose::Native,
+                        );
+                        let from_file = |ui: &mut egui::Ui| {
+                            if ui
+                                .button("From a file…")
+                                .on_hover_text("A text file with the options")
+                                .clicked()
+                            {
+                                files::open(Purpose::Options);
+                            }
+                        };
+                        if narrow {
+                            ui.horizontal(|ui| {
+                                ui.label("Bench options");
+                                from_file(ui);
+                            });
+                        } else {
+                            ui.label("Bench options");
+                        }
+                        let w = ui.available_width().min(620.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("options")
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                ui.add_sized(
+                                    [if narrow { w } else { 620.0 }, 60.0],
+                                    egui::TextEdit::multiline(&mut form.options)
+                                        .desired_rows(3)
+                                        .hint_text(hint),
+                                );
+                            });
+                        if !narrow {
+                            from_file(ui);
+                            ui.end_row();
+                        }
+                    };
+                    if narrow {
+                        fields(ui);
+                    } else {
+                        egui::Grid::new("load").num_columns(3).show(ui, fields);
+                    }
+                    ui.add_space(8.0);
+                    if ui
+                        .add_enabled(!form.flash.trim().is_empty(), egui::Button::new("Power on"))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if let Some(e) = &form.error {
+                        ui.colored_label(egui::Color32::from_rgb(240, 110, 90), e);
+                    }
                 });
-                ui.add_space(8.0);
-                if ui
-                    .add_enabled(!form.flash.trim().is_empty(), egui::Button::new("Power on"))
-                    .clicked()
-                {
-                    go = true;
-                }
-                if let Some(e) = &form.error {
-                    ui.colored_label(egui::Color32::from_rgb(240, 110, 90), e);
-                }
             });
         }
         if go {
@@ -1271,6 +1433,8 @@ impl App {
             map_sel: None,
             map_input: String::new(),
             map_diff_view: true,
+            map_open: false,
+            remember: None,
             load: None,
             thread: None,
             last_form: LoadForm::default(),
@@ -1296,8 +1460,12 @@ impl App {
         let s = self.shared.lock().expect("snapshot").clone();
         root.ctx().request_repaint_after(Duration::from_millis(33));
         let mut off = false;
+        let narrow = root.available_width() < PANELS;
+        if !narrow && matches!(self.tab, Tab::Cpu | Tab::Inputs) {
+            self.tab = Tab::Variables;
+        }
         egui::Panel::top("controls").show(root, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if self.thread.is_some()
                     && ui
                         .button("⏏ Images…")
@@ -1336,64 +1504,41 @@ impl App {
                 }
             });
         });
-        egui::Panel::left("cpu").show(root, |ui| {
-            ui.heading("CPU");
-            ui.monospace(format!("PC  {:08X}", s.pc));
-            ui.monospace(format!("PSW {:08X}", s.psw));
-            egui::Grid::new("regs").striped(true).show(ui, |ui| {
-                for k in 0..16 {
-                    ui.monospace(format!("D{k:<2} {:08X}", s.d[k]));
-                    ui.monospace(format!("A{k:<2} {:08X}", s.a[k]));
-                    ui.end_row();
-                }
-            });
-        });
-        egui::Panel::right("inputs").show(root, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if !s.engine.is_empty() {
-                    ui.heading("Engine");
-                    egui::Grid::new("engine").striped(true).show(ui, |ui| {
-                        for (q, v) in &s.engine {
-                            ui.monospace(*q);
-                            ui.monospace(format!("{v:.1}"));
-                            ui.end_row();
+        if !narrow {
+            egui::Panel::left("cpu").show(root, |ui| cpu(ui, &s));
+            egui::Panel::right("inputs").show(root, |ui| self.inputs(ui, &s));
+        }
+        egui::CentralPanel::default().show(root, |ui| {
+            let mut tabs = vec![
+                (Tab::Variables, "Variables"),
+                (Tab::Can, "CAN"),
+                (Tab::Memory, "Memory"),
+                (Tab::Plot, "Plot"),
+                (Tab::Faults, "Faults"),
+                (Tab::Maps, "Maps"),
+                (Tab::Interrupts, "Interrupts"),
+                (Tab::Code, "Code"),
+                (Tab::Engine, "Engine"),
+                (Tab::Scope, "Scope"),
+                (Tab::Console, "ELM327 console"),
+                (Tab::Plugins, "Plugins"),
+            ];
+            if narrow {
+                tabs.splice(0..0, [(Tab::Cpu, "CPU"), (Tab::Inputs, "Inputs")]);
+            }
+            egui::ScrollArea::horizontal()
+                .id_salt("tabs")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (t, name) in tabs {
+                            ui.selectable_value(&mut self.tab, t, name);
                         }
                     });
-                }
-                if !s.adc.is_empty() {
-                    ui.heading("ADC inputs");
-                    for &(k, ch, v) in &s.adc {
-                        let mut x = v;
-                        ui.horizontal(|ui| {
-                            ui.monospace(format!("{k}.{ch:<2}"));
-                            if ui
-                                .add(egui::Slider::new(&mut x, 0.0..=5.0).suffix(" V"))
-                                .changed()
-                            {
-                                self.send(Cmd::Adc(k, ch, x));
-                            }
-                        });
-                    }
-                }
-            });
-        });
-        egui::CentralPanel::default().show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Variables, "Variables");
-                ui.selectable_value(&mut self.tab, Tab::Can, "CAN");
-                ui.selectable_value(&mut self.tab, Tab::Memory, "Memory");
-                ui.selectable_value(&mut self.tab, Tab::Plot, "Plot");
-                ui.selectable_value(&mut self.tab, Tab::Faults, "Faults");
-                ui.selectable_value(&mut self.tab, Tab::Maps, "Maps");
-                ui.selectable_value(&mut self.tab, Tab::Interrupts, "Interrupts");
-                ui.selectable_value(&mut self.tab, Tab::Code, "Code");
-                ui.selectable_value(&mut self.tab, Tab::Engine, "Engine");
-                ui.selectable_value(&mut self.tab, Tab::Scope, "Scope");
-                ui.selectable_value(&mut self.tab, Tab::Console, "ELM327 console");
-                ui.selectable_value(&mut self.tab, Tab::Plugins, "Plugins");
-            });
+                });
             ui.separator();
             match self.tab {
+                Tab::Cpu => cpu(ui, &s),
+                Tab::Inputs => self.inputs(ui, &s),
                 Tab::Variables => self.variables(ui, &s),
                 Tab::Can => self.can(ui, &s),
                 Tab::Memory => self.memory(ui, &s),
@@ -1423,6 +1568,37 @@ impl App {
         }
     }
 
+    /// The engine model's state and the ADC inputs, which can be moved.
+    fn inputs(&self, ui: &mut egui::Ui, s: &Snapshot) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if !s.engine.is_empty() {
+                ui.heading("Engine");
+                egui::Grid::new("engine").striped(true).show(ui, |ui| {
+                    for (q, v) in &s.engine {
+                        ui.monospace(*q);
+                        ui.monospace(format!("{v:.1}"));
+                        ui.end_row();
+                    }
+                });
+            }
+            if !s.adc.is_empty() {
+                ui.heading("ADC inputs");
+                for &(k, ch, v) in &s.adc {
+                    let mut x = v;
+                    ui.horizontal(|ui| {
+                        ui.monospace(format!("{k}.{ch:<2}"));
+                        if ui
+                            .add(egui::Slider::new(&mut x, 0.0..=5.0).suffix(" V"))
+                            .changed()
+                        {
+                            self.send(Cmd::Adc(k, ch, x));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
     /// The engine view: the engine model's quantities over the last seconds of ECU time,
     /// one strip chart each, read at the pointer.
     fn engine_view(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
@@ -1430,7 +1606,7 @@ impl App {
             ui.label("Run with the engine model (--engine) to draw its history here.");
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("window");
             for w in [0.1, 0.5, 2.0, 5.0, 20.0] {
                 ui.selectable_value(&mut self.engine_window, w, format!("{w} s"));
@@ -1707,7 +1883,7 @@ impl App {
     /// The listing around the PC or from an address; a click on an address toggles a
     /// breakpoint there, and running stops before it.
     fn code(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("from:");
             let r = ui.text_edit_singleline(&mut self.code_text);
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1738,7 +1914,7 @@ impl App {
         if !session::debug::available() {
             ui.label("This build has no TriCore disassembler.");
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             for l in &s.code {
                 let bytes: String = l.bytes.iter().map(|b| format!("{b:02X}")).collect();
                 let mark = if l.addr == s.pc {
@@ -1787,13 +1963,8 @@ impl App {
             );
             match &s.compare {
                 None => {
-                    if ui.button("Compare with a flash…").clicked()
-                        && let Some(f) = rfd::FileDialog::new()
-                            .set_title("An image to compare with")
-                            .add_filter("Flash image", &["bin", "hex", "ori"])
-                            .pick_file()
-                    {
-                        self.send(Cmd::Compare(Some(f.to_string_lossy().into_owned())));
+                    if ui.button("Compare with a flash…").clicked() {
+                        files::open(Purpose::Compare);
                     }
                 }
                 Some(c) => {
@@ -1803,21 +1974,23 @@ impl App {
                     }
                 }
             }
-            if ui.button("Save flash as…").clicked()
-                && let Some(f) = rfd::FileDialog::new()
-                    .set_title("Save the flash with the changes")
-                    .add_filter("Flash image", &["bin"])
-                    .save_file()
-            {
-                self.send(Cmd::SaveFlash(f.to_string_lossy().into_owned()));
+            if ui.button("Save flash as…").clicked() {
+                files::save(Purpose::SaveFlash, "flash.bin");
+            }
+            while let Some((p, f)) = files::take(&[Purpose::Compare, Purpose::SaveFlash]) {
+                let f = f.to_string_lossy().into_owned();
+                self.send(if p == Purpose::Compare {
+                    Cmd::Compare(Some(f))
+                } else {
+                    Cmd::SaveFlash(f)
+                });
             }
             ui.label(egui::RichText::new(&s.map_note).weak());
         });
         let diff_of = |n: &str| s.map_diffs.iter().find(|d| d.0 == n).map(|d| d.1);
         let filter = self.map_filter.trim().to_string();
         let only_diff = filter.eq_ignore_ascii_case("DIFF");
-        // (name, reads, hot cell text, differing values)
-        let rows: Vec<(String, u64, String, Option<usize>)> = if only_diff {
+        let rows: Vec<MapRow> = if only_diff {
             s.map_diffs
                 .iter()
                 .map(|(n, d)| {
@@ -1847,35 +2020,23 @@ impl App {
                 s.map_samples
             )
         });
+        let narrow = ui.available_width() < NARROW;
+        if narrow {
+            match &s.map_view {
+                Some(v) if self.map_open => {
+                    if ui.button("◀ Maps").clicked() {
+                        self.map_open = false;
+                    }
+                    self.map_view(ui, v);
+                }
+                _ => self.map_list(ui, s, &rows),
+            }
+            return;
+        }
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(560.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("maplist")
-                    .show(ui, |ui| {
-                        egui::Grid::new("maps").striped(true).show(ui, |ui| {
-                            for (n, reads, hot, d) in &rows {
-                                let chosen = s.map_view.as_ref().is_some_and(|v| &v.name == n);
-                                if ui
-                                    .selectable_label(chosen, egui::RichText::new(n).monospace())
-                                    .clicked()
-                                {
-                                    self.map_sel = None;
-                                    self.send(Cmd::Map(n.clone()));
-                                }
-                                ui.monospace(format!("{reads:>8}"));
-                                match d {
-                                    Some(d) => ui.colored_label(
-                                        egui::Color32::from_rgb(236, 98, 99),
-                                        format!("Δ{d}"),
-                                    ),
-                                    None => ui.label(""),
-                                };
-                                ui.monospace(hot);
-                                ui.end_row();
-                            }
-                        });
-                    });
+                self.map_list(ui, s, &rows);
             });
             ui.separator();
             ui.vertical(|ui| {
@@ -1884,6 +2045,34 @@ impl App {
                     return;
                 };
                 self.map_view(ui, v);
+            });
+        });
+    }
+
+    /// The maps read, or those that differ; a click chooses one.
+    fn map_list(&mut self, ui: &mut egui::Ui, s: &Snapshot, rows: &[MapRow]) {
+        egui::ScrollArea::both().id_salt("maplist").show(ui, |ui| {
+            egui::Grid::new("maps").striped(true).show(ui, |ui| {
+                for (n, reads, hot, d) in rows {
+                    let chosen = s.map_view.as_ref().is_some_and(|v| &v.name == n);
+                    if ui
+                        .selectable_label(chosen, egui::RichText::new(n).monospace())
+                        .clicked()
+                    {
+                        self.map_sel = None;
+                        self.map_open = true;
+                        self.send(Cmd::Map(n.clone()));
+                    }
+                    ui.monospace(format!("{reads:>8}"));
+                    match d {
+                        Some(d) => {
+                            ui.colored_label(egui::Color32::from_rgb(236, 98, 99), format!("Δ{d}"))
+                        }
+                        None => ui.label(""),
+                    };
+                    ui.monospace(hot);
+                    ui.end_row();
+                }
             });
         });
     }
@@ -1911,13 +2100,13 @@ impl App {
             {
                 ui.ctx().copy_text(map_csv(v));
             }
-            if ui.button("Save CSV…").clicked()
-                && let Some(f) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.csv", v.name))
-                    .add_filter("CSV", &["csv"])
-                    .save_file()
+            if ui.button("Save CSV…").clicked() {
+                files::save(Purpose::SaveCsv, &format!("{}.csv", v.name));
+            }
+            if let Some((_, f)) = files::take(&[Purpose::SaveCsv])
+                && std::fs::write(&f, map_csv(v)).is_ok()
             {
-                let _ = std::fs::write(f, map_csv(v));
+                files::written(&f);
             }
             if !v.edited.is_empty() && ui.button("Revert this map").clicked() {
                 self.send(Cmd::RevertMap(v.name.clone()));
@@ -2020,7 +2209,7 @@ impl App {
     }
 
     fn variables(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("watch:");
             let r = ui.text_edit_singleline(&mut self.watch_text);
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2035,10 +2224,10 @@ impl App {
             );
             return;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("vars").striped(true).show(ui, |ui| {
                 for (n, v) in &s.vars {
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("✖").clicked() {
                         self.send(Cmd::Unwatch(n.clone()));
                     }
                     ui.monospace(n);
@@ -2050,7 +2239,7 @@ impl App {
     }
 
     fn can(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("identifier (hex, empty for all):");
             ui.text_edit_singleline(&mut self.can_filter);
             ui.label(format!("{} frame(s) seen", s.can_total));
@@ -2076,7 +2265,7 @@ impl App {
     }
 
     fn memory(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("address:");
             let r = ui.text_edit_singleline(&mut self.mem_text);
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2089,8 +2278,9 @@ impl App {
             }
         });
         let (base, bytes) = &s.mem;
+        let width = if ui.available_width() < NARROW { 8 } else { 16 };
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (row, chunk) in bytes.chunks(16).enumerate() {
+            for (row, chunk) in bytes.chunks(width).enumerate() {
                 let hexs: Vec<String> = chunk
                     .iter()
                     .map(|b| b.map_or("--".into(), |b| format!("{b:02X}")))
@@ -2104,7 +2294,7 @@ impl App {
                     .collect();
                 ui.monospace(format!(
                     "{:08X}  {}  {ascii}",
-                    base + 16 * row as u32,
+                    base + (width * row) as u32,
                     hexs.join(" ")
                 ));
             }
@@ -2112,7 +2302,7 @@ impl App {
     }
 
     fn console(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let r = ui.text_edit_singleline(&mut self.elm_text);
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("Send").clicked() || enter {
@@ -2136,16 +2326,13 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.send(Cmd::Quit);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.quit();
     }
 }
 
 /// `tc179x gui [<boot options>]`: with `--flash`, boots for `--steps` and opens the
 /// window, paused; without it, opens on the load screen with the other options in it.
-pub fn main(o: Opts, args: &[String]) -> Result<(), String> {
+pub(crate) fn main(o: Opts, args: &[String]) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
@@ -2167,6 +2354,20 @@ pub fn main(o: Opts, args: &[String]) -> Result<(), String> {
     };
     eframe::run_native("tc179x-gui", options, Box::new(move |_| Ok(Box::new(app))))
         .map_err(|e| e.to_string())
+}
+
+/// The CPU's registers.
+fn cpu(ui: &mut egui::Ui, s: &Snapshot) {
+    ui.heading("CPU");
+    ui.monospace(format!("PC  {:08X}", s.pc));
+    ui.monospace(format!("PSW {:08X}", s.psw));
+    egui::Grid::new("regs").striped(true).show(ui, |ui| {
+        for k in 0..16 {
+            ui.monospace(format!("D{k:<2} {:08X}", s.d[k]));
+            ui.monospace(format!("A{k:<2} {:08X}", s.a[k]));
+            ui.end_row();
+        }
+    });
 }
 
 /// Microseconds as µs or ms.
@@ -2435,7 +2636,7 @@ fn uds_codes(answer: &str) -> Vec<(String, u8)> {
 }
 
 fn faults(ui: &mut egui::Ui, s: &Snapshot, cmds: &Sender<Cmd>) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button("Read the fault codes")
             .on_hover_text("As a tester on the bus: modes 03 and 07, and UDS 19 02 0F (failed, pending or confirmed)")
@@ -2474,7 +2675,7 @@ fn faults(ui: &mut egui::Ui, s: &Snapshot, cmds: &Sender<Cmd>) {
         count(1),
         count(2)
     ));
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::both().show(ui, |ui| {
         egui::Grid::new("faults").striped(true).show(ui, |ui| {
             for (n, b) in list {
                 let colour = match fault_class(*b) {
@@ -2818,6 +3019,7 @@ mod tests {
             flash: r"C:\ecu\flash.bin".into(),
             eeprom: r"C:\ecu\eeprom.bin".into(),
             a2l: r"C:\ecu\calibration.a2l".into(),
+            native: String::new(),
             options: "--wheel 0.8,0.2@800/45 --engine 0.28,0.37 --adc 0.2=3.4".into(),
             error: None,
         });
@@ -2826,6 +3028,77 @@ mod tests {
             .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
         h.run_steps(2);
         if let Ok(shot) = std::env::var("TC179X_GUI_LOAD_SHOT") {
+            h.render().unwrap().save(&shot).unwrap();
+        }
+    }
+
+    /// A phone held upright: every tab draws, the CPU and the inputs among them, and the
+    /// chosen map covers the list. The load screen's fields come back at the next start.
+    #[test]
+    fn a_narrow_window_has_every_tab() {
+        let (tx, _rx) = channel();
+        let snap = Snapshot {
+            adc: vec![(0, 2, 3.4)],
+            engine: vec![("rpm", 680.0)],
+            maps: vec![("Trq_MAP".into(), 120, "x=1000 y=50 → 13".into())],
+            map_samples: 3,
+            map_view: Some(MapView {
+                name: "Trq_MAP".into(),
+                desc: "torque".into(),
+                unit: "Nm".into(),
+                x: vec![1000.0, 2000.0],
+                y: vec![0.0, 50.0],
+                values: vec![10.0, 11.0, 12.0, 13.0],
+                column_dir: true,
+                hot: Vec::new(),
+                edited: Vec::new(),
+                other: None,
+            }),
+            mem: (0xD000_0000, vec![Some(0x41); MEM_LEN]),
+            ..Snapshot::default()
+        };
+        let app = App::new(tx, Arc::new(Mutex::new(snap)));
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 800.0))
+            .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        for (tab, name) in [
+            (Tab::Cpu, "cpu"),
+            (Tab::Inputs, "inputs"),
+            (Tab::Variables, "vars"),
+            (Tab::Memory, "memory"),
+            (Tab::Maps, "maps"),
+            (Tab::Code, "code"),
+            (Tab::Faults, "faults"),
+            (Tab::Console, "console"),
+        ] {
+            h.state_mut().tab = tab;
+            h.run_steps(2);
+            assert_eq!(h.state().tab, tab);
+            if let Ok(shot) = std::env::var("TC179X_GUI_PHONE_SHOT") {
+                let f = shot.replace(".png", &format!("-{name}.png"));
+                h.render().unwrap().save(&f).unwrap();
+            }
+        }
+        h.state_mut().tab = Tab::Maps;
+        h.state_mut().map_open = true;
+        h.run_steps(2);
+        assert!(h.state_mut().back());
+        assert!(!h.state_mut().back());
+
+        let file = std::env::temp_dir().join(format!("tc179x-form-{}", std::process::id()));
+        let form = LoadForm {
+            flash: "f.bin".into(),
+            native: "n.so".into(),
+            options: "--steps 5".into(),
+            ..LoadForm::default()
+        };
+        form.keep(&file).unwrap();
+        assert_eq!(LoadForm::remembered(&file).args(), form.args());
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(LoadForm::remembered(&file).flash, "");
+        h.state_mut().load = Some(form);
+        h.run_steps(2);
+        if let Ok(shot) = std::env::var("TC179X_GUI_PHONE_SHOT") {
             h.render().unwrap().save(&shot).unwrap();
         }
     }

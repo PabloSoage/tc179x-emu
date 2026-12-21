@@ -23,7 +23,7 @@ use std::path::Path;
 
 use tc1797::{Machine, QuietEnd};
 
-pub use build_so::clang;
+pub use build_so::{Target, clang};
 
 /// FNV-1a hash of a flash image, as the library records it.
 pub fn rom_hash(flash: &[u8]) -> u64 {
@@ -48,12 +48,14 @@ pub struct Compiled {
 
 /// Run `m` (freshly built, with its stimuli attached) for `warmup_steps` in the
 /// interpreter, recording every jump target, then compile the code reachable from the
-/// entry, the trap and interrupt vectors and those targets into the library `out`.
+/// entry, the trap and interrupt vectors and those targets into the library `out` for
+/// `target`.
 pub fn compile(
     mut m: Machine,
     entry: u32,
     warmup_steps: u64,
     out: &Path,
+    target: Target,
 ) -> Result<Compiled, String> {
     let rom = rom_hash(m.flash());
     m.use_jit = false;
@@ -87,7 +89,7 @@ pub fn compile(
     }
     let warmup: Vec<u32> = targets.into_iter().collect();
     let d = discover::discover_firmware(&m, entry, &warmup);
-    build_so::build_shared_library(&d, rom, out)?;
+    build_so::build_shared_library(&d, rom, out, target)?;
     Ok(Compiled {
         regions: d.regions.len(),
         blocks: d.blocks.len(),

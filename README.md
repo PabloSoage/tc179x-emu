@@ -315,6 +315,35 @@ program can drive the ECU with tools instead of a command line: register
 On the P1248, 5 s of ECU time take about 5 s, and `010C` answers the same speed as
 `Epm_nEng`.
 
+### On Android
+
+The same window runs on a phone: `android/` is an app whose native code is the emulator
+itself (`crates/android`), so every tab is there, and an ECU idles in it as on the desktop.
+
+![The Android app on the Cayenne image at idle: variables, the engine view and the oscilloscope](docs/img/android.png)
+
+*The app in an Android 17 emulator, with the full bench and its native library.*
+
+- **The images** are chosen with the system's file picker and copied into the app's own
+  storage; nothing is uploaded, and the app ships none. The app remembers them and the
+  bench options for the next start. The options are long to type on a phone: write them on
+  the PC and load them with "From a file…". `--mm-answers` takes the sixteen words
+  themselves, separated by commas, where there is no file to point at.
+- **Speed:** the JIT is for x86-64, so on an ARM phone the ECU runs in the interpreter
+  unless you give it the image's native library, built on the PC with the Android NDK:
+
+  ```sh
+  tc179x aot-compile <boot options> --target android-arm64 --out ecu-arm64.so
+  ```
+
+  It is bit-exact there too: 600 M instructions of the Cayenne image on ARM64 code ended as
+  in the interpreter (`aot-verify`, under the emulator's ARM translation; its speed on a
+  real phone has not been measured yet).
+- **The network** is used for the plugin sources you add and for looking up a new release.
+
+To build it, with the Android SDK, the NDK and `cargo-ndk`:
+`android/gradlew -p android :app:assembleDebug`.
+
 ### Plugins
 
 The window runs plugins beside the ECU: WebAssembly modules, each in a sandbox with a
@@ -386,7 +415,9 @@ emulator has not reached.*
 | `crates/plugins/` | Plugins: WebAssembly modules on the ECU's bus, in a sandbox, and the library and sources they are installed from |
 | `plugins/` | The plugin API, its Rust SDK and an example (built for wasm32 on their own) |
 | `crates/j2534/` | J2534 pass-thru DLL whose adapter is the emulated SM3 |
-| `crates/tc179x/` | Command-line front end |
+| `crates/tc179x/` | The command line, the window and the MCP server |
+| `crates/android/` | The Android app's native side: the window in a `NativeActivity`, the file picker and the screen's insets over JNI |
+| `android/` | The Android app's project: its activity, file picker and updater (Kotlin) |
 
 ## Provenance of the ISA
 

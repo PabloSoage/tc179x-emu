@@ -8,6 +8,9 @@ authors.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "tc179x_app"
+
 [[bin]]
 name = "tc179x"
 path = "src/main.rs"
@@ -22,9 +25,12 @@ board.workspace = true
 engine.workspace = true
 tc179x-aot.workspace = true
 plugins.workspace = true
-rfd = "0.17"
 serde_json = "1.0.140"
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
+
+# The system's file dialogs; on Android the activity opens its picker (crates/android).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.17"
 
 # On Linux winit needs a windowing backend; both load their libraries at run time.
 [target.'cfg(target_os = "linux")'.dependencies]

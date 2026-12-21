@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TC179x</string>
+    <string name="no_picker">Este dispositivo no tiene selector de archivos</string>
+    <string name="not_read">No se ha podido leer el archivo</string>
+    <string name="not_saved">No se ha podido guardar el archivo</string>
+    <string name="saved">Guardado</string>
+    <string name="update_title">Hay una versión nueva: %1$s</string>
+    <string name="update_later">Luego</string>
+    <string name="update_page">Página de la versión</string>
+    <string name="update_get">Actualizar</string>
+    <string name="update_downloading">Descargando</string>
+    <string name="update_failed">La descarga ha fallado</string>
+    <string name="update_with">Instalar con</string>
+</resources>

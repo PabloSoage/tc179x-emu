@@ -1,7 +1,8 @@
 # On a version tag (v0.1.0-beta, ...): builds the Windows programs (the command line with
 # its window, and the J2534 DLL for 32- and 64-bit tools), checks that they carry their C
 # runtime (.cargo/config.toml), builds the Linux command line, and puts both on a draft
-# release of that tag. Run by hand instead (workflow_dispatch), it builds and checks the
+# release of that tag. The signed Android APKs are added to the draft by hand before it is
+# published. Run by hand instead (workflow_dispatch), it builds and checks the
 # same and keeps the archives as the run's artifacts. No firmware goes into any of them.
 name: Release
 

@@ -22,12 +22,14 @@ Standalone static ahead-of-time (AOT) recompiler in `aot/` that translates disco
 ## Usage
 
 ```sh
-tc179x aot-compile <boot options> --out p.so|p.dll [--warmup-steps N]
+tc179x aot-compile <boot options> --out p.so|p.dll [--warmup-steps N] [--target host|android-arm64|android-x86_64]
 tc179x boot <boot options> --aot p.so
 tc179x aot-verify <boot options> --aot p.so [--steps N] [--chunk 499]
 ```
 
 clang: `TC179X_CLANG`, else `PATH`, else `C:\Program Files\LLVM\bin`. `TC179X_AOT_STATS=1` prints fallbacks, `TC179X_AOT_KEEP=1` keeps the generated C.
+
+The Android targets use the clang of the NDK in `ANDROID_NDK_HOME`, or the newest one in the Android SDK.
 
 Set `AOT_STATS=1` when running `boot` to print `dispatch_miss`, `interp_fallback` (with top 10 PCs/words), and `pspr_miss` counters.
 

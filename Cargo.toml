@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["plugins"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Pablo Soage <p.soage@udc.es>"]
@@ -24,6 +24,7 @@ bridge = { path = "crates/bridge" }
 session = { path = "crates/session" }
 a2l = { path = "crates/a2l" }
 plugins = { path = "crates/plugins" }
+tc179x = { path = "crates/tc179x" }
 
 [profile.release]
 lto = "fat"

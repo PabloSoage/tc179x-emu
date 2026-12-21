@@ -1,0 +1,31 @@
+[package]
+name = "android"
+description = "The Android app's native side: the emulator's window in a NativeActivity"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "tc179x_android"
+# cdylib: the .so cargo-ndk builds into the APK; rlib: so the workspace builds it elsewhere,
+# where it is empty.
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+tc179x.workspace = true
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+jni = { version = "0.22.4", default-features = false }
+# The version eframe is built on, for the activity it is given.
+winit = { version = "0.30.13", default-features = false, features = ["android-native-activity"] }
+
+# The workspace's lints, but `unsafe_code` denied rather than forbidden: the entry points
+# need `#[unsafe(no_mangle)]` and the activity comes as a raw reference; the one module
+# with them allows it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

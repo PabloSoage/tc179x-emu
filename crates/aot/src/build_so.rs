@@ -30,28 +30,139 @@ pub fn clang() -> PathBuf {
     PathBuf::from(exe)
 }
 
-/// Flags for compiling one translation unit of the generated code.
-fn cc_flags() -> Vec<&'static str> {
-    let mut f = vec![
-        "-O2",
-        "-march=native",
-        "-std=c11",
-        "-Wno-unused-label",
-        "-Wno-unused-variable",
-        // A variable read in its own initialiser is undefined behaviour that clang may
-        // compile into anything: refuse it.
-        "-Werror=uninitialized",
-    ];
+/// What a library is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The machine it is built on, with all its instructions (`-march=native`).
+    Host,
+    /// An Android phone (64-bit ARM), with the NDK's clang.
+    AndroidArm64,
+    /// Android on x86-64 (the emulator, Chromebooks), with the NDK's clang.
+    AndroidX86_64,
+}
+
+/// The oldest Android the app runs on (its `minSdk`): the NDK's libraries for it.
+const ANDROID_API: u32 = 26;
+
+impl Target {
+    /// `host`, `android-arm64` or `android-x86_64`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "host" => Ok(Self::Host),
+            "android-arm64" => Ok(Self::AndroidArm64),
+            "android-x86_64" => Ok(Self::AndroidX86_64),
+            _ => Err(format!(
+                "unknown target '{s}': host, android-arm64 or android-x86_64"
+            )),
+        }
+    }
+
+    /// clang, and the flags that choose the target.
+    fn compiler(self) -> Result<(PathBuf, Vec<String>), String> {
+        let triple = match self {
+            Self::Host => return Ok((clang(), host_flags())),
+            Self::AndroidArm64 => "aarch64-linux-android",
+            Self::AndroidX86_64 => "x86_64-linux-android",
+        };
+        Ok((
+            ndk_clang()?,
+            vec![format!("--target={triple}{ANDROID_API}"), "-fPIC".into()],
+        ))
+    }
+}
+
+/// The NDK's clang: from `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, else the newest NDK in
+/// the SDK (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, or where Android Studio puts it).
+pub fn ndk_clang() -> Result<PathBuf, String> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let ndk = match env("ANDROID_NDK_HOME").or_else(|| env("ANDROID_NDK_ROOT")) {
+        Some(n) => n,
+        None => {
+            let sdk = env("ANDROID_HOME")
+                .or_else(|| env("ANDROID_SDK_ROOT"))
+                .or_else(|| {
+                    if cfg!(windows) {
+                        env("LOCALAPPDATA").map(|l| l.join("Android").join("Sdk"))
+                    } else if cfg!(target_os = "macos") {
+                        env("HOME").map(|h| h.join("Library/Android/sdk"))
+                    } else {
+                        env("HOME").map(|h| h.join("Android/Sdk"))
+                    }
+                })
+                .ok_or("no Android SDK: set ANDROID_NDK_HOME")?;
+            newest_ndk(&sdk.join("ndk")).ok_or_else(|| {
+                format!(
+                    "no NDK in {}: install one (Android Studio, SDK Manager) or set \
+                     ANDROID_NDK_HOME",
+                    sdk.join("ndk").display()
+                )
+            })?
+        }
+    };
+    let host = if cfg!(windows) {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let exe = if cfg!(windows) { "clang.exe" } else { "clang" };
+    let c = ndk
+        .join("toolchains/llvm/prebuilt")
+        .join(host)
+        .join("bin")
+        .join(exe);
+    if c.is_file() {
+        Ok(c)
+    } else {
+        Err(format!("{}: not found (is it an NDK?)", c.display()))
+    }
+}
+
+/// The newest NDK in `dir` (its folders are versions, `29.0.14206865`).
+fn newest_ndk(dir: &Path) -> Option<PathBuf> {
+    let version = |p: &Path| -> Vec<u64> {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.split('.').map(|x| x.parse().unwrap_or(0)).collect())
+            .unwrap_or_default()
+    };
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .max_by_key(|p| version(p))
+}
+
+/// The flags for this machine: all its instructions and, off Windows, a relocatable object.
+fn host_flags() -> Vec<String> {
+    let mut f = vec!["-march=native".to_string()];
     if !cfg!(windows) {
-        f.push("-fPIC");
+        f.push("-fPIC".into());
     }
     f
 }
 
-/// Generate the C for `d`, compile it and link it into the library `out_so`.
-pub fn build_shared_library(d: &Discovery, rom_hash: u64, out_so: &Path) -> Result<(), String> {
+/// Flags for compiling one translation unit of the generated code.
+const CC_FLAGS: [&str; 5] = [
+    "-O2",
+    "-std=c11",
+    "-Wno-unused-label",
+    "-Wno-unused-variable",
+    // A variable read in its own initialiser is undefined behaviour that clang may
+    // compile into anything: refuse it.
+    "-Werror=uninitialized",
+];
+
+/// Generate the C for `d`, compile it for `target` and link it into the library `out_so`.
+pub fn build_shared_library(
+    d: &Discovery,
+    rom_hash: u64,
+    out_so: &Path,
+    target: Target,
+) -> Result<(), String> {
     let t0 = Instant::now();
-    let cc = clang();
+    let (cc, target_flags) = target.compiler()?;
     let pid = std::process::id();
     let work_dir = std::env::temp_dir().join(format!("tc179x_aot_{pid}"));
     if work_dir.exists() {
@@ -98,6 +209,7 @@ pub fn build_shared_library(d: &Discovery, rom_hash: u64, out_so: &Path) -> Resu
         let es = Arc::clone(&err_slot);
         let wd = work_dir.clone();
         let cc = cc.clone();
+        let target_flags = target_flags.clone();
         handles.push(std::thread::spawn(move || {
             loop {
                 if es.lock().unwrap().is_some() {
@@ -108,7 +220,8 @@ pub fn build_shared_library(d: &Discovery, rom_hash: u64, out_so: &Path) -> Resu
                 let ofile = cfile.strip_suffix(".c").unwrap().to_string() + ".o";
                 let out = Command::new(&cc)
                     .current_dir(&wd)
-                    .args(cc_flags())
+                    .args(CC_FLAGS)
+                    .args(&target_flags)
                     .args(["-c", &cfile, "-o", &ofile])
                     .output();
                 match out {
@@ -155,8 +268,12 @@ pub fn build_shared_library(d: &Discovery, rom_hash: u64, out_so: &Path) -> Resu
     let mut link_cmd = Command::new(&cc);
     link_cmd
         .current_dir(&work_dir)
-        .args(["-shared", "-O2", "-march=native"]);
-    if cfg!(windows) {
+        .args(["-shared", "-O2"])
+        .args(&target_flags);
+    if target != Target::Host {
+        // Pages of 16 KiB, as Android 15 devices may have.
+        link_cmd.arg("-Wl,-z,max-page-size=16384");
+    } else if cfg!(windows) {
         link_cmd.arg("-fuse-ld=lld");
     }
     link_cmd.arg("-o").arg(&abs_out).args(&o_files);

@@ -2,6 +2,7 @@
 //! from (a repository of your own, with its token, as in opendash). Fetching runs on its
 //! own thread, so a slow source does not stop the window.
 
+use crate::files::{self, Purpose};
 use crate::gui::Cmd;
 use eframe::egui::{self, Color32, RichText};
 use plugins::{Entry, Kind, Library, Source, Status};
@@ -221,12 +222,10 @@ pub fn show(
             }
         });
     }
-    if ui.button("Install from a file…").clicked()
-        && let Some(path) = rfd::FileDialog::new()
-            .set_title("A plugin")
-            .add_filter("WebAssembly", &["wasm"])
-            .pick_file()
-    {
+    if ui.button("Install from a file…").clicked() {
+        files::open(Purpose::Plugin);
+    }
+    if let Some((_, path)) = files::take(&[Purpose::Plugin]) {
         let file = path
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
