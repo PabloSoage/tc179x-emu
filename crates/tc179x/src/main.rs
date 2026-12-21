@@ -70,7 +70,7 @@ fn main() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
@@ -256,6 +256,8 @@ pub(crate) struct Opts {
     /// lines their pins are read back on: (opening leg, closing leg).
     /// Valve name and its two legs.
     engine_valves: Vec<(String, [Leg; 2])>,
+    /// `--engine-actuator NAME=ADDR:TYPE*SCALE`: an actuator the model reads as a RAM value.
+    pub(crate) engine_actuators: Vec<EngineActuator>,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -341,6 +343,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         vehicle: None,
         engine_sensors: Vec::new(),
         engine_valves: Vec::new(),
+        engine_actuators: Vec::new(),
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
@@ -625,6 +628,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                     .next()
                     .ok_or("--engine-sensor needs QUANTITY=K.CH@PHYS:VOLTS,...")?;
                 o.engine_sensors.push(parse_engine_sensor(v, false)?);
+            }
+            "--engine-actuator" => {
+                let v = it
+                    .next()
+                    .ok_or("--engine-actuator needs NAME=ADDR:TYPE*SCALE")?;
+                o.engine_actuators.push(EngineActuator::parse(v)?);
             }
             "--engine-egr" | "--engine-valve" => {
                 let arg = it.next().ok_or(format!("{a} needs [VALVE=]U.IN,U.IN"))?;
@@ -1062,6 +1071,59 @@ pub(crate) fn add_leg_meter(m: &mut Machine, (u, l, ltc): Leg) -> usize {
     }
 }
 
+/// An actuator whose command the model takes from the ECU's RAM (`--engine-actuator`):
+/// for outputs that leave the chip as setpoints to an external power stage (a current
+/// over SPI/MSC) rather than as a pin the model can meter. The address is the firmware's
+/// own variable for that command, which belongs to the bench, not to this program.
+#[derive(Clone, Debug)]
+pub(crate) struct EngineActuator {
+    name: String,
+    address: u32,
+    dtype: a2l::DataType,
+    scale: f64,
+}
+
+impl EngineActuator {
+    /// `NAME=ADDR:TYPE*SCALE`, TYPE one of u8 s8 u16 s16 u32 s32 f32.
+    fn parse(v: &str) -> Result<Self, String> {
+        let bad = || {
+            format!(
+                "--engine-actuator {v:?}: expected NAME=ADDR:TYPE*SCALE (TYPE u8|s8|u16|s16|u32|s32|f32), e.g. meun=0xC0002AE0:s16*0.001; names: {}",
+                engine::Engine::ACTUATORS.join(", ")
+            )
+        };
+        let (name, rest) = v.split_once('=').ok_or_else(bad)?;
+        let (addr, rest) = rest.split_once(':').ok_or_else(bad)?;
+        let (ty, scale) = rest.split_once('*').ok_or_else(bad)?;
+        if !engine::Engine::ACTUATORS.contains(&name) {
+            return Err(bad());
+        }
+        let dtype = match ty {
+            "u8" => a2l::DataType::UByte,
+            "s8" => a2l::DataType::SByte,
+            "u16" => a2l::DataType::UWord,
+            "s16" => a2l::DataType::SWord,
+            "u32" => a2l::DataType::ULong,
+            "s32" => a2l::DataType::SLong,
+            "f32" => a2l::DataType::Float32,
+            _ => return Err(bad()),
+        };
+        Ok(Self {
+            name: name.to_string(),
+            address: parse_u32(addr)?,
+            dtype,
+            scale: scale.parse().map_err(|_| bad())?,
+        })
+    }
+
+    fn read(&self, m: &Machine) -> Option<f64> {
+        let b: Option<Vec<u8>> = (0..self.dtype.size() as u32)
+            .map(|i| m.peek(self.address + i))
+            .collect();
+        Some(self.dtype.decode(&b?) * self.scale)
+    }
+}
+
 /// An engine quantity on an ADC input, or as a square wave on a GPTA input line: the
 /// sensor's curve as (physical, volts or Hz) points.
 #[derive(Clone, Debug)]
@@ -1156,7 +1218,13 @@ pub(crate) fn step_engine(
     at: &mut u64,
     sensors: &[EngineSensor],
     valves: &[(String, [usize; 2])],
+    actuators: &[EngineActuator],
 ) {
+    for a in actuators {
+        if let Some(v) = a.read(m) {
+            e.set_actuator(&a.name, v);
+        }
+    }
     for (name, [open, close]) in valves {
         if let (Some(a), Some(b)) = (m.take_duty(*open), m.take_duty(*close)) {
             if std::env::var_os("TC179X_VALVE_DEBUG").is_some() && m.cycles() % 90_000_000 < 50_000
@@ -1373,7 +1441,7 @@ fn boot(args: &[String]) -> Result<(), String> {
                 p.send_due(&mut m, &q);
             }
             if let Some((e, at)) = &mut eng {
-                step_engine(&mut m, e, at, &o.engine_sensors, &egr);
+                step_engine(&mut m, e, at, &o.engine_sensors, &egr, &o.engine_actuators);
             }
             for &(pc, n) in &t.profile {
                 *prof.entry(pc).or_default() += n;

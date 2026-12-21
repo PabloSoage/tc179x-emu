@@ -77,6 +77,24 @@ pub struct Params {
     pub egr_tau: f64,
     /// Where the intake throttle's spring holds it with no drive (0 shut – 1 open).
     pub throttle_rest: f64,
+    /// High-pressure pump delivery per crankshaft revolution with the metering unit
+    /// fully open, mm³.
+    pub pump_mm3_rev: f64,
+    /// Metering unit (normally open): current at which it starts to close and at which
+    /// it is shut, A.
+    pub meun_open_a: f64,
+    /// See [`Params::meun_open_a`].
+    pub meun_shut_a: f64,
+    /// Pressure control valve: opening pressure per ampere, bar/A, and its flow past
+    /// that pressure, mm³/s per bar.
+    pub pcv_bar_per_a: f64,
+    /// See [`Params::pcv_bar_per_a`].
+    pub pcv_flow: f64,
+    /// Leakage of the injectors and pump back to the tank, mm³/s per bar.
+    pub rail_leak: f64,
+    /// Pressure rise per mm³ of fuel pushed into the rail: fuel bulk modulus over the
+    /// rail and pipe volume, bar/mm³.
+    pub rail_stiffness: f64,
 }
 
 impl Default for Params {
@@ -109,6 +127,14 @@ impl Default for Params {
             egr_gain: 0.60,
             egr_tau: 0.03,
             throttle_rest: 1.0,
+            pump_mm3_rev: 600.0,
+            meun_open_a: 0.3,
+            meun_shut_a: 1.8,
+            pcv_bar_per_a: 1400.0,
+            pcv_flow: 50.0,
+            rail_leak: 5.0,
+            // 15 000 bar over 30 000 mm³ of rail and pipes.
+            rail_stiffness: 0.5,
         }
     }
 }
@@ -117,7 +143,8 @@ impl Params {
     /// Set one figure from `key=value`: `inertia`, `load`, `dead`, `mgus`, `jmg`,
     /// `fmep0`, `fmep1`, `fmep2`, `displacement`, `ambient`, `pambient`, `start`,
     /// `heat`, `cap`, `loss`, `radiator`, `thermostat`, `boost`, `exhaust`, `voleff`,
-    /// `egr`, `egrmax`, `egrpreload`, `egrgain`, `egrtau`, `throttlerest`.
+    /// `egr`, `egrmax`, `egrpreload`, `egrgain`, `egrtau`, `throttlerest`, and the rail's
+    /// `pump`, `meunopen`, `meunshut`, `pcvbar`, `pcvflow`, `leak`, `stiffness`.
     ///
     /// # Errors
     /// An unknown key or a value that is not a number.
@@ -156,6 +183,13 @@ impl Params {
             "egrgain" => self.egr_gain = v,
             "egrtau" => self.egr_tau = v,
             "throttlerest" => self.throttle_rest = v.clamp(0.0, 1.0),
+            "pump" => self.pump_mm3_rev = v,
+            "meunopen" => self.meun_open_a = v,
+            "meunshut" => self.meun_shut_a = v,
+            "pcvbar" => self.pcv_bar_per_a = v,
+            "pcvflow" => self.pcv_flow = v,
+            "leak" => self.rail_leak = v,
+            "stiffness" => self.rail_stiffness = v,
             other => return Err(format!("unknown engine key {other:?}")),
         }
         Ok(())
@@ -197,6 +231,11 @@ pub struct Engine {
     /// The car around the engine, when it is in one (`--vehicle`): its converter takes
     /// torque off the crankshaft.
     pub vehicle: Option<Vehicle>,
+    /// Rail pressure, bar.
+    rail_bar: f64,
+    /// Currents commanded to the metering unit and the pressure control valve, A.
+    meun_a: f64,
+    pcv_a: f64,
 }
 
 /// Where a valve motor against a spring settles under `drive` (−1..1, positive opening):
@@ -226,6 +265,9 @@ impl Engine {
             switch: (0.0, 0.0),
             vgt: (0.0, 0.0),
             vehicle: None,
+            rail_bar: 0.0,
+            meun_a: 0.0,
+            pcv_a: 0.0,
         }
     }
 
@@ -260,6 +302,7 @@ impl Engine {
             "gear" => self.vehicle.map_or(0.0, |v| f64::from(v.gear)),
             "turbine_rpm" => self.vehicle.map_or(0.0, |v| v.turbine_rpm()),
             "converter_nm" => self.vehicle.map_or(0.0, |v| v.converter_nm),
+            "rail_bar" => self.rail_bar,
             "battery_v" => {
                 if self.rpm() > 400.0 {
                     14.0
@@ -272,7 +315,7 @@ impl Engine {
     }
 
     /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 23] = [
+    pub const QUANTITIES: [&'static str; 24] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -296,6 +339,7 @@ impl Engine {
         "gear",
         "turbine_rpm",
         "converter_nm",
+        "rail_bar",
     ];
 
     /// Air–fuel ratio over the stoichiometric 14.5 of diesel; 20 (`[SUP]`, as lean as
@@ -324,6 +368,45 @@ impl Engine {
             _ => return false,
         }
         true
+    }
+
+    /// The actuators driven by a current rather than a bridge: `meun` (the
+    /// high-pressure pump's metering unit) and `pcv` (the rail's pressure control
+    /// valve), in amperes. Returns false for another name.
+    pub fn set_actuator(&mut self, name: &str, amps: f64) -> bool {
+        match name {
+            "meun" => self.meun_a = amps.max(0.0),
+            "pcv" => self.pcv_a = amps.max(0.0),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The names [`Engine::set_actuator`] knows.
+    pub const ACTUATORS: [&'static str; 2] = ["meun", "pcv"];
+
+    /// The rail over `dt`: the pump pushes in what the metering unit lets through
+    /// (normally open: shut by current), the injections, the leakage and the pressure
+    /// control valve (open above a pressure set by its current) take out.
+    fn run_rail(&mut self, dt: f64) {
+        let p = self.p;
+        let share = ((p.meun_shut_a - self.meun_a) / (p.meun_shut_a - p.meun_open_a).max(1e-6))
+            .clamp(0.0, 1.0);
+        let q_in = p.pump_mm3_rev * self.rpm() / 60.0 * share;
+        let q_inj = self.flow_mgs / 0.832;
+        // Integrated in short steps: the stiffness makes the rail fast against a 0.3 ms
+        // window when the valve is open.
+        let n = ((dt * p.rail_stiffness * (p.rail_leak + p.pcv_flow)) / 0.2)
+            .ceil()
+            .max(1.0);
+        let h = dt / n;
+        for _ in 0..n as usize {
+            let q_pcv = p.pcv_flow * (self.rail_bar - p.pcv_bar_per_a * self.pcv_a).max(0.0);
+            let q_leak = p.rail_leak * self.rail_bar;
+            self.rail_bar = (self.rail_bar
+                + p.rail_stiffness * (q_in - q_inj - q_leak - q_pcv) * h)
+                .clamp(0.0, 2_500.0);
+        }
     }
 
     /// Set the drive on the EGR valve's motor: the mean voltage across it over the
@@ -414,6 +497,7 @@ impl Engine {
         self.switch.0 += (t - self.switch.0) * k;
         let t = valve_target(0.0, self.vgt.1, &p);
         self.vgt.0 += (t - self.vgt.0) * k;
+        self.run_rail(dt);
         let conv = match &mut self.vehicle {
             Some(v) => v.step(self.omega, dt),
             None => 0.0,
@@ -570,6 +654,41 @@ mod tests {
         let a = Engine::new(q, 1000.0).air_kgh();
         let want = shut * (1.0 - share);
         assert!((a - want).abs() < 0.01, "{a} kg/h, want {want}");
+    }
+
+    /// The rail: shut metering unit and no fuel, the pressure leaks away; part open it
+    /// settles where pump delivery equals leakage; the pressure control valve caps it at
+    /// its opening pressure.
+    #[test]
+    fn rail_settles_where_the_flows_balance() {
+        let p = Params::default();
+        let mut e = Engine::new(p, 1500.0);
+        // 1500 rpm, metering unit half shut: delivery 0.5 · 600 · 25 = 7500 mm³/s, leak 5
+        // per bar -> 1500 bar.
+        e.set_actuator("meun", (p.meun_open_a + p.meun_shut_a) / 2.0);
+        e.set_actuator("pcv", 2.0); // opens at 2800 bar: shut
+        // time constant 1 / (0.5 · 5) = 0.4 s: 5 s is plenty
+        for _ in 0..5000 {
+            e.omega = rpm_to_omega(1500.0);
+            e.run_rail(1e-3);
+        }
+        assert!((e.rail_bar - 1500.0).abs() < 5.0, "{} bar", e.rail_bar);
+        e.set_actuator("pcv", 0.5); // opens at 700 bar
+        for _ in 0..2000 {
+            e.run_rail(1e-3);
+        }
+        let want = (7500.0 + 50.0 * 700.0) / 55.0;
+        assert!(
+            (e.rail_bar - want).abs() < 5.0,
+            "{} bar, want {want}",
+            e.rail_bar
+        );
+        e.set_actuator("meun", p.meun_shut_a);
+        for _ in 0..5000 {
+            e.run_rail(1e-3);
+        }
+        assert!(e.rail_bar < 1.0, "{} bar", e.rail_bar);
+        assert!(!e.set_actuator("nothing", 1.0));
     }
 
     #[test]

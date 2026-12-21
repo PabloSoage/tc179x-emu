@@ -16,6 +16,7 @@ pub struct Rig {
     can_rx: Vec<crate::canrx::PeriodicFrame>,
     eng: Option<(engine::Engine, u64)>,
     sensors: Vec<EngineSensor>,
+    actuators: Vec<crate::EngineActuator>,
     egr: Vec<(String, [usize; 2])>,
     ring: Vec<u32>,
     head: usize,
@@ -52,6 +53,7 @@ impl Rig {
             can_rx,
             eng,
             sensors: o.engine_sensors.clone(),
+            actuators: o.engine_actuators.clone(),
             egr,
             ring: vec![0; 64],
             head: 0,
@@ -85,7 +87,14 @@ impl Ecu for Rig {
                 });
             }
             if let Some((e, at)) = &mut self.eng {
-                step_engine(&mut self.m, e, at, &self.sensors, &self.egr);
+                step_engine(
+                    &mut self.m,
+                    e,
+                    at,
+                    &self.sensors,
+                    &self.egr,
+                    &self.actuators,
+                );
             }
         }
         Ok(())
