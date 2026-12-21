@@ -187,6 +187,10 @@ speed.*
 read from the car's EEPROM as they were), two are healed with the fault kept, and the rest
 have not finished their test in four seconds.*
 
+"Read the fault codes" asks the ECU as a tester on the bus does: OBD modes 03 and 07, and
+UDS 19 02 with the failed, pending and confirmed status bits, each code decoded (`P0606`, or
+`P0015AD` with its failure type) with its status byte.
+
 ![The maps tab: the maps the firmware reads, one changed in the running ECU and compared with the file it started from](docs/img/gui-maps.png)
 
 *The maps the firmware read in the sampled windows, and one drawn with the cells in use
@@ -235,7 +239,7 @@ and each channel's frequency, period and duty.
 ![The oscilloscope at idle: crank, cam and the two injection outputs, held on the crank](docs/img/gui-scope.png)
 
 *At idle, 2 ms a division, held on a crank edge: the 60-2 wheel's teeth, the cam, and on
-bank 1 the injection command's pulses (active low): pilot and main injections.*
+bank 1 the injection command's pulses (active low).*
 
 ![The interrupts tab: interrupts taken by priority and their rate](docs/img/gui-irqs.png)
 

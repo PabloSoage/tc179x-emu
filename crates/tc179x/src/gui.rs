@@ -56,6 +56,8 @@ pub enum Cmd {
     Compare(Option<String>),
     /// The oscilloscope's channels.
     Scope(Vec<ScopeSig>),
+    /// Read the fault codes as a tester does (modes 03 and 07, UDS 19 02 0F).
+    ReadCodes,
     /// Load a plugin: its module, and the file it came from.
     LoadPlugin(Vec<u8>, String),
     /// Unload the plugin at this index.
@@ -198,6 +200,8 @@ const CODE_LINES: usize = 48;
 pub struct Snapshot {
     /// Running (not paused).
     pub running: bool,
+    /// The fault codes the ECU reports, as a tester reads them: (how, code, status).
+    pub codes: Option<Vec<(String, String, String)>>,
     /// The engine model's history: quantity, and (ECU seconds, value) every slice run.
     pub engine_hist: Vec<(&'static str, VecDeque<(f64, f64)>)>,
     /// The oscilloscope's channels over the last [`SCOPE_KEEP`] of ECU time.
@@ -754,6 +758,24 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
             Ok(Cmd::Unwatch(name)) => {
                 vars.retain(|v| v.name != name);
                 snap.history.retain(|(n, _)| *n != name);
+            }
+            Ok(Cmd::ReadCodes) => {
+                let mut link = VirtualLink::new(&mut rig);
+                let mut ask = |l: &str| elm.line(l, &mut link);
+                ask("ATSH7E0");
+                let mut codes = Vec::new();
+                for (how, cmd) in [("confirmed (03)", "03"), ("pending (07)", "07")] {
+                    for c in obd_codes(&ask(cmd)) {
+                        codes.push((how.to_string(), c, String::new()));
+                    }
+                }
+                for (c, st) in uds_codes(&ask("19020F")) {
+                    codes.push(("UDS 19 02".into(), c, format!("{st:02X}")));
+                }
+                if let Some(e) = link.stopped.take() {
+                    snap.stopped = Some(e);
+                }
+                snap.codes = Some(codes);
             }
             Ok(Cmd::Elm(line)) => {
                 let mut link = VirtualLink::new(&mut rig);
@@ -1376,7 +1398,7 @@ impl App {
                 Tab::Can => self.can(ui, &s),
                 Tab::Memory => self.memory(ui, &s),
                 Tab::Console => self.console(ui, &s),
-                Tab::Faults => faults(ui, &s),
+                Tab::Faults => faults(ui, &s, &self.cmds),
                 Tab::Plot => plot(ui, &s),
                 Tab::Maps => self.maps(ui, &s),
                 Tab::Interrupts => interrupts(ui, &s),
@@ -2361,7 +2383,87 @@ fn fault_class(b: u8) -> u8 {
 }
 
 /// The fault checks that are not healthy: failing first, then stored, then untested.
-fn faults(ui: &mut egui::Ui, s: &Snapshot) {
+/// The bytes of an ELM327 answer (hex pairs, ISO-TP line numbers and prompts left out).
+fn elm_bytes(answer: &str) -> Vec<u8> {
+    answer
+        .split(['\r', '\n'])
+        .map(|l| l.trim().trim_end_matches('>'))
+        .filter(|l| !l.is_empty())
+        .flat_map(|l| {
+            // A multi-frame line starts "0:", "1:"…; a length line is three digits.
+            let l = l.split_once(':').map_or(l, |(_, r)| r);
+            l.split_whitespace()
+                .filter(|t| t.len() == 2)
+                .filter_map(|t| u8::from_str_radix(t, 16).ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A two-byte OBD fault code as text (P0101, U0121…).
+fn dtc_text(a: u8, b: u8) -> String {
+    let kind = ['P', 'C', 'B', 'U'][usize::from(a >> 6)];
+    format!("{kind}{:01X}{:01X}{b:02X}", (a >> 4) & 3, a & 0xF)
+}
+
+/// The codes in an answer to mode 03 or 07 (`43`/`47`, a count, then two bytes each).
+fn obd_codes(answer: &str) -> Vec<String> {
+    let b = elm_bytes(answer);
+    let Some(i) = b.iter().position(|&x| x == 0x43 || x == 0x47) else {
+        return Vec::new();
+    };
+    // CAN answers carry a count after the service byte.
+    b[i + 2.min(b.len() - i)..]
+        .chunks_exact(2)
+        .filter(|c| c != &[0, 0])
+        .map(|c| dtc_text(c[0], c[1]))
+        .collect()
+}
+
+/// The codes in an answer to UDS 19 02 (`59 02`, the availability mask, then three bytes
+/// of code and a status byte each).
+fn uds_codes(answer: &str) -> Vec<(String, u8)> {
+    let b = elm_bytes(answer);
+    let Some(i) = b.windows(2).position(|w| w == [0x59, 0x02]) else {
+        return Vec::new();
+    };
+    b.get(i + 3..)
+        .unwrap_or_default()
+        .chunks_exact(4)
+        .map(|c| (format!("{}{:02X}", dtc_text(c[0], c[1]), c[2]), c[3]))
+        .collect()
+}
+
+fn faults(ui: &mut egui::Ui, s: &Snapshot, cmds: &Sender<Cmd>) {
+    ui.horizontal(|ui| {
+        if ui
+            .button("Read the fault codes")
+            .on_hover_text("As a tester on the bus: modes 03 and 07, and UDS 19 02 0F (failed, pending or confirmed)")
+            .clicked()
+        {
+            let _ = cmds.send(Cmd::ReadCodes);
+        }
+        match &s.codes {
+            None => {}
+            Some(c) if c.is_empty() => {
+                ui.label("The ECU reports no code.");
+            }
+            Some(c) => {
+                ui.label(
+                    c.iter()
+                        .map(|(how, code, st)| {
+                            if st.is_empty() {
+                                format!("{code} {how}")
+                            } else {
+                                format!("{code} status {st}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                );
+            }
+        }
+    });
     let mut list: Vec<&(String, u8)> = s.faults.iter().collect();
     list.sort_by_key(|(n, b)| (fault_class(*b), n.clone()));
     let count = |c| list.iter().filter(|(_, b)| fault_class(*b) == c).count();
@@ -2568,6 +2670,9 @@ mod tests {
         tx.send(Cmd::Elm("ATSH7E0".into())).unwrap();
         tx.send(Cmd::Elm("22F189".into())).unwrap();
         wait(&|s| s.elm.iter().any(|l| l.contains("62 F1 89")));
+        tx.send(Cmd::ReadCodes).unwrap();
+        wait(&|s| s.codes.is_some());
+        eprintln!("codes: {:?}", shared.lock().unwrap().codes);
         let mut app = App::new(tx.clone(), shared.clone());
         app.tab = Tab::Console;
         let mut h = egui_kittest::Harness::builder()
@@ -2723,6 +2828,19 @@ mod tests {
         if let Ok(shot) = std::env::var("TC179X_GUI_LOAD_SHOT") {
             h.render().unwrap().save(&shot).unwrap();
         }
+    }
+
+    /// Fault codes from a tester's answers: OBD modes 03/07 over CAN and UDS 19 02.
+    #[test]
+    fn fault_codes_are_read_from_the_answers() {
+        assert_eq!(obd_codes("43 02 01 01 C1 21 \r\r>"), ["P0101", "U0121"]);
+        assert_eq!(obd_codes("47 00 \r>"), Vec::<String>::new());
+        let multi = "00F\r0: 59 02 FF 02 01 00\r1: 2F 12 3A 48 2F\r>";
+        assert_eq!(
+            uds_codes(multi),
+            [("P020100".to_string(), 0x2F), ("P123A48".to_string(), 0x2F)]
+        );
+        assert_eq!(dtc_text(0xC1, 0x21), "U0121");
     }
 
     /// A map as CSV: the x axis across, the y axis down, column-wise storage undone.
