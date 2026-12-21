@@ -163,13 +163,15 @@ tc179x obd --flash your.hex --steps 200000000 0100 ATSH7E0 22F189 1003 @wait=50 
 tc179x serve --flash your.hex [--port N] [--flat-out]
 
 # A Scanmatik SM3 as opendash talks to it (port 777 on all interfaces):
-tc179x sm3 --flash your.hex [--bind ADDR] [--port N]
+tc179x sm3 --flash your.hex [--bind ADDR] [--port N] [--sm3-lose N]
 ```
 
 All three take the `boot` options (bench inputs, engine model, `--hold`, `--can-rx`), boot
 for `--steps` first and put the tool on MultiCAN node 0 (`--node N` for another). The SM3
 pushes the ECU's periodic frames as the adapter does and carries diagnostics; set
-opendash's adapter address to this machine. Real time is 180 M instructions per second;
+opendash's adapter address to this machine. `--sm3-lose N` loses every Nth consecutive
+frame of a diagnostic answer on its way to the client, to test a tester's recovery from
+segmented answers that never complete (what Wi-Fi does to them in the car). Real time is 180 M instructions per second;
 a stderr line every ten seconds says how close the run keeps to it (about 0.9 with the
 JIT on a Ryzen 9 9950X3D).
 

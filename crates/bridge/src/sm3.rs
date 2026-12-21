@@ -216,6 +216,14 @@ pub struct Sm3 {
     pub dropped: u64,
     /// The open channel's filters; `None` when the channel is closed.
     pub filters: Option<Vec<Filter>>,
+    /// Lose every Nth consecutive frame of a diagnostic answer (0x7E8..0x7EF) on its
+    /// way to the client; 0 loses none. A fault to test a client against: the car's
+    /// recordings of 17 December show segmented answers going missing over Wi-Fi.
+    pub lose_every: u32,
+    /// Consecutive frames lost that way.
+    pub lost: u64,
+    /// Consecutive frames of diagnostic answers seen, lost or not.
+    pub seen: u64,
 }
 
 impl Default for Sm3 {
@@ -226,13 +234,23 @@ impl Default for Sm3 {
             pushed: 0,
             dropped: 0,
             filters: Some(vec![Filter::PASS_ALL]),
+            lose_every: 0,
+            lost: 0,
+            seen: 0,
         }
     }
 }
 
 impl Sm3 {
     /// Whether a frame from the bus reaches the client.
-    pub fn passes(&self, f: &Frame) -> bool {
+    pub fn passes(&mut self, f: &Frame) -> bool {
+        if self.lose_every > 0 && (0x7E8..=0x7EF).contains(&f.id) && f.data[0] >> 4 == 2 {
+            self.seen += 1;
+            if self.seen % u64::from(self.lose_every) == 0 {
+                self.lost += 1;
+                return false;
+            }
+        }
         let Some(filters) = &self.filters else {
             return false;
         };
@@ -288,6 +306,7 @@ impl Sm3 {
 pub fn serve(
     listener: TcpListener,
     link: &mut dyn CanLink,
+    template: &Sm3,
     log: &mut dyn FnMut(&str),
 ) -> std::io::Result<()> {
     for stream in listener.incoming() {
@@ -297,14 +316,17 @@ pub fn serve(
             .map(|a| a.to_string())
             .unwrap_or_default();
         log(&format!("SM3 client connected: {peer}"));
-        let mut sm3 = Sm3::default();
+        let mut sm3 = Sm3 {
+            lose_every: template.lose_every,
+            ..Sm3::default()
+        };
         match session(stream, &mut sm3, link) {
             Ok(()) => {}
             Err(e) => log(&format!("{peer}: {e}")),
         }
         log(&format!(
-            "SM3 client gone: {peer}; {} frames written, {} pushed, {} dropped",
-            sm3.written, sm3.pushed, sm3.dropped
+            "SM3 client gone: {peer}; {} frames written, {} pushed, {} dropped, {} lost",
+            sm3.written, sm3.pushed, sm3.dropped, sm3.lost
         ));
     }
     Ok(())
@@ -509,6 +531,28 @@ mod tests {
             "short: answered"
         );
         assert_eq!(sm3.filters, None, "and ignored");
+    }
+
+    #[test]
+    fn lose_every_drops_only_consecutive_frames_of_answers() {
+        let f = |id: u32, b0: u8| Frame {
+            id,
+            extended: false,
+            remote: false,
+            dlc: 8,
+            data: [b0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let mut sm3 = Sm3 {
+            lose_every: 3,
+            ..Sm3::default()
+        };
+        let passed: Vec<bool> = (0..6).map(|i| sm3.passes(&f(0x7E8, 0x21 + i))).collect();
+        assert_eq!(passed, [true, true, false, true, true, false]);
+        // First and single frames, and other addresses, always pass.
+        assert!(sm3.passes(&f(0x7E8, 0x10)));
+        assert!(sm3.passes(&f(0x7E8, 0x03)));
+        assert!((0..9).all(|_| sm3.passes(&f(0x102, 0x21))));
+        assert_eq!(sm3.lost, 2);
     }
 
     #[test]

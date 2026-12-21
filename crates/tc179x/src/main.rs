@@ -73,7 +73,7 @@ fn main() -> ExitCode {
               [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
-  tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] (Scanmatik SM3 for opendash)
+  tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
   tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
   tc179x a2l  --a2l FILE --show TEXT
   tc179x maps <boot options> --a2l FILE --set NAME ... --rpm-list R,... --pedal K.CH[,K.CH]
@@ -152,6 +152,8 @@ pub(crate) struct Opts {
     port: Option<u16>,
     /// Address `sm3` listens on.
     bind: String,
+    /// `sm3`: lose every Nth consecutive frame of a diagnostic answer (0 = none).
+    sm3_lose: u32,
     /// Run the ECU as fast as it goes instead of in real time.
     flat_out: bool,
     /// Arguments that are not options (ELM327 lines for `obd`).
@@ -277,6 +279,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         node: 0,
         port: None,
         bind: "0.0.0.0".into(),
+        sm3_lose: 0,
         flat_out: false,
         args: Vec::new(),
         flash: None,
@@ -793,6 +796,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                 o.port = Some(v.parse().map_err(|_| format!("bad --port {v:?}"))?);
             }
             "--bind" => o.bind = it.next().ok_or("--bind needs an address")?.clone(),
+            "--sm3-lose" => {
+                o.sm3_lose = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--sm3-lose needs a number")?
+            }
             "--flat-out" => o.flat_out = true,
             other if !other.starts_with("--") => o.args.push(other.to_string()),
             other => return Err(format!("unexpected argument {other:?}")),
@@ -2715,7 +2724,12 @@ fn sm3(args: &[String]) -> Result<(), String> {
         o.bind
     );
     let mut ecu = spawn_rig(&o, !o.flat_out);
-    bridge::sm3::serve(listener, &mut ecu, &mut |s| eprintln!("{s}")).map_err(|e| e.to_string())
+    let template = bridge::sm3::Sm3 {
+        lose_every: o.sm3_lose,
+        ..Default::default()
+    };
+    bridge::sm3::serve(listener, &mut ecu, &template, &mut |s| eprintln!("{s}"))
+        .map_err(|e| e.to_string())
 }
 
 /// A change made part-way through a run (`--at`).
