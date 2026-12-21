@@ -4,6 +4,8 @@
 //! reaches an instruction the core does not model, a trap, or a step budget, and keep
 //! what happened on the way — the phase-0 picture of the firmware.
 
+pub mod debug;
+
 use tc1797::{Machine, QuietEnd};
 use tricore::{Event, StepError, Trap};
 

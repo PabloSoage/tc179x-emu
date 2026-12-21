@@ -41,6 +41,10 @@ pub enum Cmd {
     Elm(String),
     /// Show this calibration object in the Maps tab.
     Map(String),
+    /// Toggle a breakpoint at this instruction address.
+    Break(u32),
+    /// The Code tab lists from this address (`None`: around the PC).
+    Code(Option<u32>),
     /// End the emulation thread.
     Quit,
 }
@@ -51,6 +55,8 @@ const CAN_KEEP: usize = 400;
 const MEM_LEN: usize = 256;
 /// Samples kept per variable for the plot (one per snapshot while running).
 const HISTORY: usize = 2000;
+/// Instructions listed in the Code tab.
+const CODE_LINES: usize = 48;
 
 /// What the window shows, published by the emulation thread.
 #[derive(Clone, Debug, Default)]
@@ -105,6 +111,10 @@ pub struct Snapshot {
     pub irqs: Vec<(u8, u64, f64)>,
     /// The object chosen in the Maps tab, decoded.
     pub map_view: Option<MapView>,
+    /// The Code tab's listing.
+    pub code: Vec<session::debug::Line>,
+    /// Breakpoints set.
+    pub breakpoints: Vec<u32>,
 }
 
 /// A calibration object drawn in the Maps tab.
@@ -327,6 +337,8 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     let mut maps = MapTrace::new(o);
     // Interrupt counts at the start of the rate window, and its ECU time.
     let mut irq_base: (std::collections::BTreeMap<u8, u64>, u64) = (Default::default(), 0);
+    // Where the Code tab lists from (`None`: around the PC).
+    let mut code_at: Option<u32> = None;
     loop {
         let order = if snap.running {
             cmds.try_recv().map_err(|e| match e {
@@ -405,6 +417,15 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                     m.chosen = Some(name);
                 }
             }
+            Ok(Cmd::Break(a)) => {
+                if let Some(i) = rig.breakpoints.iter().position(|&b| b == a) {
+                    rig.breakpoints.remove(i);
+                } else {
+                    rig.breakpoints.push(a);
+                }
+                snap.breakpoints.clone_from(&rig.breakpoints);
+            }
+            Ok(Cmd::Code(at)) => code_at = at,
             Err(RecvTimeoutError::Timeout) => {}
         }
         if let Some(m) = maps.as_mut() {
@@ -424,6 +445,10 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                 if let Err(e) = rig.advance(slice) {
                     snap.stopped = Some(e);
                     snap.running = false;
+                }
+                if let Some(pc) = rig.hit {
+                    snap.running = false;
+                    snap.note = format!("breakpoint at {pc:08X}");
                 }
                 log_can(&mut snap, &mut rig);
             }
@@ -493,6 +518,10 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
             });
             let base = snap.mem.0;
             snap.mem.1 = (0..MEM_LEN as u32).map(|k| m.peek(base + k)).collect();
+            // Code: from the chosen address, or from a little before the PC (16-bit
+            // instructions make "a little before" a guess; the listing resynchronises).
+            let from = code_at.unwrap_or_else(|| m.cpu.pc.saturating_sub(16));
+            snap.code = session::debug::disassemble(m, from, CODE_LINES);
             if let Some(mt) = maps.as_ref() {
                 mt.publish(&mut snap);
             }
@@ -546,6 +575,7 @@ enum Tab {
     Plot,
     Maps,
     Interrupts,
+    Code,
 }
 
 /// The window.
@@ -557,6 +587,7 @@ pub struct App {
     elm_text: String,
     watch_text: String,
     can_filter: String,
+    code_text: String,
 }
 
 impl App {
@@ -570,6 +601,7 @@ impl App {
             elm_text: "0100".into(),
             can_filter: String::new(),
             watch_text: String::new(),
+            code_text: String::new(),
         }
     }
 
@@ -663,6 +695,7 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Faults, "Faults");
                 ui.selectable_value(&mut self.tab, Tab::Maps, "Maps");
                 ui.selectable_value(&mut self.tab, Tab::Interrupts, "Interrupts");
+                ui.selectable_value(&mut self.tab, Tab::Code, "Code");
                 ui.selectable_value(&mut self.tab, Tab::Console, "ELM327 console");
             });
             ui.separator();
@@ -675,6 +708,71 @@ impl App {
                 Tab::Plot => plot(ui, &s),
                 Tab::Maps => self.maps(ui, &s),
                 Tab::Interrupts => interrupts(ui, &s),
+                Tab::Code => self.code(ui, &s),
+            }
+        });
+    }
+
+    /// The listing around the PC or from an address; a click on an address toggles a
+    /// breakpoint there, and running stops before it.
+    fn code(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        ui.horizontal(|ui| {
+            ui.label("from:");
+            let r = ui.text_edit_singleline(&mut self.code_text);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Show").clicked() || enter {
+                if let Ok(a) =
+                    u32::from_str_radix(self.code_text.trim().trim_start_matches("0x"), 16)
+                {
+                    self.send(Cmd::Code(Some(a)));
+                }
+            }
+            if ui.button("Follow PC").clicked() {
+                self.code_text.clear();
+                self.send(Cmd::Code(None));
+            }
+            ui.label(format!(
+                "breakpoints: {}",
+                if s.breakpoints.is_empty() {
+                    "none (click an address)".into()
+                } else {
+                    s.breakpoints
+                        .iter()
+                        .map(|b| format!("{b:08X}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        });
+        if !session::debug::available() {
+            ui.label("This build has no TriCore disassembler.");
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for l in &s.code {
+                let bytes: String = l.bytes.iter().map(|b| format!("{b:02X}")).collect();
+                let mark = if l.addr == s.pc {
+                    ">"
+                } else if s.breakpoints.contains(&l.addr) {
+                    "*"
+                } else {
+                    " "
+                };
+                ui.horizontal(|ui| {
+                    ui.monospace(mark);
+                    let addr = egui::RichText::new(format!("{:08X}", l.addr)).monospace();
+                    let addr = if s.breakpoints.contains(&l.addr) {
+                        addr.color(egui::Color32::LIGHT_RED)
+                    } else {
+                        addr
+                    };
+                    if ui
+                        .add(egui::Label::new(addr).sense(egui::Sense::click()))
+                        .clicked()
+                    {
+                        self.send(Cmd::Break(l.addr));
+                    }
+                    ui.monospace(format!("{bytes:<8}  {}", l.text));
+                });
             }
         });
     }
@@ -1095,6 +1193,7 @@ mod tests {
             (Tab::Plot, "plot"),
             (Tab::Faults, "faults"),
             (Tab::Interrupts, "irqs"),
+            (Tab::Code, "code"),
         ];
         if with_cal {
             tabs.push((Tab::Maps, "maps"));

@@ -12,6 +12,7 @@ publish.workspace = true
 tricore.workspace = true
 tc1797.workspace = true
 bridge.workspace = true
+capstone = { version = "0.14", default-features = false, features = ["full", "std", "arch_tricore"] }
 
 [lints]
 workspace = true

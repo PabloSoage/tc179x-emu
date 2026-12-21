@@ -151,7 +151,7 @@ in the window) and a plot of them over ECU time, the fault checks that are not h
 the engine model, the CAN bus, memory, an ELM327 console on the bus, and sliders for the
 ADC inputs given with `--adc`. With an A2L file that describes the calibration, a Maps tab
 lists the maps the firmware reads (every second, the flash reads of 20 ms of ECU time are
-traced and named) and draws the one chosen with the cells in use shaded; an Interrupts tab counts the interrupts taken by priority, with their rate.
+traced and named) and draws the one chosen with the cells in use shaded; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
 
 ### Talking to the emulated ECU
 

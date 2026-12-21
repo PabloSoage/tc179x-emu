@@ -20,6 +20,10 @@ pub struct Rig {
     egr: Vec<(String, [usize; 2])>,
     ring: Vec<u32>,
     head: usize,
+    /// Stop before these instructions (the window's and the MCP server's breakpoints).
+    pub breakpoints: Vec<u32>,
+    /// The breakpoint the last [`Ecu::advance`] stopped at, if it did.
+    pub hit: Option<u32>,
 }
 
 impl Rig {
@@ -57,6 +61,8 @@ impl Rig {
             egr,
             ring: vec![0; 64],
             head: 0,
+            breakpoints: Vec::new(),
+            hit: None,
         };
         r.advance(o.steps)?;
         Ok(r)
@@ -78,7 +84,15 @@ impl Ecu for Rig {
                 self.m.poke_ram(tc1797::map::canonical(a), b);
             }
             let chunk = left.min(HOLD_WINDOW);
-            advance_machine(&mut self.m, chunk, &mut self.ring, &mut self.head)?;
+            self.hit = None;
+            if self.breakpoints.is_empty() {
+                advance_machine(&mut self.m, chunk, &mut self.ring, &mut self.head)?;
+            } else if let (session::debug::Ran::Break(pc), _) =
+                session::debug::run_until(&mut self.m, chunk, &self.breakpoints)?
+            {
+                self.hit = Some(pc);
+                return Ok(());
+            }
             left -= chunk;
             for p in &mut self.can_rx {
                 let eng = &self.eng;
