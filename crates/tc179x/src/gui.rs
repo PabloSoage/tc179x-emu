@@ -54,12 +54,134 @@ pub enum Cmd {
     SaveFlash(String),
     /// Compare the calibration with the image in this file (`None`: stop comparing).
     Compare(Option<String>),
+    /// The oscilloscope's channels.
+    Scope(Vec<ScopeSig>),
     /// Load a plugin: its module, and the file it came from.
     LoadPlugin(Vec<u8>, String),
     /// Unload the plugin at this index.
     UnloadPlugin(usize),
     /// End the emulation thread.
     Quit,
+}
+
+/// Engine samples kept per quantity (one a slice of about 2 ms: 20 s).
+const ENGINE_KEEP: usize = 10_000;
+/// The engine model's quantities the engine view draws.
+const ENGINE_CHARTS: [&str; 9] = [
+    "rpm",
+    "fuel_mgs",
+    "rail_bar",
+    "boost_hpa",
+    "air_kgh",
+    "egr_pos",
+    "vgt_pos",
+    "throttle_pos",
+    "lambda",
+];
+
+/// ECU time the oscilloscope keeps, in CPU cycles (100 ms).
+const SCOPE_KEEP: u64 = 100_000 * CYCLES_PER_US;
+/// Changes kept per traced line or cell.
+const SCOPE_EDGES: usize = 50_000;
+
+/// A signal on the oscilloscope: a GPTA input line or an LTC output (unit, number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeSig {
+    /// Input line.
+    In(u8, u8),
+    /// LTC output.
+    Out(u8, u8),
+}
+
+impl ScopeSig {
+    /// `in0.8` or `out0.28`.
+    fn parse(t: &str) -> Option<Self> {
+        let t = t.trim().to_ascii_lowercase();
+        let (k, rest) = if let Some(r) = t.strip_prefix("in") {
+            (true, r)
+        } else {
+            (false, t.strip_prefix("out")?)
+        };
+        let (u, n) = rest.split_once('.')?;
+        let (u, n) = (u.parse().ok()?, n.parse().ok()?);
+        (u < 2).then_some(if k { Self::In(u, n) } else { Self::Out(u, n) })
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::In(u, n) => format!("in{u}.{n}"),
+            Self::Out(u, n) => format!("out{u}.{n}"),
+        }
+    }
+}
+
+/// One channel's changes: its name, its level at the start, and (cycle, level) after.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeTrace {
+    /// `in0.8`, `out0.28`, with what drives it when known.
+    pub name: String,
+    /// Level at the start of the kept time.
+    pub start: bool,
+    /// Changes: CPU cycle and the level after it.
+    pub edges: Vec<(u64, bool)>,
+}
+
+/// Turns the GPTA traces on for `sigs`.
+fn scope_arm(m: &mut tc1797::Machine, sigs: &[ScopeSig]) {
+    let ins: Vec<(u8, u8)> = sigs
+        .iter()
+        .filter_map(|s| match *s {
+            ScopeSig::In(u, n) => Some((u, n)),
+            ScopeSig::Out(..) => None,
+        })
+        .collect();
+    let outs: Vec<(u8, u8)> = sigs
+        .iter()
+        .filter_map(|s| match *s {
+            ScopeSig::Out(u, n) => Some((u, n)),
+            ScopeSig::In(..) => None,
+        })
+        .collect();
+    m.set_input_trace(if ins.is_empty() { 0 } else { SCOPE_EDGES }, &ins);
+    m.set_ltc_trace(if outs.is_empty() { 0 } else { SCOPE_EDGES }, &outs);
+}
+
+/// The channels over the last [`SCOPE_KEEP`] cycles.
+fn scope_read(m: &tc1797::Machine, sigs: &[(ScopeSig, String)]) -> Vec<ScopeTrace> {
+    let now = m.cycles();
+    let from = now.saturating_sub(SCOPE_KEEP);
+    sigs.iter()
+        .map(|(sig, label)| {
+            let (edges, level): (Vec<(u64, bool)>, bool) = match *sig {
+                ScopeSig::In(u, n) => (
+                    m.input_trace()
+                        .iter()
+                        .filter(|e| e.1 == u && e.2 == n && e.0 >= from)
+                        .map(|e| (e.0, e.3))
+                        .collect(),
+                    m.gpta_input_level(usize::from(u), n),
+                ),
+                ScopeSig::Out(u, n) => (
+                    m.ltc_trace()
+                        .iter()
+                        .filter(|e| e.1 == u && e.2 == n && e.0 >= from)
+                        .map(|e| (e.0, e.3))
+                        .collect(),
+                    m.gpta_output_level(usize::from(u), usize::from(n)),
+                ),
+            };
+            let start = edges.first().map_or(level, |e| !e.1);
+            ScopeTrace {
+                name: if label.is_empty() {
+                    sig.name()
+                } else {
+                    format!("{} {label}", sig.name())
+                },
+                start,
+                edges,
+            }
+        })
+        .collect()
 }
 
 /// CAN frames kept for the window.
@@ -76,6 +198,12 @@ const CODE_LINES: usize = 48;
 pub struct Snapshot {
     /// Running (not paused).
     pub running: bool,
+    /// The engine model's history: quantity, and (ECU seconds, value) every slice run.
+    pub engine_hist: Vec<(&'static str, VecDeque<(f64, f64)>)>,
+    /// The oscilloscope's channels over the last [`SCOPE_KEEP`] of ECU time.
+    pub scope: Vec<ScopeTrace>,
+    /// CPU cycle the scope traces end at.
+    pub scope_now: u64,
     /// The plugins loaded.
     pub plugins: Vec<plugins::Status>,
     /// What the last plugin load did.
@@ -541,6 +669,21 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     let mut irq_base: (std::collections::BTreeMap<u8, u64>, u64) = (Default::default(), 0);
     // Where the Code tab lists from (`None`: around the PC).
     let mut code_at: Option<u32> = None;
+    // The oscilloscope: the crank and cam lines and the engine model's injection outputs.
+    let mut scope_sigs: Vec<(ScopeSig, String)> = Vec::new();
+    if let Some((crank, cam)) = rig.m.wheel_lines() {
+        scope_sigs.push((ScopeSig::In(crank.0 as u8, crank.1), "crank".into()));
+        if let Some(c) = cam {
+            scope_sigs.push((ScopeSig::In(c.0 as u8, c.1), "cam".into()));
+        }
+    }
+    for &(u, k) in &o.engine {
+        scope_sigs.push((ScopeSig::Out(u as u8, k), "injection".into()));
+    }
+    scope_arm(
+        &mut rig.m,
+        &scope_sigs.iter().map(|s| s.0).collect::<Vec<_>>(),
+    );
     // The plugins, those enabled in the library loaded at power-on.
     let mut host = plugins::Host::default();
     let (enabled, failed) = crate::pluginview::enabled();
@@ -661,6 +804,20 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                 snap.breakpoints.clone_from(&rig.breakpoints);
             }
             Ok(Cmd::Code(at)) => code_at = at,
+            Ok(Cmd::Scope(sigs)) => {
+                scope_arm(&mut rig.m, &sigs);
+                scope_sigs = sigs
+                    .into_iter()
+                    .map(|s| {
+                        let label = scope_sigs
+                            .iter()
+                            .find(|o| o.0 == s)
+                            .map(|o| o.1.clone())
+                            .unwrap_or_default();
+                        (s, label)
+                    })
+                    .collect();
+            }
             Ok(Cmd::LoadPlugin(wasm, file)) => {
                 snap.plugin_note = Some(match host.load(&wasm, &file) {
                     Ok(i) => format!("{file}: loaded ({})", host.plugins[i].manifest.name),
@@ -697,10 +854,13 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
                     snap.note = format!("breakpoint at {pc:08X}");
                 }
                 log_can(&mut snap, &mut rig, &mut host);
+                engine_sample(&mut snap, &rig);
             }
         }
         if last_pub.elapsed() >= Duration::from_millis(30) {
             last_pub = Instant::now();
+            snap.scope = scope_read(&rig.m, &scope_sigs);
+            snap.scope_now = rig.cycles();
             let dt = rate.0.elapsed().as_secs_f64();
             if !snap.running {
                 rate = (Instant::now(), rig.cycles());
@@ -800,6 +960,29 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     }
 }
 
+/// Adds the engine model's quantities now to the engine view's history.
+fn engine_sample(snap: &mut Snapshot, rig: &Rig) {
+    let Some(e) = rig.engine() else {
+        return;
+    };
+    let secs = rig.cycles() as f64 / CYCLES_PER_US as f64 / 1e6;
+    if snap.engine_hist.is_empty() {
+        snap.engine_hist = ENGINE_CHARTS
+            .iter()
+            .filter(|q| e.quantity(q).is_some())
+            .map(|&q| (q, VecDeque::new()))
+            .collect();
+    }
+    for (q, h) in &mut snap.engine_hist {
+        if let Some(x) = e.quantity(q) {
+            if h.len() == ENGINE_KEEP {
+                h.pop_front();
+            }
+            h.push_back((secs, x));
+        }
+    }
+}
+
 /// Logs the frames the ECU sent, gives them to the plugins and puts theirs on the bus.
 fn log_can(snap: &mut Snapshot, rig: &mut Rig, host: &mut plugins::Host) {
     let us = rig.cycles() / CYCLES_PER_US;
@@ -829,6 +1012,8 @@ enum Tab {
     Maps,
     Interrupts,
     Code,
+    Engine,
+    Scope,
     Plugins,
 }
 
@@ -854,6 +1039,15 @@ pub struct App {
     thread: Option<std::thread::JoinHandle<()>>,
     /// What the running ECU was powered on with, for going back to the load screen.
     last_form: LoadForm,
+    /// Oscilloscope: time a division (µs), trigger channel and edge, held picture,
+    /// channels being typed.
+    scope_div_us: f64,
+    scope_trig: usize,
+    scope_rise: bool,
+    scope_hold: Option<(Vec<ScopeTrace>, u64)>,
+    scope_text: String,
+    /// Engine view: seconds of ECU time drawn.
+    engine_window: f64,
 }
 
 /// What the load screen gathers: the images, the A2L and further bench options.
@@ -1058,6 +1252,12 @@ impl App {
             load: None,
             thread: None,
             last_form: LoadForm::default(),
+            scope_div_us: 1000.0,
+            scope_trig: 0,
+            scope_rise: true,
+            scope_hold: None,
+            scope_text: String::new(),
+            engine_window: 2.0,
         }
     }
 
@@ -1165,6 +1365,8 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Maps, "Maps");
                 ui.selectable_value(&mut self.tab, Tab::Interrupts, "Interrupts");
                 ui.selectable_value(&mut self.tab, Tab::Code, "Code");
+                ui.selectable_value(&mut self.tab, Tab::Engine, "Engine");
+                ui.selectable_value(&mut self.tab, Tab::Scope, "Scope");
                 ui.selectable_value(&mut self.tab, Tab::Console, "ELM327 console");
                 ui.selectable_value(&mut self.tab, Tab::Plugins, "Plugins");
             });
@@ -1179,6 +1381,8 @@ impl App {
                 Tab::Maps => self.maps(ui, &s),
                 Tab::Interrupts => interrupts(ui, &s),
                 Tab::Code => self.code(ui, &s),
+                Tab::Scope => self.scope(ui, &s),
+                Tab::Engine => self.engine_view(ui, &s),
                 Tab::Plugins => {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         crate::pluginview::show(
@@ -1195,6 +1399,287 @@ impl App {
         if off {
             self.power_off(self.last_form.clone());
         }
+    }
+
+    /// The engine view: the engine model's quantities over the last seconds of ECU time,
+    /// one strip chart each, read at the pointer.
+    fn engine_view(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        if s.engine_hist.is_empty() {
+            ui.label("Run with the engine model (--engine) to draw its history here.");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("window");
+            for w in [0.1, 0.5, 2.0, 5.0, 20.0] {
+                ui.selectable_value(&mut self.engine_window, w, format!("{w} s"));
+            }
+        });
+        let t1 = s
+            .engine_hist
+            .iter()
+            .filter_map(|h| h.1.back().map(|p| p.0))
+            .fold(0.0, f64::max);
+        let t0 = t1 - self.engine_window;
+        let colours = [
+            egui::Color32::from_rgb(0x33, 0x8c, 0xed),
+            egui::Color32::from_rgb(0xe7, 0x66, 0x24),
+            egui::Color32::from_rgb(0x00, 0xa8, 0x88),
+            egui::Color32::from_rgb(0xd2, 0x8e, 0x05),
+            egui::Color32::from_rgb(0xe2, 0x4d, 0x8b),
+            egui::Color32::from_rgb(0x98, 0x87, 0xef),
+        ];
+        let id = ui.id().with("engine_cursor");
+        let cursor: Option<f64> = ui.data(|d| d.get_temp(id)).flatten();
+        let mut hovered = None;
+        let w = ui.available_width().min(1100.0);
+        let text = ui.visuals().text_color();
+        let weak = ui.visuals().weak_text_color();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (k, (q, h)) in s.engine_hist.iter().enumerate() {
+                let pts: Vec<(f64, f64)> = h.iter().copied().filter(|p| p.0 >= t0).collect();
+                let (lo, hi) = pts
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+                let (lo, hi) = if hi > lo {
+                    (lo, hi)
+                } else {
+                    (lo - 1.0, lo + 1.0)
+                };
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(w, 62.0), egui::Sense::hover());
+                let p = ui.painter_at(rect);
+                let plot = rect.shrink2(egui::vec2(0.0, 10.0));
+                let x =
+                    |t: f64| plot.left() + ((t - t0) / self.engine_window) as f32 * plot.width();
+                let y = |v: f64| plot.bottom() - ((v - lo) / (hi - lo)) as f32 * plot.height();
+                p.line_segment(
+                    [plot.left_bottom(), plot.right_bottom()],
+                    egui::Stroke::new(1.0, weak.gamma_multiply(0.4)),
+                );
+                p.add(egui::Shape::line(
+                    pts.iter().map(|&(t, v)| egui::pos2(x(t), y(v))).collect(),
+                    egui::Stroke::new(2.0, colours[k % colours.len()]),
+                ));
+                if let Some(hp) = resp.hover_pos() {
+                    hovered = Some(
+                        t0 + f64::from((hp.x - plot.left()) / plot.width()) * self.engine_window,
+                    );
+                }
+                let at = cursor.unwrap_or(t1);
+                let v = pts
+                    .iter()
+                    .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()))
+                    .map_or(f64::NAN, |p| p.1);
+                p.text(
+                    rect.left_top(),
+                    egui::Align2::LEFT_TOP,
+                    format!(
+                        "{q} {}   [{} … {}]",
+                        crate::cal::fmt_num(v),
+                        crate::cal::fmt_num(lo),
+                        crate::cal::fmt_num(hi)
+                    ),
+                    egui::FontId::monospace(11.0),
+                    text,
+                );
+                if let Some(c) = cursor {
+                    let cx = x(c);
+                    p.line_segment(
+                        [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
+                        egui::Stroke::new(1.0, weak),
+                    );
+                }
+            }
+            ui.label(
+                egui::RichText::new(match cursor {
+                    Some(c) => {
+                        format!("at {c:.4} s of ECU time; the values are read at the pointer")
+                    }
+                    None => format!("{t0:.2} s … {t1:.2} s of ECU time; the values are the latest"),
+                })
+                .weak(),
+            );
+        });
+        ui.data_mut(|d| d.insert_temp(id, hovered));
+    }
+
+    /// The oscilloscope: GPTA input lines and LTC outputs as the chip saw and drove them,
+    /// held on an edge of one channel.
+    fn scope(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("channels:");
+            if self.scope_text.is_empty() {
+                self.scope_text = s
+                    .scope
+                    .iter()
+                    .map(|t| t.name.split(' ').next().unwrap_or("").to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.scope_text)
+                    .desired_width(260.0)
+                    .hint_text("in0.8 out0.28 …"),
+            );
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Set").clicked() || enter {
+                let sigs: Vec<ScopeSig> = self
+                    .scope_text
+                    .split([' ', ','])
+                    .filter_map(ScopeSig::parse)
+                    .collect();
+                self.send(Cmd::Scope(sigs));
+                self.scope_trig = 0;
+            }
+            ui.separator();
+            ui.label("time/div");
+            egui::ComboBox::from_id_salt("tdiv")
+                .selected_text(fmt_us(self.scope_div_us))
+                .show_ui(ui, |ui| {
+                    for d in [10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1e3, 2e3, 5e3, 10e3] {
+                        ui.selectable_value(&mut self.scope_div_us, d, fmt_us(d));
+                    }
+                });
+            ui.label("trigger");
+            egui::ComboBox::from_id_salt("trig")
+                .selected_text(
+                    s.scope
+                        .get(self.scope_trig)
+                        .map_or("-".to_string(), |t| t.name.clone()),
+                )
+                .show_ui(ui, |ui| {
+                    for (i, t) in s.scope.iter().enumerate() {
+                        ui.selectable_value(&mut self.scope_trig, i, &t.name);
+                    }
+                });
+            ui.selectable_value(&mut self.scope_rise, true, "rising");
+            ui.selectable_value(&mut self.scope_rise, false, "falling");
+            let mut hold = self.scope_hold.is_some();
+            if ui.checkbox(&mut hold, "hold").changed() {
+                self.scope_hold = hold.then(|| (s.scope.clone(), s.scope_now));
+            }
+        });
+        let (traces, now) = match &self.scope_hold {
+            Some((t, n)) => (t.clone(), *n),
+            None => (s.scope.clone(), s.scope_now),
+        };
+        if traces.is_empty() {
+            ui.label("No channel: type the lines (in0.8) or LTC outputs (out0.28) to watch and press Set.");
+            return;
+        }
+        let window = (self.scope_div_us * 10.0 * CYCLES_PER_US as f64) as u64;
+        // The last trigger edge with the window after it complete; 10 % of the window
+        // before it.
+        let pre = window / 10;
+        let trig = traces.get(self.scope_trig).and_then(|t| {
+            t.edges
+                .iter()
+                .rev()
+                .find(|e| e.1 == self.scope_rise && e.0 + window - pre <= now)
+                .map(|e| e.0)
+        });
+        let t0 = trig.map_or(now.saturating_sub(window), |t| t.saturating_sub(pre));
+        let t1 = t0 + window;
+        let lane = 46.0;
+        let w = ui.available_width().min(1100.0);
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(w, lane * traces.len() as f32 + 24.0),
+            egui::Sense::hover(),
+        );
+        let p = ui.painter_at(rect);
+        let grid = ui.visuals().weak_text_color().gamma_multiply(0.35);
+        for d in 0..=10 {
+            let x = rect.min.x + w * d as f32 / 10.0;
+            p.line_segment(
+                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y - 20.0)],
+                egui::Stroke::new(1.0, grid),
+            );
+        }
+        let xat = |c: u64| rect.min.x + ((c.saturating_sub(t0)) as f64 / window as f64) as f32 * w;
+        let colours = [
+            egui::Color32::from_rgb(0x33, 0x8c, 0xed),
+            egui::Color32::from_rgb(0xe7, 0x66, 0x24),
+            egui::Color32::from_rgb(0x00, 0xa8, 0x88),
+            egui::Color32::from_rgb(0xd2, 0x8e, 0x05),
+            egui::Color32::from_rgb(0xe2, 0x4d, 0x8b),
+            egui::Color32::from_rgb(0x98, 0x87, 0xef),
+        ];
+        let text = ui.visuals().text_color();
+        for (i, t) in traces.iter().enumerate() {
+            let c = colours[i % colours.len()];
+            let top = rect.min.y + lane * i as f32 + 14.0;
+            let (hi, lo) = (top + 4.0, top + lane - 18.0);
+            let mut level = t
+                .edges
+                .iter()
+                .take_while(|e| e.0 < t0)
+                .last()
+                .map_or(t.start, |e| e.1);
+            let mut x = rect.min.x;
+            let mut pts = vec![egui::pos2(x, if level { hi } else { lo })];
+            for e in t.edges.iter().filter(|e| e.0 >= t0 && e.0 <= t1) {
+                x = xat(e.0);
+                pts.push(egui::pos2(x, if level { hi } else { lo }));
+                level = e.1;
+                pts.push(egui::pos2(x, if level { hi } else { lo }));
+            }
+            pts.push(egui::pos2(rect.max.x, if level { hi } else { lo }));
+            p.add(egui::Shape::line(pts, egui::Stroke::new(2.0, c)));
+            // Frequency, period and duty over the kept edges.
+            let rises: Vec<u64> = t.edges.iter().filter(|e| e.1).map(|e| e.0).collect();
+            let mut m = t.name.clone();
+            if rises.len() >= 2 {
+                let n = rises.len() - 1;
+                let period = (rises[n] - rises[0]) as f64 / n as f64 / CYCLES_PER_US as f64;
+                let high: u64 = t
+                    .edges
+                    .windows(2)
+                    .filter(|w| w[0].1 && !w[1].1 && w[0].0 >= rises[0] && w[1].0 <= rises[n])
+                    .map(|w| w[1].0 - w[0].0)
+                    .sum();
+                let duty = 100.0 * high as f64 / (rises[n] - rises[0]) as f64;
+                m += &format!(
+                    "   {:.1} Hz · {} · {duty:.1} % high",
+                    1e6 / period,
+                    fmt_us(period)
+                );
+            }
+            p.text(
+                egui::pos2(rect.min.x + 4.0, top - 13.0),
+                egui::Align2::LEFT_TOP,
+                m,
+                egui::FontId::monospace(11.0),
+                text,
+            );
+        }
+        if let Some(tt) = trig {
+            let x = xat(tt);
+            p.line_segment(
+                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y - 20.0)],
+                egui::Stroke::new(1.0, text.gamma_multiply(0.6)),
+            );
+        }
+        let mut foot = format!(
+            "{} a division; {}",
+            fmt_us(self.scope_div_us),
+            if trig.is_some() {
+                "held on the trigger"
+            } else {
+                "no trigger edge: free running"
+            }
+        );
+        if let Some(h) = resp.hover_pos() {
+            let c = t0 as f64 + ((h.x - rect.min.x) / w) as f64 * window as f64;
+            let rel = (c - trig.unwrap_or(t0) as f64) / CYCLES_PER_US as f64;
+            foot += &format!(" · cursor {rel:+.1} µs");
+        }
+        p.text(
+            egui::pos2(rect.min.x, rect.max.y - 16.0),
+            egui::Align2::LEFT_TOP,
+            foot,
+            egui::FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
     }
 
     /// The listing around the PC or from an address; a click on an address toggles a
@@ -1662,6 +2147,15 @@ pub fn main(o: Opts, args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Microseconds as µs or ms.
+fn fmt_us(us: f64) -> String {
+    if us >= 1000.0 {
+        format!("{} ms", crate::cal::fmt_num(us / 1000.0))
+    } else {
+        format!("{} µs", crate::cal::fmt_num(us))
+    }
+}
+
 /// How the Maps tab draws the chosen object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MapMode {
@@ -2091,7 +2585,10 @@ mod tests {
             (Tab::Faults, "faults"),
             (Tab::Interrupts, "irqs"),
             (Tab::Code, "code"),
+            (Tab::Scope, "scope"),
+            (Tab::Engine, "engine"),
         ];
+        h.state_mut().scope_div_us = 2000.0;
         if with_cal {
             tabs.push((Tab::Maps, "maps"));
         }

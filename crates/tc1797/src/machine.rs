@@ -249,6 +249,9 @@ pub trait AotEngine {
     fn invalidate_range(&mut self, addr: u32, len: u32);
 }
 
+/// A GPTA input line: unit and line.
+pub type Line = (usize, u8);
+
 /// What [`Machine::run_n`] did.
 #[derive(Debug)]
 pub struct Quiet {
@@ -705,6 +708,38 @@ impl Machine {
     #[must_use]
     pub fn gpta_outputs(&self) -> [Vec<(usize, crate::gpta::Cell)>; 3] {
         self.regs.gpta_outputs()
+    }
+
+    /// Keep the last `cap` GPTA input line changes ([`Machine::input_trace`]) of the lines
+    /// in `only` (unit, line; all if empty); 0 turns the trace off.
+    pub fn set_input_trace(&mut self, cap: usize, only: &[(u8, u8)]) {
+        self.regs.gpta.in_trace_cap = cap;
+        self.regs.gpta.in_trace_only = only.to_vec();
+        self.regs.gpta.in_trace.clear();
+    }
+
+    /// GPTA input line changes kept: (CPU cycle, unit, line, level), oldest first.
+    #[must_use]
+    pub fn input_trace(&self) -> &std::collections::VecDeque<(u64, u8, u8, bool)> {
+        &self.regs.gpta.in_trace
+    }
+
+    /// The level LTC `k` of GPTA unit `u` drives its output to now.
+    #[must_use]
+    pub fn gpta_output_level(&self, u: usize, k: usize) -> bool {
+        self.regs.gpta.units[u].ltc_out(k)
+    }
+
+    /// The input lines the crank and cam wheel drive (unit, line), if a wheel is attached.
+    #[must_use]
+    pub fn wheel_lines(&self) -> Option<(Line, Option<Line>)> {
+        self.regs.gpta.wheel.as_ref().map(|w| (w.crank, w.cam))
+    }
+
+    /// The level of GPTA input line `line` of unit `u` now.
+    #[must_use]
+    pub fn gpta_input_level(&self, u: usize, line: u8) -> bool {
+        self.regs.gpta_input_level(u, line)
     }
 
     /// Keep the last `cap` LTC output changes ([`Machine::ltc_trace`]) of the cells in

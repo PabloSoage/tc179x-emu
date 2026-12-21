@@ -162,7 +162,8 @@ the engine model, the CAN bus, memory, an ELM327 console on the bus, the plugins
 ADC inputs given with `--adc`. With an A2L file that describes the calibration, a Maps tab
 lists the maps the firmware reads (every second, the flash reads of 20 ms of ECU time are
 traced and named) and draws the one chosen with the cells in use shaded, as a table, a
-heat map (a curve for a curve) or a surface to turn; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
+heat map (a curve for a curve) or a surface to turn; an Engine tab draws the engine model's history; a Scope tab is an oscilloscope on the
+GPTA's lines; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
 
 The pictures are from the screenshots test (`the_window_draws_a_running_ecu`, run with
 `TC179X_GUI_ARGS` set to the boot options and `TC179X_GUI_MAPS=1`) on a Cayenne's
@@ -214,6 +215,27 @@ flash has it → as the other file has it.
 ![The code tab: TriCore disassembly around the program counter](docs/img/gui-code.png)
 
 *The code around the PC through Capstone; a click on an address sets a breakpoint.*
+
+The Engine tab draws the engine model's history over the last 0.1 to 20 s of ECU time,
+one strip chart each (speed, fuel, rail, boost, air, EGR, VGT and throttle positions,
+lambda), read at the pointer:
+
+![The engine view: two seconds of the engine model at idle](docs/img/gui-engine.png)
+
+*Two seconds at idle: the crankshaft's speed rising and falling with each combustion, the
+fuel, the rail held at 254 bar, the EGR valve closing.*
+
+The Scope tab is an oscilloscope on the GPTA: any input line (`in0.8`) or LTC output
+(`out0.28`) as the chip saw or drove it, to the CPU cycle. Each change is recorded when it
+happens, so the picture is exact. It opens on the crank and cam lines and the injection
+outputs the engine model reads. It has a time base from 10 µs to 10 ms a division, a
+trigger on either edge of any channel, hold, a cursor that reads the time from the trigger,
+and each channel's frequency, period and duty.
+
+![The oscilloscope at idle: crank, cam and the two injection outputs, held on the crank](docs/img/gui-scope.png)
+
+*At idle, 2 ms a division, held on a crank edge: the 60-2 wheel's teeth, the cam, and on
+bank 1 the injection command's pulses (active low): pilot and main injections.*
 
 ![The interrupts tab: interrupts taken by priority and their rate](docs/img/gui-irqs.png)
 

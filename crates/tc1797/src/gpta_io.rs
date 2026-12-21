@@ -474,6 +474,15 @@ impl Regs {
         }
         io.inputs ^= 1 << line;
         let now = self.now;
+        let g = &mut self.gpta;
+        if g.in_trace_cap > 0
+            && (g.in_trace_only.is_empty() || g.in_trace_only.contains(&(u as u8, line)))
+        {
+            if g.in_trace.len() == g.in_trace_cap {
+                g.in_trace.pop_front();
+            }
+            g.in_trace.push_back((now, u as u8, line, level));
+        }
         for m in self
             .gpta
             .meters

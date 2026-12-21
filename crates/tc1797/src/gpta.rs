@@ -498,6 +498,12 @@ pub struct Gpta {
     pub ltc_trace_cap: usize,
     /// Cells (unit, cell) the trace keeps; empty keeps them all.
     pub ltc_trace_only: Vec<(u8, u8)>,
+    /// The last [`Gpta::in_trace_cap`] input line changes: (CPU cycle, unit, line, level).
+    pub in_trace: std::collections::VecDeque<(u64, u8, u8, bool)>,
+    /// How many input changes [`Gpta::in_trace`] keeps (0: no trace).
+    pub in_trace_cap: usize,
+    /// The lines traced (empty: all).
+    pub in_trace_only: Vec<(u8, u8)>,
     /// While the effects of one pulse of a chain counting microticks are worked out: that
     /// PLL (unit) and the microtick the pulse is. Everything that reads the microtick
     /// count meanwhile (a GTC capturing GT1, a capture event resetting a timer) sees the
@@ -526,6 +532,9 @@ impl Default for Gpta {
             ltc_trace: std::collections::VecDeque::new(),
             ltc_trace_cap: 0,
             ltc_trace_only: Vec::new(),
+            in_trace: std::collections::VecDeque::new(),
+            in_trace_cap: 0,
+            in_trace_only: Vec::new(),
             pll_cursor: None,
         }
     }
