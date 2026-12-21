@@ -100,6 +100,9 @@ pub struct Snapshot {
     pub maps: Vec<(String, u64, String)>,
     /// Sampled windows so far.
     pub map_samples: u64,
+    /// Interrupts taken by the CPU: priority, count since power-on, and per second of ECU
+    /// time over the last second of running.
+    pub irqs: Vec<(u8, u64, f64)>,
     /// The object chosen in the Maps tab, decoded.
     pub map_view: Option<MapView>,
 }
@@ -322,6 +325,8 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
     let mut rate = (Instant::now(), rig.cycles());
     let mut last_pub = Instant::now() - Duration::from_secs(1);
     let mut maps = MapTrace::new(o);
+    // Interrupt counts at the start of the rate window, and its ECU time.
+    let mut irq_base: (std::collections::BTreeMap<u8, u64>, u64) = (Default::default(), 0);
     loop {
         let order = if snap.running {
             cmds.try_recv().map_err(|e| match e {
@@ -491,6 +496,30 @@ pub fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>) {
             if let Some(mt) = maps.as_ref() {
                 mt.publish(&mut snap);
             }
+            let dc = m.cycles().saturating_sub(irq_base.1);
+            if dc >= 1_000_000 * CYCLES_PER_US || snap.irqs.is_empty() {
+                let secs = dc as f64 / CYCLES_PER_US as f64 / 1e6;
+                snap.irqs = m
+                    .interrupts
+                    .iter()
+                    .map(|(&p, &n)| {
+                        let before = irq_base.0.get(&p).copied().unwrap_or(0);
+                        let rate = if secs > 0.0 {
+                            (n - before) as f64 / secs
+                        } else {
+                            0.0
+                        };
+                        (p, n, rate)
+                    })
+                    .collect();
+                irq_base = (m.interrupts.clone(), m.cycles());
+            } else {
+                for x in &mut snap.irqs {
+                    if let Some(&n) = m.interrupts.get(&x.0) {
+                        x.1 = n;
+                    }
+                }
+            }
             *shared.lock().expect("snapshot") = snap.clone();
         }
     }
@@ -516,6 +545,7 @@ enum Tab {
     Faults,
     Plot,
     Maps,
+    Interrupts,
 }
 
 /// The window.
@@ -632,6 +662,7 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Plot, "Plot");
                 ui.selectable_value(&mut self.tab, Tab::Faults, "Faults");
                 ui.selectable_value(&mut self.tab, Tab::Maps, "Maps");
+                ui.selectable_value(&mut self.tab, Tab::Interrupts, "Interrupts");
                 ui.selectable_value(&mut self.tab, Tab::Console, "ELM327 console");
             });
             ui.separator();
@@ -643,6 +674,7 @@ impl App {
                 Tab::Faults => faults(ui, &s),
                 Tab::Plot => plot(ui, &s),
                 Tab::Maps => self.maps(ui, &s),
+                Tab::Interrupts => interrupts(ui, &s),
             }
         });
     }
@@ -912,6 +944,29 @@ fn faults(ui: &mut egui::Ui, s: &Snapshot) {
     });
 }
 
+/// Interrupts taken by the CPU, by priority, with their rate.
+fn interrupts(ui: &mut egui::Ui, s: &Snapshot) {
+    if s.irqs.is_empty() {
+        ui.label("No interrupt taken yet.");
+        return;
+    }
+    ui.label("Interrupts the CPU took, by priority (the rate is over the last ECU second)");
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("irqs").striped(true).show(ui, |ui| {
+            ui.monospace("prio");
+            ui.monospace("taken");
+            ui.monospace("per s");
+            ui.end_row();
+            for &(p, n, r) in &s.irqs {
+                ui.monospace(format!("{p:>4}"));
+                ui.monospace(format!("{n:>12}"));
+                ui.monospace(format!("{r:>10.1}"));
+                ui.end_row();
+            }
+        });
+    });
+}
+
 /// Each watched numeric variable over ECU time, one strip each, scaled to its range.
 fn plot(ui: &mut egui::Ui, s: &Snapshot) {
     if s.history.is_empty() {
@@ -1036,7 +1091,11 @@ mod tests {
         h.run_steps(3);
         let can = shot.replace(".png", "-can.png");
         h.render().unwrap().save(&can).unwrap();
-        let mut tabs = vec![(Tab::Plot, "plot"), (Tab::Faults, "faults")];
+        let mut tabs = vec![
+            (Tab::Plot, "plot"),
+            (Tab::Faults, "faults"),
+            (Tab::Interrupts, "irqs"),
+        ];
         if with_cal {
             tabs.push((Tab::Maps, "maps"));
         }
