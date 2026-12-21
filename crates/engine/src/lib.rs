@@ -21,6 +21,11 @@
 pub mod vehicle;
 pub use vehicle::Vehicle;
 
+/// Rail pressure at which the injector figure ([`Params::mg_per_us`]) holds, bar: the
+/// bench's fixed rail sensor then read 0.9 V, (0.9 − 0.5) · 550 bar/V (bitácora 2026-12-09
+/// §6; sensor slope from the P1248's `RailP_pLin`).
+pub const INJECTOR_REF_BAR: f64 = 220.0;
+
 /// Nominal idle speed of the EA897, used as a default. `[SUP]` — to be set from a log.
 pub const IDLE_RPM: u16 = 750;
 
@@ -236,6 +241,8 @@ pub struct Engine {
     /// Currents commanded to the metering unit and the pressure control valve, A.
     meun_a: f64,
     pcv_a: f64,
+    /// An actuator has been set: the rail is modelled and the injectors feel its pressure.
+    rail_active: bool,
 }
 
 /// Where a valve motor against a spring settles under `drive` (−1..1, positive opening):
@@ -268,6 +275,7 @@ impl Engine {
             rail_bar: 0.0,
             meun_a: 0.0,
             pcv_a: 0.0,
+            rail_active: false,
         }
     }
 
@@ -379,6 +387,7 @@ impl Engine {
             "pcv" => self.pcv_a = amps.max(0.0),
             _ => return false,
         }
+        self.rail_active = true;
         true
     }
 
@@ -455,7 +464,14 @@ impl Engine {
     /// Fuel one energizing time delivers, mg.
     #[must_use]
     pub fn fuel_of(&self, energizing_us: f64) -> f64 {
-        (energizing_us - self.p.dead_us).max(0.0) * self.p.mg_per_us
+        // Flow through the nozzle goes with the square root of the pressure across it: with
+        // the rail modelled, scale from the pressure the figure was measured at.
+        let flow = if self.rail_active {
+            (self.rail_bar.max(10.0) / INJECTOR_REF_BAR).sqrt()
+        } else {
+            1.0
+        };
+        (energizing_us - self.p.dead_us).max(0.0) * self.p.mg_per_us * flow
     }
 
     /// An injection of `energizing_us` ends: its work goes into the crankshaft.
