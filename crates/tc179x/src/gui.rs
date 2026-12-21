@@ -848,9 +848,196 @@ pub struct App {
     map_sel: Option<usize>,
     map_input: String,
     map_diff_view: bool,
+    /// The load screen, while no ECU is powered on.
+    load: Option<LoadForm>,
+    /// The emulation thread.
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// What the running ECU was powered on with, for going back to the load screen.
+    last_form: LoadForm,
+}
+
+/// What the load screen gathers: the images, the A2L and further bench options.
+#[derive(Clone, Debug, Default)]
+pub struct LoadForm {
+    /// Program flash image (`.bin` or Intel HEX).
+    pub flash: String,
+    /// Data flash (EEPROM emulation) image, optional.
+    pub eeprom: String,
+    /// A2L file, optional.
+    pub a2l: String,
+    /// Further `boot` options, as on the command line.
+    pub options: String,
+    /// Why the last power-on failed.
+    pub error: Option<String>,
+}
+
+impl LoadForm {
+    /// The form for command-line options `args`: the images and the A2L in their fields,
+    /// the rest as options.
+    pub fn from_args(args: &[String]) -> Self {
+        let mut f = Self::default();
+        let mut rest = Vec::new();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let slot = match a.as_str() {
+                "--flash" => &mut f.flash,
+                "--dflash" => &mut f.eeprom,
+                "--a2l" => &mut f.a2l,
+                _ => {
+                    rest.push(a.clone());
+                    continue;
+                }
+            };
+            *slot = it.next().cloned().unwrap_or_default();
+        }
+        f.options = rest.join(" ");
+        f
+    }
+
+    /// The boot options it describes.
+    fn args(&self) -> Vec<String> {
+        let mut a = vec!["--flash".to_string(), self.flash.trim().to_string()];
+        if !self.eeprom.trim().is_empty() {
+            a.extend(["--dflash".to_string(), self.eeprom.trim().to_string()]);
+        }
+        if !self.a2l.trim().is_empty() {
+            a.extend(["--a2l".to_string(), self.a2l.trim().to_string()]);
+        }
+        a.extend(self.options.split_whitespace().map(String::from));
+        a
+    }
+
+    /// Takes a dropped or chosen file by what it looks like: an A2L by its name, an image
+    /// of 64 KiB or less as the EEPROM, anything else as the flash.
+    fn take(&mut self, path: &std::path::Path) {
+        let p = path.to_string_lossy().into_owned();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let len = std::fs::metadata(path).map_or(0, |m| m.len());
+        if ext == "a2l" {
+            self.a2l = p;
+        } else if ext != "hex" && len > 0 && len <= 64 * 1024 {
+            self.eeprom = p;
+        } else {
+            self.flash = p;
+        }
+    }
 }
 
 impl App {
+    /// A window that opens on the load screen, with `form` filled in.
+    pub fn loading(form: LoadForm) -> Self {
+        let (tx, _) = channel();
+        let mut a = Self::new(tx, Arc::new(Mutex::new(Snapshot::default())));
+        a.load = Some(form);
+        a
+    }
+
+    /// Powers on the ECU the load screen describes.
+    fn power_on(&mut self) {
+        let Some(form) = self.load.as_mut() else {
+            return;
+        };
+        let o = match crate::opts(&form.args()) {
+            Ok(o) => o,
+            Err(e) => {
+                form.error = Some(e);
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let shared2 = shared.clone();
+        self.thread = Some(std::thread::spawn(move || run(&o, &rx, &shared2)));
+        self.cmds = tx;
+        self.shared = shared;
+        self.last_form = form.clone();
+        self.load = None;
+    }
+
+    /// Powers the ECU off and goes back to the load screen, keeping what it was given.
+    fn power_off(&mut self, form: LoadForm) {
+        self.send(Cmd::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.load = Some(LoadForm {
+            error: None,
+            ..form
+        });
+    }
+
+    /// The load screen.
+    fn load_screen(&mut self, root: &mut egui::Ui) {
+        let dropped: Vec<std::path::PathBuf> = root.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        let mut go = false;
+        if let Some(form) = self.load.as_mut() {
+            for d in &dropped {
+                form.take(d);
+            }
+            egui::CentralPanel::default().show(root, |ui| {
+                ui.heading("TC179x emulator");
+                ui.label(
+                    "Choose the ECU's flash image (a .bin of 4 MiB or Intel HEX), and if you \
+                     have them its EEPROM (the data flash, 64 KiB) and the A2L file of its \
+                     calibration; or drop the files onto the window. Nothing comes with the \
+                     emulator: the images are your own.",
+                );
+                ui.add_space(8.0);
+                egui::Grid::new("load").num_columns(3).show(ui, |ui| {
+                    let row = |ui: &mut egui::Ui, label: &str, v: &mut String, exts: &[&str]| {
+                        ui.label(label);
+                        ui.add_sized([620.0, 20.0], egui::TextEdit::singleline(v));
+                        if ui.button("Choose…").clicked()
+                            && let Some(f) = rfd::FileDialog::new()
+                                .set_title(label)
+                                .add_filter(label, exts)
+                                .add_filter("Any file", &["*"])
+                                .pick_file()
+                        {
+                            *v = f.to_string_lossy().into_owned();
+                        }
+                        ui.end_row();
+                    };
+                    row(ui, "Flash", &mut form.flash, &["bin", "hex", "ori"]);
+                    row(ui, "EEPROM (optional)", &mut form.eeprom, &["bin", "eep"]);
+                    row(ui, "A2L (optional)", &mut form.a2l, &["a2l"]);
+                    ui.label("Bench options");
+                    ui.add_sized(
+                        [620.0, 60.0],
+                        egui::TextEdit::multiline(&mut form.options)
+                            .desired_rows(3)
+                            .hint_text(
+                                "as for `tc179x boot`: --wheel …, --engine …, --adc …, --steps N",
+                            ),
+                    );
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(!form.flash.trim().is_empty(), egui::Button::new("Power on"))
+                    .clicked()
+                {
+                    go = true;
+                }
+                if let Some(e) = &form.error {
+                    ui.colored_label(egui::Color32::from_rgb(240, 110, 90), e);
+                }
+            });
+        }
+        if go {
+            self.power_on();
+        }
+    }
     /// A window on the thread behind `cmds` and `shared`.
     pub fn new(cmds: Sender<Cmd>, shared: Arc<Mutex<Snapshot>>) -> Self {
         Self {
@@ -868,6 +1055,9 @@ impl App {
             map_sel: None,
             map_input: String::new(),
             map_diff_view: true,
+            load: None,
+            thread: None,
+            last_form: LoadForm::default(),
         }
     }
 
@@ -877,10 +1067,23 @@ impl App {
 
     /// Draws the whole window from the latest snapshot.
     pub fn draw(&mut self, root: &mut egui::Ui) {
+        if self.load.is_some() {
+            self.load_screen(root);
+            return;
+        }
         let s = self.shared.lock().expect("snapshot").clone();
         root.ctx().request_repaint_after(Duration::from_millis(33));
+        let mut off = false;
         egui::Panel::top("controls").show(root, |ui| {
             ui.horizontal(|ui| {
+                if self.thread.is_some()
+                    && ui
+                        .button("⏏ Images…")
+                        .on_hover_text("Power off and choose other images")
+                        .clicked()
+                {
+                    off = true;
+                }
                 if s.running {
                     if ui.button("⏸ Pause").clicked() {
                         self.send(Cmd::Pause);
@@ -989,6 +1192,9 @@ impl App {
                 }
             }
         });
+        if off {
+            self.power_off(self.last_form.clone());
+        }
     }
 
     /// The listing around the PC or from an address; a click on an address toggles a
@@ -1424,32 +1630,36 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.send(Cmd::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
-/// `tc179x gui <boot options>`: boots for `--steps` and opens the window, paused.
-pub fn main(o: Opts) -> Result<(), String> {
-    let flash = o.flash.clone().ok_or("--flash <image> is required")?;
-    let (tx, rx) = channel();
-    let shared = Arc::new(Mutex::new(Snapshot::default()));
-    let shared2 = shared.clone();
-    let thread = std::thread::spawn(move || run(&o, &rx, &shared2));
-    let title = match std::path::Path::new(&flash).file_name() {
-        Some(f) => format!("TC179x emulator: {}", f.to_string_lossy()),
-        None => "TC179x emulator".into(),
-    };
+/// `tc179x gui [<boot options>]`: with `--flash`, boots for `--steps` and opens the
+/// window, paused; without it, opens on the load screen with the other options in it.
+pub fn main(o: Opts, args: &[String]) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
-            .with_title(title),
+            .with_title("TC179x emulator")
+            .with_drag_and_drop(true),
         ..Default::default()
     };
-    let app = App::new(tx.clone(), shared);
-    let r = eframe::run_native("tc179x-gui", options, Box::new(move |_| Ok(Box::new(app))))
-        .map_err(|e| e.to_string());
-    let _ = tx.send(Cmd::Quit);
-    let _ = thread.join();
-    r
+    let app = if o.flash.is_some() {
+        let (tx, rx) = channel();
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let shared2 = shared.clone();
+        let thread = std::thread::spawn(move || run(&o, &rx, &shared2));
+        let mut app = App::new(tx, shared);
+        app.thread = Some(thread);
+        app.last_form = LoadForm::from_args(args);
+        app
+    } else {
+        App::loading(LoadForm::from_args(args))
+    };
+    eframe::run_native("tc179x-gui", options, Box::new(move |_| Ok(Box::new(app))))
+        .map_err(|e| e.to_string())
 }
 
 /// How the Maps tab draws the chosen object.
@@ -1979,6 +2189,43 @@ mod tests {
         }
         h.state_mut().map_filter = "DIFF".into();
         h.run_steps(2);
+    }
+
+    /// The load screen's form round-trips the command line, and draws.
+    #[test]
+    fn the_load_form_takes_the_command_line() {
+        let args: Vec<String> = "--flash f.bin --steps 5 --a2l c.a2l --dflash e.bin --wheel 1"
+            .split(' ')
+            .map(String::from)
+            .collect();
+        let f = LoadForm::from_args(&args);
+        assert_eq!(
+            (f.flash.as_str(), f.eeprom.as_str(), f.a2l.as_str()),
+            ("f.bin", "e.bin", "c.a2l")
+        );
+        assert_eq!(f.options, "--steps 5 --wheel 1");
+        assert_eq!(
+            f.args(),
+            [
+                "--flash", "f.bin", "--dflash", "e.bin", "--a2l", "c.a2l", "--steps", "5",
+                "--wheel", "1"
+            ]
+        );
+        // As a user fills it in (the picture in the README).
+        let app = App::loading(LoadForm {
+            flash: r"C:\ecu\flash.bin".into(),
+            eeprom: r"C:\ecu\eeprom.bin".into(),
+            a2l: r"C:\ecu\calibration.a2l".into(),
+            options: "--wheel 0.8,0.2@800/45 --engine 0.28,0.37 --adc 0.2=3.4".into(),
+            error: None,
+        });
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1000.0, 500.0))
+            .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        h.run_steps(2);
+        if let Ok(shot) = std::env::var("TC179X_GUI_LOAD_SHOT") {
+            h.render().unwrap().save(&shot).unwrap();
+        }
     }
 
     /// A map as CSV: the x axis across, the y axis down, column-wise storage undone.

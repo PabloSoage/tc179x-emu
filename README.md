@@ -146,7 +146,15 @@ firmware's variables by name; `--req HEX` sends UDS requests after the run and
 
 ### Watching it run
 
-`tc179x gui <boot options>` boots for `--steps` and opens a window on the running ECU,
+`tc179x gui` opens on a load screen: choose the flash image, and if you have them the
+EEPROM (data flash) image and the A2L file, with the system's file dialog, by typing their
+paths, or by dropping the files onto the window; further bench options go in the box below,
+as on the command line. "⏏ Images…" powers off and goes back there. Given on the command
+line, `tc179x gui <boot options>` powers on straight away:
+
+![The load screen](docs/img/gui-load.png)
+
+The window then boots for `--steps` and shows the running ECU,
 paused: run, pause and single-step it, at full speed or following the wall clock; the
 CPU registers, the firmware's variables by name (`--a2l FILE --show NAME ...`, or added
 in the window) and a plot of them over ECU time, the fault checks that are not healthy,

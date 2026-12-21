@@ -66,7 +66,7 @@ fn main() -> ExitCode {
         Some("mcp") => mcp::serve_stdio(),
         Some("gui") => opts(rest).and_then(|o| {
             no_args(&o)?;
-            gui::main(o)
+            gui::main(o, rest)
         }),
         Some("a2l") => a2l_find(rest),
         Some("caldiff") => cal::caldiff(rest),
