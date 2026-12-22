@@ -396,7 +396,8 @@ impl Wheel {
                 best = best.min(c);
             }
         }
-        self.t0 + (best * cpd).ceil() as u64
+        // Rounding may put a mark a hair past `t` on `t` itself: always move on.
+        (self.t0 + (best * cpd).ceil() as u64).max(t + 1)
     }
 
     /// Next half-step length: in pulse mode the low pulse, then the rest of the tooth.
@@ -747,7 +748,10 @@ impl Regs {
                             w.cam_next = w.next_cam_edge(at);
                         }
                     }
-                    if let Some(r) = w.rpm_next.take() {
+                    // In pulse mode an odd position is the end of the tooth's short pulse,
+                    // not half a tooth: the new speed waits for the next tooth.
+                    let tooth_edge = w.pulse.is_none() || w.pos % 2 == 0;
+                    if let Some(r) = w.rpm_next.take_if(|_| tooth_edge) {
                         // New speed from this edge on: keep the angle, move the cycle start
                         // so that angle and time agree at the new speed.
                         w.rpm = r;
@@ -761,6 +765,11 @@ impl Regs {
                     self.gpta_input(w.crank.0, w.crank.1, crank);
                     if let (Some((cu, cl)), false) = (w.cam, own_cam) {
                         self.gpta_input(cu, cl, cam);
+                    }
+                    // A cam edge that falls on this tooth: `next_cam_edge` looks past it.
+                    if let (Some((cu, cl)), true, true) = (w.cam, own_cam, tooth_edge) {
+                        let angle = f64::from(w.pos) * 360.0 / f64::from(2 * w.teeth);
+                        self.gpta_input(cu, cl, w.cam_at(angle));
                     }
                     w.next += w.step();
                 } else if w.cam_next <= self.now {
@@ -1485,6 +1494,44 @@ mod tests {
             "{} vs {expect}",
             w.cam_next
         );
+    }
+
+    /// With pulse-mode teeth and the speed changing all the time (an engine model at the
+    /// wheel), every cam edge still comes at its own angle, those on a tooth included.
+    #[test]
+    fn cam_edges_keep_their_angle_while_the_speed_changes() {
+        let marks = [36.1, 76.1, 120.0, 256.1, 296.1, 436.1, 576.1, 616.1];
+        let mut r = Regs::default();
+        r.now = 1_000_000_000;
+        let mut w = Wheel::new((0, 8), Some((0, 2)), 700.0);
+        w.pulse = Some(8_100);
+        w.cam_toggle = true;
+        let mut e = [0.0; 16];
+        e[..marks.len()].copy_from_slice(&marks);
+        w.cam_edges = Some((e, marks.len()));
+        r.set_wheel(Some(w));
+        let (mut seen, mut level) = (Vec::new(), None);
+        for n in 0..4_000u32 {
+            let w = r.gpta.wheel.unwrap();
+            r.now = w.next.min(w.cam_next);
+            r.gpta_io_tick();
+            let now = bit(r.gpta.units[0].io.inputs, 2);
+            if level.is_some_and(|l| l != now) {
+                seen.push(r.gpta.wheel.unwrap().angle_at(r.now));
+            }
+            level = Some(now);
+            // A new speed after every edge, crank or cam, of either kind.
+            r.set_rpm(700.0 + f64::from(n * 37 % 101));
+        }
+        assert!(seen.len() > 10 * marks.len());
+        let first = marks
+            .iter()
+            .position(|m| (m - seen[0]).abs() < 0.1)
+            .expect("a listed angle");
+        for (i, a) in seen.iter().enumerate() {
+            let m = marks[(first + i) % marks.len()];
+            assert!((a - m).abs() < 0.1, "edge {i} at {a}, expected {m}");
+        }
     }
 
     #[test]
