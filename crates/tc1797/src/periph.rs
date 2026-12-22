@@ -280,11 +280,12 @@ impl SscDevice for ConstReply {
     }
 }
 
-/// A device on the downstream channel of an MSC: takes the command frames the master
-/// sends (the word written to `DC`).
+/// A device on an MSC: takes the command frames the master sends downstream (the word
+/// written to `DC`) and answers upstream.
 pub trait MscDevice: Send {
-    /// One command frame.
-    fn command(&mut self, word: u32);
+    /// One command frame, at CPU cycle `now`. Returns the bytes the device answers with on
+    /// its upstream line, one frame each; most commands have no answer.
+    fn command(&mut self, word: u32, now: u64) -> Vec<u8>;
 }
 
 /// What hangs on each MSC's downstream channel.
@@ -413,6 +414,13 @@ pub const MSC_BASES: [u32; 2] = [0xF000_0800, 0xF000_0900];
 
 /// MSC register offsets.
 pub mod msc {
+    /// Fractional divider: the module clock out of the FPI clock.
+    pub const FDR: u32 = 0x0C;
+    /// Upstream status: frame type (UFT, bit 0), parity mode (PCTR, bit 1), baud rate
+    /// (URR, bits 4:2).
+    pub const USR: u32 = 0x10;
+    /// First upstream data register; 12-bit frames always land in it.
+    pub const UD0: u32 = 0x30;
     /// Downstream control (CP is bit 1).
     pub const DSC: u32 = 0x14;
     /// Downstream command.
@@ -422,7 +430,8 @@ pub mod msc {
     /// Interrupt set/clear (clears in bits 3:0, sets in bits 19:16; reads 0).
     pub const ISC: u32 = 0x48;
     /// Interrupt control: ECIE (bit 7) enables the command frame interrupt on the
-    /// service request output ECIP (bits 5:4).
+    /// service request output ECIP (bits 5:4); RDIE (bits 15:14) and RDIP (bits 13:12)
+    /// are the same for received data.
     pub const ICR: u32 = 0x40;
     /// Service request control of output SR0 (SR1 is at `SRC0 - 4`; SR2/SR3 only go to
     /// the DMA controller). `[CIT]` §18.3.6 (PDF p. 1319).
@@ -653,6 +662,8 @@ pub struct Regs {
     /// Per MSC module: when the command frame in flight ends and raises its interrupt
     /// (`ICR.ECIE`), if one is.
     msc_cmd_irq: [Option<u64>; 2],
+    /// Per MSC module: the upstream frames under way, with the cycle each one ends.
+    msc_up: [std::collections::VecDeque<(u64, u8)>; 2],
     /// Per STM comparator: the STM value of its next match.
     stm_match: [u64; 2],
     /// Earliest cycle at which a timed event (STM match) is due.
@@ -887,6 +898,7 @@ impl Regs {
                     .iter()
                     .flatten()
                     .copied()
+                    .chain(self.msc_up.iter().filter_map(|q| Some(q.front()?.0)))
                     .min()
                     .unwrap_or(u64::MAX),
             )
@@ -906,7 +918,48 @@ impl Regs {
                     self.set_srr(b + msc::SRC0 - 4 * sr, true);
                 }
             }
+            while self.msc_up[i].front().is_some_and(|f| self.now >= f.0) {
+                let (_, v) = self.msc_up[i].pop_front().expect("just seen");
+                self.msc_receive(b, v);
+            }
         }
+    }
+
+    /// An upstream frame with `data` has arrived at the MSC at `b`: `UD0` holds it, valid
+    /// (V, bit 16), with its parity bit received (P, bit 17) and computed (IPF, bit 21).
+    /// `[CIT]` §18.1.3 (PDF pp. 1267-1269). `ICR.RDIE` says whether that raises the
+    /// receive interrupt, on the output `ICR.RDIP` points to (SR0 or SR1; SR2/SR3 are DMA
+    /// requests, not modelled). `[CIT]` §18.2.7 (PDF p. 1295).
+    fn msc_receive(&mut self, b: u32, data: u8) {
+        let odd = u32::from(self.byte(b + msc::USR) >> 1 & 1);
+        let parity = (data.count_ones() & 1) ^ odd;
+        let ud = u32::from(data) | 1 << 16 | parity << 17 | parity << 21;
+        for (k, v) in ud.to_le_bytes().into_iter().enumerate() {
+            self.latch.insert(b + msc::UD0 + k as u32, v);
+        }
+        let icr = self.word_u32(b + msc::ICR);
+        let raise = match icr >> 14 & 3 {
+            1 => true,
+            2 => data != 0,
+            _ => false, // off, or only for UD3
+        };
+        if raise {
+            *self.latch.slot(b + msc::ISR) |= 8;
+            let sr = icr >> 12 & 3;
+            if sr < 2 {
+                self.set_srr(b + msc::SRC0 - 4 * sr, true);
+            }
+        }
+    }
+
+    /// How many CPU cycles an upstream frame of 12 bits takes on the MSC at `b`, or `None`
+    /// with its receiver off (`USR.URR` = 0). `[CIT]` §18.1.3.4 (PDF p. 1270): a bit is
+    /// 4, 8 ... 256 module clocks; the module clock is the FPI clock (half the CPU's)
+    /// divided by 1024 - `FDR.STEP` in normal mode.
+    fn msc_up_frame(&self, b: u32) -> Option<u64> {
+        let urr = self.byte(b + msc::USR) >> 2 & 7;
+        let step = u64::from(self.word_u32(b + msc::FDR) & 0x3ff);
+        (urr != 0).then(|| 12 * (2 << urr) * (1024 - step) * 2)
     }
 
     /// A compare match on comparator `i`: set CMPxIR and, if CMPxEN, raise the node chosen
@@ -1100,8 +1153,25 @@ impl Regs {
                 // word write over low byte first; the firmware writes words).
                 self.latch.insert(a, value);
                 let w = self.word_u32(b + msc::DC);
-                for d in &mut self.msc_ports.0[i] {
-                    d.command(w);
+                let now = self.now;
+                let answer: Vec<u8> = self.msc_ports.0[i]
+                    .iter_mut()
+                    .flat_map(|d| d.command(w, now))
+                    .collect();
+                if let Some(frame) = self.msc_up_frame(b) {
+                    let mut t = now + self.timing.msc_frame;
+                    for v in answer {
+                        t += frame;
+                        self.msc_up[i].push_back((t, v));
+                    }
+                    self.update_next_event();
+                }
+                return true;
+            }
+            if (b + msc::UD0..b + msc::UD0 + 16).contains(&a) {
+                // Read-only but for C (bit 18), which clears V.
+                if a & 3 == 2 && value & 4 != 0 {
+                    *self.latch.slot(a) &= !1;
                 }
                 return true;
             }
@@ -1284,8 +1354,13 @@ mod tests {
     fn msc_command_frame_reaches_the_device_and_raises_its_interrupt() {
         struct Rec(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
         impl MscDevice for Rec {
-            fn command(&mut self, word: u32) {
+            fn command(&mut self, word: u32, _now: u64) -> Vec<u8> {
                 self.0.lock().unwrap().push(word);
+                if word == 0x93 {
+                    vec![0x5A, 0x01]
+                } else {
+                    Vec::new()
+                }
             }
         }
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1310,6 +1385,26 @@ mod tests {
         r.now += r.timing.msc_frame;
         r.tick();
         assert_ne!(r.read(src0 - 4 + 1) & 0x20, 0, "SR1 raised");
+
+        // An answer: a frame of 12 bits of 8 module clocks each, the clock a third of FPI's.
+        let ud = |r: &Regs| u32::from_le_bytes([0, 1, 2, 3].map(|k| r.read(b + msc::UD0 + k)));
+        put(&mut r, b + msc::FDR, 0x43FD);
+        put(&mut r, b + msc::USR, 0x0A);
+        put(&mut r, b + msc::ICR, 0x5000); // RDIE = any data, RDIP = SR1
+        put(&mut r, src0 - 4, 0x4000); // clear its request
+        put(&mut r, b + msc::DC, 0x93);
+        r.now += r.timing.msc_frame + 575;
+        r.tick();
+        assert_eq!(ud(&r) >> 16 & 1, 0, "not before its last stop bit");
+        r.now += 1;
+        r.tick();
+        assert_eq!(ud(&r), 0x23_005A, "valid, odd parity over four ones");
+        assert_ne!(r.read(src0 - 4 + 1) & 0x20, 0, "SR1 raised");
+        put(&mut r, b + msc::UD0, 1 << 18);
+        assert_eq!(ud(&r) >> 16 & 1, 0, "C clears V");
+        r.now += 576;
+        r.tick();
+        assert_eq!(ud(&r), 0x01_0001, "the second byte");
     }
 
     #[test]

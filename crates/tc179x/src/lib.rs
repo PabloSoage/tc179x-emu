@@ -91,7 +91,7 @@ pub fn cli() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
@@ -271,6 +271,8 @@ pub(crate) struct Opts {
     echoes: Vec<tc1797::gpta_io::Echo>,
     /// `--pulse-train`: unit, input line, (high, low) µs per step.
     pulse_trains: Vec<PulseTrainOpt>,
+    /// `--stage-key`: MSC module, and the actuator that answers on its output there.
+    stage_keys: Vec<(usize, board::mscstage::GroundKey)>,
     /// Injector outputs (unit, LTC; active low) driving the closed-loop engine model.
     engine: Vec<(usize, u8)>,
     /// The engine model's figures.
@@ -369,6 +371,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         wheel: None,
         echoes: Vec::new(),
         pulse_trains: Vec::new(),
+        stage_keys: Vec::new(),
         engine: Vec::new(),
         engine_params: engine::Params::default(),
         vehicle: None,
@@ -736,6 +739,10 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                     .ok_or("--pulse-train needs U.IN@HIGH_US:LOW_US,...")?;
                 o.pulse_trains.push(parse_pulse_train(v)?);
             }
+            "--stage-key" => {
+                let v = it.next().ok_or("--stage-key needs M.OUT@LOW_MS:HIGH_MS")?;
+                o.stage_keys.push(parse_stage_key(v)?);
+            }
             "--cam-invert" => o.cam_invert = true,
             "--cam-toggle" => o.cam_toggle = true,
             "--cam-low" => {
@@ -1032,10 +1039,21 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         if o.mm {
             ic.wda = Some(wda.clone());
         }
-        // The function computer's own shut-off path: a register of the chip on MSC0.
-        let stage = board::mscstage::MscStage::new();
-        ic.stage_cut = Some(stage.cut.clone());
-        m.attach_msc(0, Box::new(stage));
+        // The two output-stage chips; a register of the one on MSC0 is the function
+        // computer's own shut-off path.
+        for module in 0..2 {
+            let mut stage = board::mscstage::MscStage::new();
+            stage.keys = o
+                .stage_keys
+                .iter()
+                .filter(|k| k.0 == module)
+                .map(|k| k.1)
+                .collect();
+            if module == 0 {
+                ic.stage_cut = Some(stage.cut.clone());
+            }
+            m.attach_msc(module, Box::new(stage));
+        }
         m.attach_ssc(0, Box::new(ic));
     }
     for (asc, v) in &o.lin {
@@ -2876,6 +2894,30 @@ fn parse_adc_crank(v: &str) -> Result<tc1797::adc::CrankInput, String> {
 
 /// A `--pulse-train`: GPTA unit, input line, (high, low) µs per step.
 type PulseTrainOpt = (usize, u8, Vec<(f64, f64)>);
+
+/// `M.OUT@LOW_MS:HIGH_MS`: on output `OUT` of the output-stage chip on MSC module `M`, an
+/// actuator that keys its line to ground, over and over.
+fn parse_stage_key(v: &str) -> Result<(usize, board::mscstage::GroundKey), String> {
+    let parse = || {
+        let (at, times) = v.split_once('@')?;
+        let (module, output) = at.split_once('.')?;
+        let (module, output): (usize, u8) = (module.parse().ok()?, output.parse().ok()?);
+        let (low, high) = times.split_once(':')?;
+        let cycles = |ms: &str| {
+            let ms: f64 = ms.parse().ok()?;
+            (ms > 0.0).then_some((ms * F_CPU / 1000.0) as u64)
+        };
+        let key = board::mscstage::GroundKey {
+            output,
+            low: cycles(low)?,
+            high: cycles(high)?,
+        };
+        (module < 2 && output < board::mscstage::OUTPUTS).then_some((module, key))
+    };
+    parse().ok_or_else(|| {
+        format!("--stage-key {v:?}: expected M.OUT@LOW_MS:HIGH_MS (M 0 or 1, OUT 0-17)")
+    })
+}
 
 /// `U.IN@HIGH_US:LOW_US,...`: a repeating pulse train on GPTA unit `U`, input line `IN`.
 fn parse_pulse_train(v: &str) -> Result<PulseTrainOpt, String> {
