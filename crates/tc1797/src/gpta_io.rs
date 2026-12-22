@@ -313,6 +313,8 @@ pub struct Wheel {
     /// Toggle mode: the cam signal changes level at every listed angle (both edges
     /// count) instead of a low pulse at each.
     pub cam_toggle: bool,
+    /// Cycle at which the wheel starts to turn (ignition on, engine still, until then).
+    pub start: u64,
     /// Half-tooth position (0 .. 2·teeth·2 over 720°) and when the next edge is due.
     pos: u32,
     next: u64,
@@ -339,6 +341,7 @@ impl Wheel {
             cam_low: 20.0,
             cam_invert: false,
             cam_toggle: false,
+            start: 0,
             pos: 0,
             next: 0,
             t0: 0,
@@ -1288,9 +1291,10 @@ impl Regs {
     pub fn set_wheel(&mut self, w: Option<Wheel>) {
         let now = self.now;
         self.gpta.wheel = w.map(|mut w| {
-            w.next = now + w.step();
-            w.t0 = now;
-            w.cam_next = w.next_cam_edge(now);
+            let from = now.max(w.start);
+            w.next = from + w.step();
+            w.t0 = from;
+            w.cam_next = w.next_cam_edge(from);
             w
         });
         if let Some(w) = self.gpta.wheel {
@@ -1494,6 +1498,21 @@ mod tests {
             "{} vs {expect}",
             w.cam_next
         );
+    }
+
+    #[test]
+    fn a_wheel_with_a_start_stands_still_until_then() {
+        let mut r = Regs::default();
+        let mut w = Wheel::new((0, 8), Some((0, 2)), 1000.0);
+        w.start = 5_000_000;
+        r.set_wheel(Some(w));
+        r.now = 4_999_999;
+        r.gpta_io_tick();
+        assert_eq!(r.gpta.wheel.unwrap().pos, 0);
+        assert_eq!(r.gpta.wheel.unwrap().next, 5_090_000);
+        r.now = 5_090_000;
+        r.gpta_io_tick();
+        assert_eq!(r.gpta.wheel.unwrap().pos, 1);
     }
 
     /// With pulse-mode teeth and the speed changing all the time (an engine model at the

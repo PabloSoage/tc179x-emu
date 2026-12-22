@@ -483,6 +483,11 @@ impl Engine {
         m3s * rho * (1.0 - self.egr_share()) * throttle * 3600.0
     }
 
+    /// Turn the crankshaft at `rpm` from now on (the starter, or 0 to hold it still).
+    pub fn turn_at(&mut self, rpm: f64) {
+        self.omega = rpm_to_omega(rpm);
+    }
+
     /// Speed, rpm.
     #[must_use]
     pub fn rpm(&self) -> f64 {

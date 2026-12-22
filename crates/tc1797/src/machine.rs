@@ -550,6 +550,12 @@ impl Machine {
         self.regs.set_pulse_train(u, line, steps_us);
     }
 
+    /// The wheel generator, if one is attached.
+    #[must_use]
+    pub fn wheel(&self) -> Option<crate::gpta_io::Wheel> {
+        self.regs.gpta.wheel
+    }
+
     /// Change the wheel generator's speed, from its next crank edge on.
     pub fn set_rpm(&mut self, rpm: f64) {
         self.regs.set_rpm(rpm);

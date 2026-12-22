@@ -90,7 +90,7 @@ pub fn cli() -> ExitCode {
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
-              [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle]]
+              [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle] [--crank-at CYCLE]]
               [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
@@ -291,6 +291,8 @@ pub(crate) struct Opts {
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
+    /// Cycle at which the engine starts to turn (0: from the reset).
+    crank_at: u64,
     cam_low: Option<f64>,
 }
 
@@ -381,6 +383,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
+        crank_at: 0,
         cam_low: None,
     };
     let mut it = args.iter();
@@ -745,6 +748,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--cam-invert" => o.cam_invert = true,
             "--cam-toggle" => o.cam_toggle = true,
+            "--crank-at" => {
+                let v = it
+                    .next()
+                    .ok_or("--crank-at needs CYCLE (180 000 000 = 1 s)")?;
+                o.crank_at = v.parse().map_err(|e| format!("--crank-at {v:?}: {e}"))?;
+            }
             "--cam-low" => {
                 let v = it.next().ok_or("--cam-low needs DEG")?;
                 o.cam_low = Some(v.parse().map_err(|e| format!("--cam-low: {e}"))?);
@@ -1007,6 +1016,9 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         if let Some(l) = o.cam_low {
             w.cam_low = l;
         }
+    }
+    if let Some(w) = &mut wheel {
+        w.start = o.crank_at;
     }
     m.set_wheel(wheel);
     for (u, line, steps) in &o.pulse_trains {
@@ -1294,6 +1306,13 @@ pub(crate) fn step_engine(
     valves: &[(String, [usize; 2])],
     actuators: &[EngineActuator],
 ) {
+    // Ignition on, engine still (`--crank-at`): it turns at the wheel's speed from there.
+    let turning = m.wheel().is_none_or(|w| m.cycles() >= w.start);
+    if !turning {
+        e.turn_at(0.0);
+    } else if let Some(w) = m.wheel().filter(|w| *at < w.start) {
+        e.turn_at(w.rpm);
+    }
     for a in actuators {
         if let Some(v) = a.read(m) {
             e.set_actuator(&a.name, v);
@@ -1325,7 +1344,9 @@ pub(crate) fn step_engine(
         e.run((now - *at) as f64 / F_CPU);
         *at = now;
     }
-    m.set_rpm(e.rpm());
+    if turning {
+        m.set_rpm(e.rpm());
+    }
     for s in sensors {
         if let Some(x) = e.quantity(&s.quantity) {
             if s.freq {
