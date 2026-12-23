@@ -21,6 +21,13 @@
 //! T_j = (RESULT − 619) / 2.28 `[CIT]` TC1797 Data Sheet V1.1, p. 146. `DTSCON.START`
 //! (bit 1) is write-only.
 //!
+//! Software reset: a 1 written to bit 1 of `SWRSTCON` (SCU + 60H) asks for one, which
+//! [`crate::Machine::set_sw_reset`] has served; `RSTSTAT` (50H) then tells what caused the
+//! last reset. `[SUP]`: not checked against the manual but read off an MEVD17.2. Its start
+//! block writes 2 to `SWRSTCON` and jumps to itself (`0x8001_8EA4`); after a reset it looks
+//! at `RSTSTAT` (`0x8001_8952`), and takes bit 16 for a power-on, clearing the reason it had
+//! kept in RAM, and bit 4 for its own request, checking that reason.
+//!
 //! The Bosch boot block of the EDC17 sets up the PLL and reads the die temperature, waiting
 //! on these bits, before it hands over to the application (bitácora 2026-12-16).
 
@@ -34,6 +41,10 @@ pub const PLLSTAT: u32 = 0xF000_0514;
 pub const PLLCON0: u32 = 0xF000_0518;
 /// `SCU_PLLCON1`.
 pub const PLLCON1: u32 = 0xF000_051C;
+/// `SCU_RSTSTAT`.
+pub const RSTSTAT: u32 = 0xF000_0550;
+/// `SCU_SWRSTCON`.
+pub const SWRSTCON: u32 = 0xF000_0560;
 
 /// `SCU_DTSSTAT`.
 pub const DTSSTAT: u32 = 0xF000_05E0;
@@ -46,6 +57,12 @@ const OSC_VALID: u32 = 1 << 1 | 1 << 8;
 const OSCRES: u32 = 1 << 2;
 /// `PLLCON0` write-only bits: `SETFINDIS` (4), `CLRFINDIS` (5), `RESLD` (18).
 const PLLCON0_WO: u32 = 1 << 4 | 1 << 5 | 1 << 18;
+/// The bit of `SWRSTCON` that asks for a reset.
+const SWRSTREQ: u8 = 1 << 1;
+/// `RSTSTAT` after a software reset.
+pub(crate) const CAUSE_SOFTWARE: u32 = 1 << 4;
+/// `RSTSTAT` after a power-on.
+pub(crate) const CAUSE_POWER_ON: u32 = 1 << 16;
 
 impl Regs {
     /// Put the reset values of the modelled SCU registers in the latch.
@@ -66,8 +83,15 @@ impl Regs {
         self.die_temp_c = 40.0;
     }
 
+    /// Put `cause` in `RSTSTAT`.
+    pub(crate) fn set_reset_cause(&mut self, cause: u32) {
+        for (k, b) in cause.to_le_bytes().into_iter().enumerate() {
+            self.latch.insert(RSTSTAT + k as u32, b);
+        }
+    }
+
     pub(crate) fn is_scu(a: u32) -> bool {
-        (OSCCON..PLLCON0 + 4).contains(&a) || (DTSSTAT..DTSCON + 4).contains(&a)
+        (OSCCON..PLLCON0 + 4).contains(&a) || (DTSSTAT..DTSCON + 4).contains(&a) || a == SWRSTCON
     }
 
     /// `DTSSTAT.RESULT` for [`Regs::die_temp_c`].
@@ -125,6 +149,10 @@ impl Regs {
             _ if a == OSCCON => {
                 self.latch.insert(a, value & !(OSCRES as u8));
                 true
+            }
+            _ if a == SWRSTCON => {
+                self.swrst_req |= value & SWRSTREQ != 0;
+                false
             }
             _ => false,
         }

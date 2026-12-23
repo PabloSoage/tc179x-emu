@@ -108,6 +108,14 @@ pub fn locate_cmd(addr: u32) -> Option<(usize, usize)> {
 }
 
 impl DataFlash {
+    /// A chip reset: the contents (and the report counters) stay, the command state goes.
+    pub(crate) fn chip_reset(&mut self) {
+        self.seq.clear();
+        self.page = None;
+        self.flags = 0;
+        self.busy_until = [0; 2];
+    }
+
     /// Read byte `addr`.
     #[must_use]
     pub fn read(&self, bank: usize, off: usize) -> u8 {

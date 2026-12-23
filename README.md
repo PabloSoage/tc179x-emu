@@ -141,7 +141,7 @@ cargo run --release -p tc179x -- uds --flash your.hex --steps 200000000 --req "1
 itself or to unmapped memory), the registers, the last program counters, and every
 peripheral address the firmware touched. Options: `--profile` (hottest code blocks),
 `--break ADDR`, `--watch ADDR`, `--stop-leaving-flash`, `--erase START..END`,
-`--dump START..END FILE`, `--run-traps`, `--entry ADDR`, `--no-ssw`; inputs: `--adc`,
+`--dump START..END FILE`, `--run-traps`, `--entry ADDR`, `--no-ssw`, `--sw-reset ENTRY[@LIMIT]` (perform the software resets the firmware asks for: it starts again at ENTRY, its RAM kept); inputs: `--adc`,
 `--wheel`/`--cam-edges` (crank and cam), `--crank-at CYCLE` (ignition on, the engine still until then), `--echo`/`--echo-pulse`, `--pulse-train U.IN@HIGH_US:LOW_US,...` (a repeating pulse train on an input line), `--stage-key M.OUT@LOW_MS:HIGH_MS` (an actuator that keys its output line to ground), `--can-rx`,
 `--hold`, `--pin`, `--dflash`, `--chipid`, `--lin`; tracing: `--access-trace`,
 `--pc-list`, `--census`, `--probe`; speed: `--no-jit`, `--aot`; the engine: `--engine`, `--engine-param`, `--engine-sensor`, `--engine-freq`,

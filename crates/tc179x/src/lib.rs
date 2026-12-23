@@ -87,7 +87,7 @@ pub fn cli() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile] [--pc-list FILE]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR[@SKIP]] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
-              [--chipid VALUE]
+              [--chipid VALUE] [--sw-reset ENTRY[@LIMIT]]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--access-trace FROM:FILE] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
@@ -249,6 +249,8 @@ pub(crate) struct Opts {
     /// Data flash image to start from (a real ECU's read, or a previous run's).
     dflash_in: Option<String>,
     chipid: Option<u32>,
+    /// Perform software resets: where the core starts again, and how many at most.
+    sw_reset: Option<(u32, usize)>,
     /// Where to write the data flash at the end of the run.
     dflash_out: Option<String>,
     /// Constant-reply slaves: (module, slave select or any, word).
@@ -360,6 +362,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         t15_off_at: None,
         dflash_in: None,
         chipid: None,
+        sw_reset: None,
         dflash_out: None,
         ssc_reply: Vec::new(),
         watch: None,
@@ -511,6 +514,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                 o.mm = true;
             }
             "--chipid" => o.chipid = Some(parse_u32(it.next().ok_or("--chipid needs a value")?)?),
+            "--sw-reset" => {
+                let v = it.next().ok_or("--sw-reset needs ENTRY[@LIMIT]")?;
+                let (e, n) = v.split_once('@').unwrap_or((v, "8"));
+                let n = n.parse().map_err(|e| format!("--sw-reset {v:?}: {e}"))?;
+                o.sw_reset = Some((parse_u32(e)?, n));
+            }
             "--dflash" => o.dflash_in = Some(it.next().ok_or("--dflash needs FILE")?.clone()),
             "--dflash-out" => {
                 o.dflash_out = Some(it.next().ok_or("--dflash-out needs FILE")?.clone());
@@ -1155,6 +1164,9 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     m.ssc_trace_from(o.ssc_trace_from);
     m.use_jit = !o.no_jit && o.probe.is_none();
     m.set_chipid(o.chipid);
+    if let Some((entry, limit)) = o.sw_reset {
+        m.set_sw_reset(entry, limit);
+    }
     if let Some(f) = &o.dflash_in {
         let bytes = std::fs::read(f).map_err(|e| format!("--dflash {f}: {e}"))?;
         m.load_dflash(&bytes);
@@ -1892,6 +1904,26 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!(
                 "    ra {ra:#010x} d4 {d4:#010x} ({d4:>5}) x{n:<6} first @{}: d5 {:#x} d6 {:#x} d7 {:#x} a4 {:#010x} a5 {:#010x}",
                 h.cycle, h.d[1], h.d[2], h.d[3], h.a4, h.a5
+            );
+        }
+    }
+    if let Some(r) = &m.sw_reset {
+        println!(
+            "  software resets: {}{}",
+            r.log.len(),
+            if r.log.len() == r.limit {
+                " (the limit: later requests are ignored)"
+            } else {
+                ""
+            }
+        );
+        for h in &r.log {
+            println!(
+                "    {:.3} ms (cycle {}): pc {:#010x}, return address {:#010x}",
+                h.cycle as f64 / F_CPU * 1e3,
+                h.cycle,
+                h.pc,
+                h.ra
             );
         }
     }

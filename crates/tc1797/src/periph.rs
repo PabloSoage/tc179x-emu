@@ -707,9 +707,61 @@ pub struct Regs {
     pub(crate) pll_findis: bool,
     /// Die temperature the sensor reports, in °C (see [`crate::scu`]).
     pub die_temp_c: f64,
+    /// The software asked for a reset (`SCU_SWRSTCON`, see [`crate::scu`]).
+    pub(crate) swrst_req: bool,
 }
 
 impl Regs {
+    /// A software reset at the present cycle, as far as the peripherals go: every register
+    /// and all state start again, but for what is outside the chip (the devices, the levels
+    /// the board drives), the data flash contents, the timing figures, and the traces and
+    /// counts for the report. `[SUP]`: the STM counts on with [`Regs::now`] (the MEVD17.2
+    /// sets bit 0 of `0xF000_055C` at start-up, taken to ask for that); the kind of reset
+    /// the SCU is set to is not looked at; the chips on the board do not see the reset.
+    pub(crate) fn chip_reset(&mut self) {
+        self.adc.chip_reset();
+        for line in &mut self.asc {
+            line.chip_reset();
+        }
+        self.can.chip_reset();
+        self.dflash.chip_reset();
+        self.gpta_chip_reset();
+        for mli in &mut self.mlis {
+            mli.chip_reset();
+        }
+        self.wdt.chip_reset(self.now);
+        let old = std::mem::take(self);
+        *self = Self {
+            now: old.now,
+            timing: old.timing,
+            chipid: old.chipid,
+            adc: old.adc,
+            asc: old.asc,
+            asc_ports: old.asc_ports,
+            can: old.can,
+            dflash: old.dflash,
+            dma: crate::dma::Dma {
+                transfers: old.dma.transfers,
+                ..Default::default()
+            },
+            gpta: old.gpta,
+            mlis: old.mlis,
+            msc_ports: old.msc_ports,
+            pin_ext: old.pin_ext,
+            pin_devices: old.pin_devices,
+            ssc_ports: old.ssc_ports,
+            ssc_frames: old.ssc_frames,
+            ssc_trace_from: old.ssc_trace_from,
+            ssc_count: old.ssc_count,
+            wdt: old.wdt,
+            ..Self::default()
+        };
+        self.port_reset();
+        self.scu_reset();
+        self.die_temp_c = old.die_temp_c;
+        self.set_reset_cause(crate::scu::CAUSE_SOFTWARE);
+    }
+
     /// Set or clear SRR (bit 13) of the node at `src`.
     pub fn set_srr(&mut self, src: u32, on: bool) {
         self.arb_fresh = false;

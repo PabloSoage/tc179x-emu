@@ -101,6 +101,15 @@ pub struct AscLine {
 /// Bytes kept in [`AscLine::trace`].
 pub const ASC_TRACE: usize = 256;
 
+impl AscLine {
+    /// A chip reset: what is on the line is lost; the counts and the trace stay.
+    pub(crate) fn chip_reset(&mut self) {
+        self.buffered = None;
+        self.shifting = None;
+        self.incoming.clear();
+    }
+}
+
 impl Regs {
     /// Is `a` inside an ASC module?
     #[must_use]

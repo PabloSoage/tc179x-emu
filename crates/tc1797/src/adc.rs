@@ -244,6 +244,18 @@ pub struct Adc {
 }
 
 impl Adc {
+    /// A chip reset: only the inputs and the conversion counts stay.
+    pub(crate) fn chip_reset(&mut self) {
+        for k in &mut self.kernels {
+            *k = Kernel {
+                input: k.input,
+                conversions: k.conversions,
+                ..Kernel::default()
+            };
+        }
+        self.due = 0;
+    }
+
     /// Set the voltage on `kernel`'s channel `ch`.
     pub fn set_input(&mut self, kernel: usize, ch: usize, volts: f64) {
         let code = (volts / VAREF * 4095.0).round().clamp(0.0, 4095.0);

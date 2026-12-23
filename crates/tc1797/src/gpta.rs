@@ -728,6 +728,36 @@ impl Regs {
         if u == 2 { 0 } else { u }
     }
 
+    /// The GPTA's part of a chip reset: the cells and the input side start again. What the
+    /// board has on the units stays, and sees the outputs drop. `[SUP]`: the input lines
+    /// keep their level until something drives them; a pulse a probe was timing is lost.
+    pub(crate) fn gpta_chip_reset(&mut self) {
+        for u in 0..3 {
+            for k in 0..CELLS {
+                if self.gpta.units[u].ltc_out(k) {
+                    self.echo_output(u, k, false);
+                    self.meter_output(u, k, false);
+                }
+            }
+        }
+        let g = &mut self.gpta;
+        for (u, new) in g.units.iter_mut().zip(Gpta::default().units) {
+            let old = std::mem::replace(u, new);
+            u.events = old.events;
+            u.rises = old.rises;
+            u.io.inputs = old.io.inputs;
+            u.io.captures = old.io.captures;
+            u.io.compares = old.io.compares;
+        }
+        for p in &mut g.probes {
+            *p = crate::gpta_io::Probe::new(p.from, p.active_low);
+        }
+        g.pending.clear();
+        g.pin_map = None;
+        g.gtc_ltc_map = None;
+        g.due = 0;
+    }
+
     /// Run every timer chain up to [`Regs::now`].
     pub(crate) fn gpta_tick(&mut self) {
         if self.now < self.gpta.due {
@@ -1084,6 +1114,40 @@ mod tests {
         w32(&mut r, b + LTC_CTR + 8, 0x8d31); // LTC01 compare, toggle
         w32(&mut r, b + LTC_CTR + 12, 0x270e);
         r
+    }
+
+    /// Across a chip reset a square wave keeps its edges, an echo follows its output down
+    /// and the input trace goes on, while the cells start again.
+    #[test]
+    fn a_chip_reset_leaves_the_board_as_it_is() {
+        use crate::gpta_io::Echo;
+        let mut r = setup();
+        r.gpta.in_trace_cap = 16;
+        r.gpta.in_trace_only = vec![(0, 9), (0, 12)];
+        r.set_tone(0, 9, 180.0e6 / 2_000.0); // an edge every 1000 cycles
+        r.gpta.units[0].ltc[2].out = true;
+        r.add_echo(Echo::follow((0, 2), (0, 12), false, 1.0, 1.0));
+        r.now = 1_500;
+        r.tick();
+        r.chip_reset();
+        assert!(!r.gpta.units[0].ltc_out(2));
+        assert_eq!(r.gpta.units[0].mra[0], 0);
+        assert!(r.gpta_input_level(0, 9), "the line keeps its level");
+        for now in [1_680, 2_000, 3_000] {
+            r.now = now;
+            r.tick();
+        }
+        let seen: Vec<_> = r.gpta.in_trace.iter().map(|e| (e.0, e.2, e.3)).collect();
+        assert_eq!(
+            seen,
+            [
+                (0, 12, true),
+                (1_500, 9, true),
+                (1_680, 12, false),
+                (2_000, 9, false),
+                (3_000, 9, true)
+            ]
+        );
     }
 
     #[test]

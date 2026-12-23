@@ -30,6 +30,7 @@ pub mod wdt;
 
 pub use machine::{
     ACCESS_TRACE_MAX, ACCESS_TRACE_PER_PC, Access, AccessTrace, AotEngine, AotRunResult,
-    CallerTrace, ERASED, Machine, PCP_PC_TAG, ProbeHit, Quiet, QuietEnd, WatchHit,
+    CallerTrace, ERASED, Machine, PCP_PC_TAG, ProbeHit, Quiet, QuietEnd, SwReset, SwResetHit,
+    WatchHit,
 };
 pub use map::Region;

@@ -213,6 +213,30 @@ pub struct Machine {
     pub aot: Option<Box<dyn AotEngine>>,
     /// True while `self.aot` is temporarily taken out for execution.
     aot_active: bool,
+    /// Software resets, when they are modelled ([`Machine::set_sw_reset`]).
+    pub sw_reset: Option<SwReset>,
+}
+
+/// The software resets of a run ([`Machine::set_sw_reset`]).
+#[derive(Clone, Debug)]
+pub struct SwReset {
+    /// Where the core starts again.
+    pub entry: u32,
+    /// How many are performed.
+    pub limit: usize,
+    /// Those performed so far.
+    pub log: Vec<SwResetHit>,
+}
+
+/// One software reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwResetHit {
+    /// CPU cycle.
+    pub cycle: u64,
+    /// The instruction that asked for it.
+    pub pc: u32,
+    /// The return address then (A11).
+    pub ra: u32,
 }
 
 /// Result of running the AOT engine for a slice of quiet TriCore steps.
@@ -375,6 +399,7 @@ impl Machine {
             jit_dirty_ranges: Vec::new(),
             aot: None,
             aot_active: false,
+            sw_reset: None,
         };
         m.regs.port_reset();
         m.regs.scu_reset();
@@ -856,6 +881,42 @@ impl Machine {
         self.regs.chipid = value;
     }
 
+    /// Perform the software resets the firmware asks for ([`crate::scu`]), up to `limit` of
+    /// them: the core starts again at `entry` and the peripherals from their reset state.
+    /// Past the limit, or without this call, the request does nothing. `[SUP]`: every RAM
+    /// keeps its contents (the MEVD17.2 leaves the reason for its restart in one and reads
+    /// it back), and `entry` stands in for the boot ROM's way back into the firmware.
+    pub fn set_sw_reset(&mut self, entry: u32, limit: usize) {
+        self.regs.set_reset_cause(crate::scu::CAUSE_POWER_ON);
+        self.sw_reset = Some(SwReset {
+            entry,
+            limit,
+            log: Vec::new(),
+        });
+    }
+
+    /// Serve a software reset request ([`Machine::set_sw_reset`]).
+    #[inline(never)]
+    fn serve_sw_reset(&mut self, cpu: &mut Cpu) {
+        self.regs.swrst_req = false;
+        let Some(r) = self.sw_reset.as_mut().filter(|r| r.log.len() < r.limit) else {
+            return;
+        };
+        r.log.push(SwResetHit {
+            cycle: self.regs.now,
+            pc: self.cur_pc,
+            ra: cpu.a[11],
+        });
+        *cpu = Cpu::reset(r.entry);
+        self.regs.chip_reset();
+        *self.pcp = pcp::Pcp {
+            executed: self.pcp.executed,
+            ..Default::default()
+        };
+        self.pcp_stall = 0;
+        self.since_enable = u8::MAX;
+    }
+
     /// Load the data flash (both banks) from `bytes`, as a real ECU's read gives it; a
     /// shorter image fills the start.
     pub fn load_dflash(&mut self, bytes: &[u8]) {
@@ -906,6 +967,9 @@ impl Machine {
         let stand_in = self.spare.take().unwrap_or_default();
         let mut cpu = std::mem::replace(&mut self.cpu, stand_in);
         let r = self.step_with(&mut cpu);
+        if self.regs.swrst_req {
+            self.serve_sw_reset(&mut cpu);
+        }
         self.spare = Some(std::mem::replace(&mut self.cpu, cpu));
         r
     }
@@ -1003,6 +1067,11 @@ impl Machine {
         let mut cpu = std::mem::replace(&mut self.cpu, stand_in);
         let mut steps = 0;
         let end = 'run: loop {
+            // Asked for by the last instruction run: the lanes below end after any write to
+            // a peripheral.
+            if self.regs.swrst_req {
+                self.serve_sw_reset(&mut cpu);
+            }
             if steps >= max {
                 break QuietEnd::Budget;
             }
@@ -1802,6 +1871,56 @@ mod tests {
         // DMU SRAM is mirrored too.
         m.write32(0xAFE8_0000, 7);
         assert_eq!(m.read32(0x8FE8_0000), 7);
+    }
+
+    /// A software reset starts the core again at the given entry with the RAM kept, the
+    /// peripherals reset and the cause in `RSTSTAT`, whichever lane made the request. Past
+    /// the limit, or without the option, the request does nothing.
+    #[test]
+    fn a_software_reset_restarts_the_core_and_keeps_the_ram() {
+        // mov d15,#2; st.w 0xF0000560,d15 (SWRSTCON); j to itself
+        let code = [0x82, 0x2F, 0xA5, 0xFF, 0x60, 0x50, 0x3C, 0x00];
+        let start = |limit: usize| {
+            let mut m = Machine::new(&code, 0x8000_0000);
+            if limit > 0 {
+                m.set_sw_reset(0xA000_0000, limit);
+                assert_eq!(m.read32(crate::scu::RSTSTAT), 1 << 16, "power-on");
+            }
+            m.cpu.a[11] = 0x8000_1234;
+            m.write32(0xD000_0100, 0xCAFE_F00D);
+            m.write32(0xF000_0010, 0x1234_5678);
+            m
+        };
+        for jit in [false, true] {
+            let mut m = start(0);
+            m.use_jit = jit;
+            let q = m.run_n(100, &mut [0; 16], &mut 0);
+            assert!(matches!(q.end, QuietEnd::SelfLoop(0x8000_0006)), "{q:?}");
+            assert_eq!(q.steps, 3);
+            assert_eq!(m.read32(0xF000_0010), 0x1234_5678);
+
+            let mut m = start(2);
+            m.use_jit = jit;
+            let q = m.run_n(100, &mut [0; 16], &mut 0);
+            assert!(matches!(q.end, QuietEnd::SelfLoop(0xA000_0006)), "{q:?}");
+            assert_eq!(q.steps, 2 + 2 + 3, "two resets, then the limit");
+            let hit = |cycle, pc, ra| SwResetHit { cycle, pc, ra };
+            assert_eq!(
+                m.sw_reset.as_ref().unwrap().log,
+                [hit(2, 0x8000_0002, 0x8000_1234), hit(4, 0xA000_0002, 0)]
+            );
+            assert_eq!(m.read32(crate::scu::RSTSTAT), 1 << 4, "software");
+            assert_eq!(m.read32(0xD000_0100), 0xCAFE_F00D, "RAM kept");
+            assert_eq!(m.read32(0xF000_0010), 0, "peripherals reset");
+        }
+        let mut m = start(1);
+        m.step().unwrap();
+        m.step().unwrap();
+        assert_eq!(
+            (m.cpu.pc, m.cpu.d[15]),
+            (0xA000_0000, 0),
+            "single steps too"
+        );
     }
 
     /// The access trace counts each data access once, at its width and under the current
