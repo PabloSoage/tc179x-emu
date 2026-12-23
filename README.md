@@ -142,8 +142,8 @@ itself or to unmapped memory), the registers, the last program counters, and eve
 peripheral address the firmware touched. Options: `--profile` (hottest code blocks),
 `--break ADDR`, `--watch ADDR`, `--stop-leaving-flash`, `--erase START..END`,
 `--dump START..END FILE`, `--run-traps`, `--entry ADDR`, `--no-ssw`, `--sw-reset ENTRY[@LIMIT]` (perform the software resets the firmware asks for: it starts again at ENTRY, its RAM kept); inputs: `--adc`,
-`--wheel`/`--cam-edges` (crank and cam), `--crank-at CYCLE` (ignition on, the engine still until then), `--echo`/`--echo-pulse`, `--pulse-train U.IN@HIGH_US:LOW_US,...` (a repeating pulse train on an input line), `--stage-key M.OUT@LOW_MS:HIGH_MS` (an actuator that keys its output line to ground), `--can-rx`,
-`--hold`, `--pin`, `--dflash`, `--chipid`, `--lin`; tracing: `--access-trace`,
+`--wheel`/`--cam-edges` (crank and cam), `--crank-at CYCLE` (ignition on, the engine still until then), `--echo`/`--echo-pulse`, `--pulse-train U.IN@HIGH_US:LOW_US,...` (a repeating pulse train on an input line), `--stage-key M.OUT@LOW_MS:HIGH_MS` (an actuator that keys its output line to ground), `--msc-stages M:OCR,...` (output-stage chips that share an MSC, told apart by the chip select in the `OCR` value the firmware picks each with), `--can-rx`,
+`--hold`, `--pin`, `--dflash`, `--chipid`, `--lin`; tracing: `--access-trace`, `--msc-trace N[@CYCLE]` (MSC command frames and their answers),
 `--pc-list`, `--census`, `--probe`; speed: `--no-jit`, `--aot`; the engine: `--engine`, `--engine-param`, `--engine-sensor`, `--engine-freq`,
 `--engine-egr`, `--engine-actuator NAME=ADDR:TYPE*SCALE` (an actuator command the model reads from RAM, for outputs that leave as setpoints to an external power stage), `--vehicle KEY=VALUE` (gear 0–8 or `D`, `kmh`, `brake`, `grade`, `mass`…);
 `--at N:adc:K.CH=VOLTS`, `--at N:engine:KEY=VALUE` and `--at N:vehicle:KEY=VALUE` change an

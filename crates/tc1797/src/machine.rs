@@ -809,6 +809,17 @@ impl Machine {
         (&self.regs.ssc_frames, self.regs.ssc_count)
     }
 
+    /// Keep the first `n` MSC command frames from CPU cycle `from` on.
+    pub fn set_msc_trace(&mut self, n: usize, from: u64) {
+        self.regs.msc_trace = (n, from);
+    }
+
+    /// The MSC command frames kept ([`Machine::set_msc_trace`]).
+    #[must_use]
+    pub fn msc_frames(&self) -> &[crate::periph::MscFrame] {
+        &self.regs.msc_frames
+    }
+
     /// Hang a chip on general-purpose pins (a bit-banged bus).
     pub fn attach_pin_device(&mut self, dev: Box<dyn crate::ports::PinDevice>) {
         self.regs.pin_devices.0.push(dev);
