@@ -93,7 +93,7 @@ pub fn cli() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle] [--crank-at CYCLE]]
-              [--psic] [--msc-stages M:OCR,...] [--msc-trace N[@CYCLE]] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--msc-stages M:OCR,...] [--msc-trace N[@CYCLE]] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-ssc M[/SSOC]] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
@@ -235,8 +235,10 @@ pub(crate) struct Opts {
     msc_stages: Vec<(usize, u32)>,
     /// LIN slaves: ASC module and the `--lin` description.
     lin: Vec<(usize, String)>,
-    /// Attach the monitoring module model to SSC1.
+    /// Attach the monitoring module model.
     mm: bool,
+    /// Where it hangs: (SSC module, slave select).
+    mm_ssc: (usize, u16),
     /// Attach a CJ125 lambda-sensor interface: (SSC module, slave select).
     cj125: Option<(usize, u16)>,
     /// An LM74 thermometer on general-purpose pins: port, (clock, data, CS), °C.
@@ -361,6 +363,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         msc_stages: Vec::new(),
         lin: Vec::new(),
         mm: false,
+        mm_ssc: (1, MM_SELECT),
         cj125: None,
         lm74: None,
         mm_reply: Vec::new(),
@@ -582,6 +585,21 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                 o.mm = true;
             }
             "--mm" => o.mm = true,
+            "--mm-ssc" => {
+                let v = it.next().ok_or("--mm-ssc needs M[/SSOC], e.g. 0/0x4000")?;
+                let (m, ss) = match v.split_once('/') {
+                    Some((m, ss)) => (m, parse_u32(ss)?),
+                    None => (v.as_str(), u32::from(MM_SELECT)),
+                };
+                let m: usize = m
+                    .parse()
+                    .ok()
+                    .filter(|&m| m < 2)
+                    .ok_or("--mm-ssc: module 0 or 1")?;
+                let ss = u16::try_from(ss).map_err(|e| format!("--mm-ssc {v:?}: {e}"))?;
+                o.mm_ssc = (m, ss);
+                o.mm = true;
+            }
             "--mm-answers" => {
                 let f = it.next().ok_or("--mm-answers needs FILE or 16 words")?;
                 o.mm_answers = Some(read_answers(f)?);
@@ -1053,7 +1071,7 @@ fn read_answers(path: &str) -> Result<[u32; 16], String> {
 
 /// Slave select of the power-stage IC on SSC0 (`SSOC` as the firmware sets it for it).
 const PSIC_SELECT: u16 = 0x0100;
-/// Slave select of the monitoring module on SSC1.
+/// Slave select of the monitoring module, on SSC1 unless `--mm-ssc` says otherwise.
 const MM_SELECT: u16 = 0x4000;
 
 /// Build the machine the options describe; returns it with the image path and length.
@@ -1159,7 +1177,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         m.attach_asc(*asc, Box::new(board::lin::LinSlave::parse(v)?));
     }
     if o.mm {
-        let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
+        let mut mm = board::mm::MonitoringModule::new(o.mm_ssc.1);
         wda.store(mm.wda(), std::sync::atomic::Ordering::Relaxed);
         mm.wda_line = wda;
         mm.t15 = o.t15;
@@ -1171,7 +1189,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         if let Some(t) = o.mm_answers {
             mm.set_answers(t);
         }
-        m.attach_ssc(1, Box::new(mm));
+        m.attach_ssc(o.mm_ssc.0, Box::new(mm));
     }
     for &(p, n, l) in &o.pins {
         m.set_pin(p, n, Some(l));

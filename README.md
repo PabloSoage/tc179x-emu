@@ -111,6 +111,11 @@ is verifiable with nothing proprietary present.
 - **Where the image starts.** The TC1797 boot ROM jumps to the start of program flash,
   where an EDC17 keeps Bosch's own boot code; flash containers do not carry it, so the
   model stands in for its hand-over (`Machine::ssw_handoff`, `[SUP]`).
+- **Another ECU on the same chip.** An MEVD17.2 (petrol) image starts, performs the software
+  reset it asks for (`--sw-reset`), runs its tasks and sends CAN, with the output-stage and
+  monitoring chips where that board has them (`--msc-stages`, `--mm-ssc`). The bench gives it
+  a chip identification, a pin level and a few flash bytes its file leaves empty. It does not
+  pass its shut-off path test, where it asks chips that are not modelled, and resets on it.
 - **Checks.** Unit tests cover the core (length rule, addressing, CALL/RET and context
   traps, flags, division, multiply-accumulate, packed lanes, DSP multiplies, circular and
   bit-reverse addressing, FPU), the MCU (latch and mirrors, interrupt delivery from an STM
@@ -143,7 +148,7 @@ peripheral address the firmware touched. Options: `--profile` (hottest code bloc
 `--break ADDR`, `--watch ADDR`, `--stop-leaving-flash`, `--erase START..END`,
 `--dump START..END FILE`, `--run-traps`, `--entry ADDR`, `--no-ssw`, `--sw-reset ENTRY[@LIMIT]` (perform the software resets the firmware asks for: it starts again at ENTRY, its RAM kept); inputs: `--adc`,
 `--wheel`/`--cam-edges` (crank and cam), `--crank-at CYCLE` (ignition on, the engine still until then), `--echo`/`--echo-pulse`, `--pulse-train U.IN@HIGH_US:LOW_US,...` (a repeating pulse train on an input line), `--stage-key M.OUT@LOW_MS:HIGH_MS` (an actuator that keys its output line to ground), `--msc-stages M:OCR,...` (output-stage chips that share an MSC, told apart by the chip select in the `OCR` value the firmware picks each with), `--can-rx`,
-`--hold`, `--pin`, `--dflash`, `--chipid`, `--lin`; tracing: `--access-trace`, `--msc-trace N[@CYCLE]` (MSC command frames and their answers),
+`--mm-ssc M[/SSOC]` (the SSC module and slave select of the monitoring chip, SSC1 by default), `--hold`, `--pin`, `--dflash`, `--chipid`, `--lin`; tracing: `--access-trace`, `--msc-trace N[@CYCLE]` (MSC command frames and their answers),
 `--pc-list`, `--census`, `--probe`; speed: `--no-jit`, `--aot`; the engine: `--engine`, `--engine-param`, `--engine-sensor`, `--engine-freq`,
 `--engine-egr`, `--engine-actuator NAME=ADDR:TYPE*SCALE` (an actuator command the model reads from RAM, for outputs that leave as setpoints to an external power stage), `--vehicle KEY=VALUE` (gear 0–8 or `D`, `kmh`, `brake`, `grade`, `mass`…);
 `--at N:adc:K.CH=VOLTS`, `--at N:engine:KEY=VALUE` and `--at N:vehicle:KEY=VALUE` change an

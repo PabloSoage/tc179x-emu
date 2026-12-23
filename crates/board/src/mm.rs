@@ -56,6 +56,8 @@
 //!   [`crate::psic::PowerStageIc::wda`]).
 //! - [`MonitoringModule::set_reply`] overrides the reply to a command, for exploring the
 //!   rest of the protocol.
+//! - An MEVD17.2 has its module on SSC0, under the same slave select. It sends the same
+//!   status transfer and wants the same `10101` back, so the chip is taken to be the same.
 
 use tc1797::periph::SscDevice;
 
