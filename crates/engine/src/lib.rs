@@ -17,8 +17,15 @@
 //! EDC17's own figure of 413 µs → 3.69 mm³ (bitácora 2026-12-09 §6) with a 150 µs
 //! dead time, and a constant indicated efficiency. Combustion is instantaneous at the
 //! end of each pulse; there is no cylinder, phasing or misfire model.
+//!
+//! [`physics`] replaces that with a model of what happens inside: cylinder pressure and
+//! combustion crank degree by crank degree, turbocharger, coolant, oil and the energy
+//! balance ([`Engine::attach_physics`]).
 
+pub mod cylinder;
+pub mod physics;
 pub mod vehicle;
+pub use physics::Physics;
 pub use vehicle::Vehicle;
 
 /// Rail pressure at which the injector figure ([`Params::mg_per_us`]) holds, bar: the
@@ -232,7 +239,7 @@ impl Params {
 }
 
 /// The crankshaft, turning.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Engine {
     /// The figures it runs on.
     pub p: Params,
@@ -275,6 +282,27 @@ pub struct Engine {
     pcv_a: f64,
     /// An actuator has been set: the rail is modelled and the injectors feel its pressure.
     rail_active: bool,
+    /// Fuel the high-pressure pump moves now, m³/s.
+    pumped: f64,
+    /// The engine's inside, when it is modelled.
+    physics: Option<Box<Physics>>,
+    /// The injector's characteristic, instead of the straight line of [`Params`].
+    injector: Option<Box<physics::Injector>>,
+}
+
+/// Joins two lists of names.
+const fn join<const A: usize, const B: usize, const N: usize>(
+    a: [&'static str; A],
+    b: [&'static str; B],
+) -> [&'static str; N] {
+    assert!(A + B == N);
+    let mut out = [""; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = if i < A { a[i] } else { b[i - A] };
+        i += 1;
+    }
+    out
 }
 
 /// Where a valve motor against a spring settles under `drive` (−1..1, positive opening):
@@ -309,6 +337,60 @@ impl Engine {
             meun_a: 0.0,
             pcv_a: 0.0,
             rail_active: false,
+            pumped: 0.0,
+            physics: None,
+            injector: None,
+        }
+    }
+
+    /// Models the engine's inside from now on, at the temperatures it has.
+    pub fn attach_physics(&mut self, c: physics::Constants) {
+        let t = self.p.ambient_c + 273.15;
+        self.physics = Some(Box::new(Physics::new(
+            c,
+            self.coolant_c,
+            self.p.ambient_hpa * 100.0,
+            t,
+        )));
+    }
+
+    /// The model of the engine's inside, if there is one.
+    #[must_use]
+    pub fn physics(&self) -> Option<&Physics> {
+        self.physics.as_deref()
+    }
+
+    /// The same, to change its constants.
+    pub fn physics_mut(&mut self) -> Option<&mut Physics> {
+        self.physics.as_deref_mut()
+    }
+
+    /// Uses this injector characteristic.
+    pub fn set_injector(&mut self, i: physics::Injector) {
+        self.injector = Some(Box::new(i));
+    }
+
+    /// What the model of the inside needs to know of the rest.
+    fn around(&self) -> physics::Around {
+        let p = &self.p;
+        physics::Around {
+            rpm: self.rpm(),
+            p_amb: p.ambient_hpa * 100.0,
+            t_amb: p.ambient_c + 273.15,
+            air: self.air_kgh() / 3600.0,
+            egr: self.egr_share(),
+            vanes: self.vgt.0,
+            rail_bar: if self.rail_active {
+                self.rail_bar
+            } else {
+                INJECTOR_REF_BAR
+            },
+            pumped: self.pumped,
+            kmh: self.vehicle.map_or(0.0, |v| v.kmh()),
+            load_nm: p.load_nm,
+            thermostat_c: p.thermostat_c,
+            coolant_cap: p.heat_cap,
+            coolant_loss: p.loss_w_k,
         }
     }
 
@@ -318,6 +400,24 @@ impl Engine {
     #[must_use]
     pub fn quantity(&self, name: &str) -> Option<f64> {
         let p = &self.p;
+        if let Some(x) = self.physics.as_deref() {
+            // What the model of the inside knows better.
+            let v = match name {
+                "coolant_c" => Some(x.coolant_c),
+                "oil_c" => Some(x.oil_c),
+                "head_c" => Some(x.head_c),
+                "charge_air_c" => Some(x.t2 - 273.15),
+                "exhaust_c" => Some(x.t3_sensor - 273.15),
+                "boost_hpa" => Some(x.p2 / 100.0),
+                "dpf_hpa" => Some(x.c.dpf * (self.air_kgh() + self.flow_mgs * 3.6e-3)),
+                "fuel_c" => Some(p.ambient_c + 0.25 * (x.coolant_c - p.ambient_c)),
+                _ if Self::BASE.contains(&name) => None,
+                _ => return x.quantity(name, &self.around()),
+            };
+            if v.is_some() {
+                return v;
+            }
+        }
         Some(match name {
             "rpm" => self.rpm(),
             "coolant_c" => self.coolant_c,
@@ -355,12 +455,18 @@ impl Engine {
                     12.6
                 }
             }
+            // Without a turbine in the model the gas is as hot after it as before.
+            "post_turbine_c" | "cat_c" | "dpf_c" => 120.0 + p.exhaust_k_per_mgs * self.flow_mgs,
             _ => return None,
         })
     }
 
-    /// The names [`Engine::quantity`] knows.
-    pub const QUANTITIES: [&'static str; 25] = [
+    /// The names [`Engine::quantity`] knows; those of [`Physics::QUANTITIES`] have a value
+    /// only with the model of the inside attached.
+    pub const QUANTITIES: [&'static str; 25 + Physics::QUANTITIES.len()] =
+        join(Self::BASE, Physics::QUANTITIES);
+
+    const BASE: [&'static str; 25] = [
         "rpm",
         "coolant_c",
         "oil_c",
@@ -418,11 +524,19 @@ impl Engine {
 
     /// The actuators driven by a current rather than a bridge: `meun` (the
     /// high-pressure pump's metering unit) and `pcv` (the rail's pressure control
-    /// valve), in amperes. Returns false for another name.
+    /// valve), in amperes, and `oil_low`, the valve of the oil pump (over 0.5: the low
+    /// pressure stage). Returns false for another name.
     pub fn set_actuator(&mut self, name: &str, amps: f64) -> bool {
         match name {
             "meun" => self.meun_a = amps.max(0.0),
             "pcv" => self.pcv_a = amps.max(0.0),
+            // The oil pump's valve: energized, it asks for the low pressure stage.
+            "oil_low" => {
+                if let Some(x) = &mut self.physics {
+                    x.oil_low = amps > 0.5;
+                }
+                return true;
+            }
             _ => return false,
         }
         self.rail_active = true;
@@ -430,7 +544,7 @@ impl Engine {
     }
 
     /// The names [`Engine::set_actuator`] knows.
-    pub const ACTUATORS: [&'static str; 2] = ["meun", "pcv"];
+    pub const ACTUATORS: [&'static str; 3] = ["meun", "pcv", "oil_low"];
 
     /// The rail over `dt`: the pump pushes in what the metering unit lets through
     /// (normally open: shut by current), the injections, the leakage and the pressure
@@ -440,6 +554,7 @@ impl Engine {
         let share = ((p.meun_shut_a - self.meun_a) / (p.meun_shut_a - p.meun_open_a).max(1e-6))
             .clamp(0.0, 1.0);
         let q_in = p.pump_mm3_rev * self.rpm() / 60.0 * share;
+        self.pumped = q_in * 1e-9;
         let q_inj = self.flow_mgs / 0.832;
         // Integrated in short steps: the stiffness makes the rail fast against a 0.3 ms
         // window when the valve is open.
@@ -497,6 +612,9 @@ impl Engine {
     /// Friction torque at the present speed, N·m.
     #[must_use]
     pub fn friction_nm(&self) -> f64 {
+        if let Some(x) = &self.physics {
+            return x.losses_nm() - x.accessories;
+        }
         let n = self.rpm() / 1000.0;
         let [a, b, c] = self.p.fmep;
         let bar = a + b * n + c * n * n;
@@ -507,6 +625,14 @@ impl Engine {
     /// Fuel one energizing time delivers, mg.
     #[must_use]
     pub fn fuel_of(&self, energizing_us: f64) -> f64 {
+        if let Some(i) = &self.injector {
+            let bar = if self.rail_active {
+                self.rail_bar
+            } else {
+                INJECTOR_REF_BAR
+            };
+            return i.mg(energizing_us, bar);
+        }
         // Flow through the nozzle goes with the square root of the pressure across it: with
         // the rail modelled, scale from the pressure the figure was measured at.
         let flow = if self.rail_active {
@@ -527,6 +653,41 @@ impl Engine {
         self.omega = (2.0 * e / self.p.inertia).sqrt();
     }
 
+    /// An injection of `energizing_us` on injector output `bank` from crank angle `start` to
+    /// `end` (as the crank wheel counts them). With the model of the inside it waits for
+    /// its cylinder's combustion; without it, it is [`Engine::inject`].
+    pub fn inject_at(&mut self, bank: usize, start: f64, end: f64, energizing_us: f64) {
+        if self.physics.is_none() {
+            self.inject(energizing_us);
+            return;
+        }
+        let mg = self.fuel_of(energizing_us);
+        self.fuel_mg += mg;
+        self.fuel_pending += mg;
+        self.injections += 1;
+        let rpm = self.rpm();
+        if let Some(x) = &mut self.physics {
+            x.pulse(bank, start, end, mg, rpm);
+        }
+    }
+
+    /// The crankshaft is at `deg` (as the wheel counts it): cylinders that passed the end of
+    /// their combustion give their work. True if one did.
+    pub fn crank_at(&mut self, deg: f64) -> bool {
+        let around = self.around();
+        let Some(x) = &mut self.physics else {
+            return false;
+        };
+        let before = x.last;
+        let work = x.crank_at(deg, &around);
+        let fired = x.last != before;
+        if self.omega > 0.0 {
+            let e = 0.5 * self.p.inertia * self.omega * self.omega + work;
+            self.omega = (2.0 * e.max(0.0) / self.p.inertia).sqrt();
+        }
+        fired
+    }
+
     /// Let `dt` seconds pass under friction and load (the engine stops at 0), and the
     /// heat of the fuel burnt since the last call warm the coolant.
     pub fn run(&mut self, dt: f64) {
@@ -539,12 +700,14 @@ impl Engine {
         self.flow_mgs += (self.fuel_pending / dt - self.flow_mgs) * k;
         let heat_w = self.fuel_pending / dt * 43.0 * p.heat_frac;
         self.fuel_pending = 0.0;
-        let mut loss = p.loss_w_k * (self.coolant_c - p.ambient_c);
-        if self.coolant_c > p.thermostat_c {
-            loss += p.radiator_w_k * (self.coolant_c - p.thermostat_c);
+        if self.physics.is_none() {
+            let mut loss = p.loss_w_k * (self.coolant_c - p.ambient_c);
+            if self.coolant_c > p.thermostat_c {
+                loss += p.radiator_w_k * (self.coolant_c - p.thermostat_c);
+            }
+            self.coolant_c += (heat_w - loss) / p.heat_cap * dt;
+            self.oil_c += (self.coolant_c - self.oil_c) * (dt / 120.0).min(1.0);
         }
-        self.coolant_c += (heat_w - loss) / p.heat_cap * dt;
-        self.oil_c += (self.coolant_c - self.oil_c) * (dt / 120.0).min(1.0);
         // EGR valve: a motor against a spring; drive beyond the preload sets where it
         // settles, reached with a first-order lag.
         let to = ((self.egr_drive - p.egr_preload) / p.egr_gain.max(1e-6)).clamp(0.0, 1.0);
@@ -560,6 +723,8 @@ impl Engine {
             * (0.05 + 0.95 * self.vgt.0);
         self.turbo_hpa += (to - self.turbo_hpa) * (dt / p.turbo_tau.max(1e-6)).min(1.0);
         self.run_rail(dt);
+        let around = self.around();
+        let inside = self.physics.as_mut().map(|x| x.run(dt, &around));
         let conv = match &mut self.vehicle {
             Some(v) => v.step(self.omega, dt),
             None => 0.0,
@@ -567,7 +732,7 @@ impl Engine {
         if self.omega <= 0.0 {
             return;
         }
-        let t = self.friction_nm() + p.load_nm + conv;
+        let t = inside.unwrap_or_else(|| self.friction_nm() + p.load_nm) + conv;
         self.omega = (self.omega - t / p.inertia * dt).max(0.0);
     }
 }

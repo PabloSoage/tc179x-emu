@@ -70,7 +70,7 @@ pub enum Cmd {
 /// Engine samples kept per quantity (one a slice of about 2 ms: 20 s).
 const ENGINE_KEEP: usize = 10_000;
 /// The engine model's quantities the engine view draws.
-const ENGINE_CHARTS: [&str; 9] = [
+const ENGINE_CHARTS: [&str; 14] = [
     "rpm",
     "fuel_mgs",
     "rail_bar",
@@ -80,6 +80,12 @@ const ENGINE_CHARTS: [&str; 9] = [
     "vgt_pos",
     "throttle_pos",
     "lambda",
+    // Only with the model of the engine's inside.
+    "torque_nm",
+    "pmax_bar",
+    "egt_c",
+    "turbo_krpm",
+    "oil_bar",
 ];
 
 /// ECU time the oscilloscope keeps, in CPU cycles (100 ms).
@@ -241,6 +247,10 @@ pub struct Snapshot {
     pub note: String,
     /// Engine model quantities.
     pub engine: Vec<(&'static str, f64)>,
+    /// The engine's inside, when it is modelled.
+    pub inside: Option<crate::insideview::Inside>,
+    /// What the ECU holds for a quantity of the engine (`--engine-ecu`): quantity, value.
+    pub ecu: Vec<(String, String)>,
     /// Latest CAN frames: microseconds since power-on, and the frame.
     pub can: VecDeque<(u64, Frame)>,
     /// Frames seen in all.
@@ -907,6 +917,15 @@ pub(crate) fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>)
                 .iter()
                 .map(|v| (v.name.clone(), show_value(m, a2l.as_ref(), v)))
                 .collect();
+            snap.ecu = o
+                .wiring
+                .ecu
+                .iter()
+                .filter_map(|(q, n)| {
+                    let v = snap.vars.iter().find(|v| v.0 == *n)?;
+                    Some((q.clone(), v.1.clone()))
+                })
+                .collect();
             let secs = m.cycles() as f64 / CYCLES_PER_US as f64 / 1e6;
             if let Some(a) = a2l.as_ref() {
                 for v in &vars {
@@ -944,9 +963,12 @@ pub(crate) fn run(o: &Opts, cmds: &Receiver<Cmd>, shared: &Arc<Mutex<Snapshot>>)
                     .filter(|(_, a)| m.peek(*a) == Some(0x28))
                     .count();
             }
+            snap.inside = rig.engine().and_then(crate::insideview::Inside::of);
             snap.engine = rig.engine().map_or_else(Vec::new, |e| {
                 engine::Engine::QUANTITIES
                     .iter()
+                    // The Gauges tab has the rest.
+                    .filter(|q| !engine::Physics::QUANTITIES.contains(q))
                     .filter_map(|&q| e.quantity(q).map(|x| (q, x)))
                     .collect()
             });
@@ -1045,6 +1067,8 @@ enum Tab {
     Interrupts,
     Code,
     Engine,
+    /// The engine's inside.
+    Gauges,
     Scope,
     Plugins,
 }
@@ -1519,6 +1543,7 @@ impl App {
                 (Tab::Interrupts, "Interrupts"),
                 (Tab::Code, "Code"),
                 (Tab::Engine, "Engine"),
+                (Tab::Gauges, "Gauges"),
                 (Tab::Scope, "Scope"),
                 (Tab::Console, "ELM327 console"),
                 (Tab::Plugins, "Plugins"),
@@ -1550,6 +1575,7 @@ impl App {
                 Tab::Code => self.code(ui, &s),
                 Tab::Scope => self.scope(ui, &s),
                 Tab::Engine => self.engine_view(ui, &s),
+                Tab::Gauges => crate::insideview::draw(ui, s.inside.as_ref(), &s.ecu),
                 Tab::Plugins => {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         crate::pluginview::show(
@@ -2893,6 +2919,7 @@ mod tests {
             (Tab::Code, "code"),
             (Tab::Scope, "scope"),
             (Tab::Engine, "engine"),
+            (Tab::Gauges, "gauges"),
         ];
         h.state_mut().scope_div_us = 2000.0;
         if with_cal {

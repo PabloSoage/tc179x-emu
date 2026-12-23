@@ -25,9 +25,11 @@ mod canrx;
 pub mod files;
 mod grid;
 pub mod gui;
+mod insideview;
 mod mcp;
 mod pluginview;
 mod rig;
+mod wiring;
 
 const HOLD_WINDOW: u64 = 50_000;
 
@@ -91,7 +93,7 @@ pub fn cli() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle] [--crank-at CYCLE]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv=ADDR:TYPE*SCALE]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
@@ -288,6 +290,8 @@ pub(crate) struct Opts {
     engine_valves: Vec<(String, [Leg; 2])>,
     /// `--engine-actuator NAME=ADDR:TYPE*SCALE`: an actuator the model reads as a RAM value.
     pub(crate) engine_actuators: Vec<EngineActuator>,
+    /// The engine's inside and what it is wired to.
+    pub(crate) wiring: wiring::Wiring,
     cam_edges: Vec<f64>,
     cam_invert: bool,
     cam_toggle: bool,
@@ -380,13 +384,14 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         engine_sensors: Vec::new(),
         engine_valves: Vec::new(),
         engine_actuators: Vec::new(),
+        wiring: wiring::Wiring::default(),
         cam_edges: Vec::new(),
         cam_invert: false,
         cam_toggle: false,
         crank_at: 0,
         cam_low: None,
     };
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--flash" => o.flash = it.next().cloned(),
@@ -626,7 +631,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--at" => {
                 let v = it.next().ok_or(
-                    "--at needs N:adc:K.CH=VOLTS, N:engine:KEY=VALUE or N:vehicle:KEY=VALUE",
+                    "--at needs N:adc:K.CH=VOLTS, N:engine:KEY=VALUE, N:vehicle:KEY=VALUE or N:physics:KEY=VALUE",
                 )?;
                 o.at.push(parse_at(v, &o.engine_params)?);
                 o.at.sort_by_key(|a| a.0);
@@ -723,6 +728,52 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
             "--engine-param" => {
                 let v = it.next().ok_or("--engine-param needs key=value")?;
                 o.engine_params.set(v)?;
+            }
+            "--engine-physics" => {
+                // On its own it takes the usual constants; `key=value,...` changes some.
+                let c = o.wiring.physics.get_or_insert_with(Default::default);
+                if let Some(v) = it.next_if(|v| !v.starts_with("--")) {
+                    for kv in v.split(',') {
+                        c.set(kv)?;
+                    }
+                }
+            }
+            "--engine-injector" => {
+                let f = it.next().ok_or("--engine-injector needs FILE")?;
+                let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
+                let table =
+                    engine::physics::Injector::parse(&text).map_err(|e| format!("{f}: {e}"))?;
+                o.wiring.injector = Some(table);
+            }
+            "--engine-switch" => {
+                let v = it
+                    .next()
+                    .ok_or("--engine-switch needs QUANTITY=P.N@THRESHOLD:LEVEL")?;
+                o.wiring.switches.push(wiring::Switch::parse(v)?);
+            }
+            "--engine-cylinder" => {
+                let v = it
+                    .next()
+                    .ok_or("--engine-cylinder needs K.CH@TDC:V0,V_PER_BAR")?;
+                o.wiring.cylinder = Some(wiring::Cylinder::parse(v)?);
+            }
+            "--engine-show" => {
+                let v = it.next().ok_or("--engine-show needs QUANTITY,...")?;
+                for q in v.split(',') {
+                    wiring::known(q)?;
+                    o.wiring.show.push(q.to_string());
+                }
+            }
+            "--engine-ecu" => {
+                let v = it.next().ok_or("--engine-ecu needs QUANTITY=VARIABLE")?;
+                let (q, name) = v
+                    .split_once('=')
+                    .ok_or("--engine-ecu needs QUANTITY=VARIABLE")?;
+                wiring::known(q)?;
+                o.wiring.ecu.push((q.to_string(), name.to_string()));
+                if !o.show.iter().any(|s| s == name) {
+                    o.show.push(name.to_string());
+                }
             }
             "--vehicle" => {
                 let v = it.next().ok_or("--vehicle needs key=value")?;
@@ -1305,6 +1356,7 @@ pub(crate) fn step_engine(
     sensors: &[EngineSensor],
     valves: &[(String, [usize; 2])],
     actuators: &[EngineActuator],
+    wiring: &mut wiring::Wiring,
 ) {
     // Ignition on, engine still (`--crank-at`): it turns at the wheel's speed from there.
     let turning = m.wheel().is_none_or(|w| m.cycles() >= w.start);
@@ -1332,18 +1384,31 @@ pub(crate) fn step_engine(
     }
     let mut pulses = m.take_pulses();
     pulses.sort_by_key(|p| p.1);
-    for (_, end, width) in pulses {
+    let now = m.cycles();
+    // Crank angle of a moment just past, from where the wheel is now.
+    let angle = |t: u64| {
+        m.wheel().map_or(0.0, |w| {
+            w.angle_at(now) - now.saturating_sub(t) as f64 / F_CPU * 6.0 * w.rpm
+        })
+    };
+    let marks: Vec<(usize, u64, u64, f64, f64)> = pulses
+        .iter()
+        .map(|&(k, end, w)| (k, end, w, angle(end.saturating_sub(w)), angle(end)))
+        .collect();
+    let crank = angle(now);
+    for (bank, end, width, from, to) in marks {
         if end > *at {
             e.run((end - *at) as f64 / F_CPU);
             *at = end;
         }
-        e.inject(width as f64 * 1e6 / F_CPU);
+        e.inject_at(bank, from, to, width as f64 * 1e6 / F_CPU);
     }
-    let now = m.cycles();
     if now > *at {
         e.run((now - *at) as f64 / F_CPU);
         *at = now;
     }
+    let fired = turning && e.crank_at(crank);
+    wiring.step(m, e, fired);
     if turning {
         m.set_rpm(e.rpm());
     }
@@ -1518,8 +1583,10 @@ fn boot(args: &[String]) -> Result<(), String> {
         let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
         let mut e = engine::Engine::new(o.engine_params, rpm);
         e.vehicle = o.vehicle;
+        o.wiring.attach(&mut e);
         Some((e, m.cycles()))
     };
+    let mut wiring = o.wiring.clone();
     let egr: Vec<(String, [usize; 2])> = o
         .engine_valves
         .iter()
@@ -1589,7 +1656,15 @@ fn boot(args: &[String]) -> Result<(), String> {
                 p.send_due(&mut m, &q);
             }
             if let Some((e, at)) = &mut eng {
-                step_engine(&mut m, e, at, &o.engine_sensors, &egr, &o.engine_actuators);
+                step_engine(
+                    &mut m,
+                    e,
+                    at,
+                    &o.engine_sensors,
+                    &egr,
+                    &o.engine_actuators,
+                    &mut wiring,
+                );
             }
             for &(pc, n) in &t.profile {
                 *prof.entry(pc).or_default() += n;
@@ -1614,6 +1689,7 @@ fn boot(args: &[String]) -> Result<(), String> {
                         );
                     }
                     vals.insert(0, format!("rpm={:.0}", e.rpm()));
+                    vals.extend(o.wiring.shown(e));
                 }
                 println!("  @{done:>11}  {}", vals.join("  "));
             }
@@ -1643,7 +1719,15 @@ fn boot(args: &[String]) -> Result<(), String> {
                 p.send_due(m, &q);
             }
             if let Some((e, at)) = q_eng.as_mut() {
-                step_engine(m, e, at, &o.engine_sensors, &egr, &o.engine_actuators);
+                step_engine(
+                    m,
+                    e,
+                    at,
+                    &o.engine_sensors,
+                    &egr,
+                    &o.engine_actuators,
+                    &mut wiring,
+                );
             }
         };
         send_requests(&mut m, &o.reqs, o.req_reads.as_deref(), Some(&mut tick))?;
@@ -2818,6 +2902,8 @@ enum At {
     Engine(String),
     /// A vehicle figure (gear, brake, grade…), as `key=value`.
     Vehicle(String),
+    /// A constant of the engine's inside, as `key=value`.
+    Physics(String),
 }
 
 impl At {
@@ -2828,6 +2914,11 @@ impl At {
                 if let Some(e) = engine {
                     // Checked when parsed.
                     let _ = e.p.set(kv);
+                }
+            }
+            Self::Physics(kv) => {
+                if let Some(x) = engine.and_then(engine::Engine::physics_mut) {
+                    let _ = x.c.set(kv);
                 }
             }
             Self::Vehicle(kv) => {
@@ -2845,6 +2936,7 @@ impl std::fmt::Display for At {
             Self::Adc(k, c, v) => write!(f, "adc {k}.{c} = {v} V"),
             Self::Engine(kv) => write!(f, "engine {kv}"),
             Self::Vehicle(kv) => write!(f, "vehicle {kv}"),
+            Self::Physics(kv) => write!(f, "physics {kv}"),
         }
     }
 }
@@ -2861,11 +2953,13 @@ fn parse_adc(v: &str) -> Result<(usize, usize, f64), String> {
     Ok((k, c, volts.parse().map_err(|_| bad())?))
 }
 
-/// `N:adc:K.CH=VOLTS`, `N:engine:KEY=VALUE` or `N:vehicle:KEY=VALUE`, N in instructions
+/// `N:adc:K.CH=VOLTS`, `N:engine:KEY=VALUE`, `N:vehicle:KEY=VALUE` or `N:physics:KEY=VALUE`, N in instructions
 /// (`_` allowed).
 fn parse_at(v: &str, params: &engine::Params) -> Result<(u64, At), String> {
     let bad = || {
-        format!("--at {v:?}: expected N:adc:K.CH=VOLTS, N:engine:KEY=VALUE or N:vehicle:KEY=VALUE")
+        format!(
+            "--at {v:?}: expected N:adc:K.CH=VOLTS, N:engine:KEY=VALUE, N:vehicle:KEY=VALUE or N:physics:KEY=VALUE"
+        )
     };
     let mut parts = v.splitn(3, ':');
     let (Some(n), Some(kind), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
@@ -2884,6 +2978,10 @@ fn parse_at(v: &str, params: &engine::Params) -> Result<(u64, At), String> {
         "vehicle" => {
             engine::Vehicle::default().set(rest)?;
             At::Vehicle(rest.to_string())
+        }
+        "physics" => {
+            engine::physics::Constants::default().set(rest)?;
+            At::Physics(rest.to_string())
         }
         _ => return Err(bad()),
     };

@@ -18,6 +18,7 @@ pub struct Rig {
     sensors: Vec<EngineSensor>,
     actuators: Vec<crate::EngineActuator>,
     egr: Vec<(String, [usize; 2])>,
+    wiring: crate::wiring::Wiring,
     ring: Vec<u32>,
     head: usize,
     /// Stop before these instructions (the window's and the MCP server's breakpoints).
@@ -39,6 +40,7 @@ impl Rig {
             let rpm = m.wheel_rpm().ok_or("--engine needs a --wheel to turn")?;
             let mut e = engine::Engine::new(o.engine_params, rpm);
             e.vehicle = o.vehicle;
+            o.wiring.attach(&mut e);
             Some((e, m.cycles()))
         };
         let egr = o
@@ -59,6 +61,7 @@ impl Rig {
             sensors: o.engine_sensors.clone(),
             actuators: o.engine_actuators.clone(),
             egr,
+            wiring: o.wiring.clone(),
             ring: vec![0; 64],
             head: 0,
             breakpoints: Vec::new(),
@@ -108,6 +111,7 @@ impl Ecu for Rig {
                     &self.sensors,
                     &self.egr,
                     &self.actuators,
+                    &mut self.wiring,
                 );
             }
         }

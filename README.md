@@ -171,7 +171,7 @@ the engine model, the CAN bus, memory, an ELM327 console on the bus, the plugins
 ADC inputs given with `--adc`. With an A2L file that describes the calibration, a Maps tab
 lists the maps the firmware reads (every second, the flash reads of 20 ms of ECU time are
 traced and named) and draws the one chosen with the cells in use shaded, as a table, a
-heat map (a curve for a curve) or a surface to turn; an Engine tab draws the engine model's history; a Scope tab is an oscilloscope on the
+heat map (a curve for a curve) or a surface to turn; an Engine tab draws the engine model's history; a Gauges tab shows the inside of the engine when it is modelled; a Scope tab is an oscilloscope on the
 GPTA's lines; an Interrupts tab counts the interrupts taken by priority, with their rate; a Code tab lists the TriCore code around the PC (or from an address) through Capstone, and a click on an address sets a breakpoint that stops the run before that instruction.
 
 The pictures are from the screenshots test (`the_window_draws_a_running_ecu`, run with
@@ -237,6 +237,42 @@ lambda), read at the pointer:
 
 *Two seconds at idle: the crankshaft's speed rising and falling with each combustion, the
 fuel, the rail held at 254 bar, the EGR valve closing.*
+
+**Inside the engine.** The plain engine model turns fuel into work with one constant. With
+`--engine-physics` a model of what happens inside takes its place, and the Gauges tab shows
+it, with the ECU's own value beside each figure the two have in common:
+
+![The gauges tab at full load, 3000 rpm: the last firing's pressure curve with its three injections, where the energy goes, and pressures, temperatures and combustion figures beside the ECU's own](docs/img/gui-gauges.png)
+
+*Full load with the crankshaft held at 3000 rpm. The three injections are the pulses the
+firmware's injector outputs gave, at the crank angle they came.*
+
+- **Cylinder:** each injector pulse goes to its cylinder at its angle; compression, ignition
+  delay, mixing-controlled combustion, wall heat and the pressure curve are worked out crank
+  degree by crank degree. From it come the peak pressure and its rise, the compression
+  pressure and temperature, the start of injection, 10/50/90 % burnt, torque, g/kWh,
+  efficiency and the energy split.
+- **Turbocharger and exhaust:** one shaft with inertia, the vanes as a nozzle, pressure
+  before the turbine, gas and metal temperatures, compressor outlet and intercooler.
+- **Oil, coolant, pistons:** a two-stage oil pump whose valve the ECU drives, with the
+  pressure limited by speed and viscosity; heat into coolant and oil, thermostat, radiator
+  with the car's speed.
+
+What the ECU's sensors read comes from the same model, so its own limiters and protections
+act on it. That makes it possible to compare two calibrations by what they do to the engine,
+such as exhaust temperature, cylinder pressure or oil pressure. **It is an estimate:** the
+constants are textbook values for a 3 L diesel, and so are the gauges' limits (`[SUP]`); read
+differences between two runs before absolute figures, and fit the constants to recordings of
+an engine before trusting those.
+
+`--engine-physics KEY=VALUE,...` changes constants (`--at N:physics:KEY=VALUE` part-way);
+`--engine-injector FILE` gives the injector's characteristic as a table (a line `bar\mm3` with
+the quantities, then a line per pressure with energizing times in µs);
+`--engine-actuator oil_low=ADDR:TYPE*SCALE` is the oil pump's valve;
+`--engine-switch oil_bar=PORT.BIT@THRESHOLD[/HYSTERESIS]:LEVEL` closes a pressure switch;
+`--engine-cylinder K.CH@TDC:V0,V_PER_BAR` drives a cylinder pressure sensor;
+`--engine-ecu QUANTITY=VARIABLE` pairs a figure with the ECU's own, and
+`--engine-show QUANTITY,...` prints figures with every `--sample`.
 
 The Scope tab is an oscilloscope on the GPTA: any input line (`in0.8`) or LTC output
 (`out0.28`) as the chip saw or drove it, to the CPU cycle. Each change is recorded when it
@@ -409,7 +445,7 @@ emulator has not reached.*
 | `crates/tc1797/` | TC1797 microcontroller: address map, flash/RAM, peripherals, Intel HEX loader, start-up entry |
 | `crates/board/` | The EDC17CP44 board: monitoring/supply chip, output-stage chips, injector-stage feedback, lambda-probe interface, LM74, external ADC, LIN slave |
 | `crates/bridge/` | CAN port, ISO-TP transport, a UDS client, an ELM327 and a Scanmatik SM3, in virtual or real time |
-| `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, oxygen, EGR, throttle, swirl flap, turbocharger |
+| `crates/engine/` | Simulated V6 TDI engine: crankshaft, heat, air, oxygen, EGR, throttle, swirl flap, turbocharger; optionally its inside: combustion, turbocharger shaft, oil, temperatures, energy balance |
 | `crates/a2l/` | Reader for ASAM MCD-2 MC (A2L) files: measurements and their conversions |
 | `crates/session/` | Drives the ECU and records a boot trace; the disassembly and breakpoints the window and the MCP server use |
 | `crates/plugins/` | Plugins: WebAssembly modules on the ECU's bus, in a sandbox, and the library and sources they are installed from |
