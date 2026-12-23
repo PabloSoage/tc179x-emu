@@ -255,16 +255,16 @@ impl Server {
                 ecu.rig.m.adc_mut().set_input(k, ch, v);
                 Ok(format!("ADC{k}.{ch} = {v} V"))
             }
-            "engine" => Ok(ecu.rig.engine().map_or_else(
-                || "no engine model (open with --engine and a --wheel)".into(),
-                |e| {
-                    engine::Engine::QUANTITIES
-                        .iter()
-                        .filter_map(|&q| e.quantity(q).map(|x| format!("{q:<14} {x:.3}")))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                },
-            )),
+            "calibration" => calibration(ecu, a),
+            "set_calibration" => set_calibration(ecu, a),
+            "set_engine" => {
+                let changes = texts(a, "changes")?;
+                for c in &changes {
+                    ecu.rig.change(c)?;
+                }
+                Ok(format!("changed: {}", changes.join(", ")))
+            }
+            "engine" => Ok(engine_figures(ecu)),
             "elm" => {
                 let line = str_arg(a, "command").ok_or("command is needed")?;
                 Ok(elm(ecu, line)?.join("\n"))
@@ -496,6 +496,106 @@ fn hexdump(m: &tc1797::Machine, at: u32, len: u32) -> String {
         .join("\n")
 }
 
+/// A list of texts, or one text.
+fn texts(a: &Value, k: &str) -> Result<Vec<String>, String> {
+    match a.get(k) {
+        Some(Value::Array(v)) => v
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(String::from)
+                    .ok_or(format!("{k} holds texts"))
+            })
+            .collect(),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        _ => Err(format!("{k} is needed")),
+    }
+}
+
+/// The models' quantities, with the ECU's own figure beside the ones it has.
+fn engine_figures(ecu: &Ecu) -> String {
+    let Some(e) = ecu.rig.engine() else {
+        return "no engine model (open with --engine and a --wheel)".into();
+    };
+    let own = |q: &str| {
+        let (_, name) = ecu.rig.ecu_figures().iter().find(|(k, _)| k == q)?;
+        let a2l = ecu.a2l.as_ref()?;
+        let m = a2l.measurements.get(name)?;
+        let v = crate::show_value(&ecu.rig.m, Some(a2l), m);
+        Some(format!("   ECU: {v} ({name})"))
+    };
+    engine::Engine::QUANTITIES
+        .iter()
+        .filter_map(|&q| {
+            e.quantity(q)
+                .map(|x| format!("{q:<20} {x:.3}{}", own(q).unwrap_or_default()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Bytes of the machine's flash as it is now, changes included.
+fn flash_reader(m: &tc1797::Machine) -> impl Fn(u32, usize) -> Option<Vec<u8>> + '_ {
+    |at, n| (0..n as u32).map(|i| m.peek(at + i)).collect()
+}
+
+/// Calibration objects by name, with axes and values.
+fn calibration(ecu: &Ecu, a: &Value) -> ToolResult {
+    let a2l = ecu.a2l.as_ref().ok_or("no A2L: open with --a2l FILE")?;
+    let read = flash_reader(&ecu.rig.m);
+    let mut out = String::new();
+    for n in texts(a, "names")? {
+        let hits = crate::cal::matching(a2l, &n);
+        if hits.is_empty() {
+            out += &format!("{n}: no such object\n");
+        }
+        for c in hits.iter().take(20) {
+            out += &crate::cal::object(a2l, c, &read);
+        }
+        if hits.len() > 20 {
+            out += &format!("{n}: 20 of {} objects shown\n", hits.len());
+        }
+    }
+    Ok(out)
+}
+
+/// Changes one value of an object in the emulated flash; the file is not touched.
+fn set_calibration(ecu: &mut Ecu, a: &Value) -> ToolResult {
+    let a2l = ecu.a2l.as_ref().ok_or("no A2L: open with --a2l FILE")?;
+    let name = str_arg(a, "name").ok_or("name is needed")?;
+    let value = num(a, "value").ok_or("value is needed")?;
+    let index = |k: &str| match a.get(k) {
+        None => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .map(|x| x as usize)
+            .ok_or(format!("{k} is a position, from 0")),
+    };
+    let (x, y) = (index("x")?, index("y")?);
+    let c = a2l.characteristics.get(name).ok_or("no such object")?;
+    let p = a2l
+        .place(c, &flash_reader(&ecu.rig.m))
+        .ok_or("not placed in this image")?;
+    let nx = p.axes.first().map_or(p.values.count, |v| v.len());
+    let ny = p.axes.get(1).map_or(1, |v| v.len());
+    if x >= nx || y >= ny {
+        return Err(format!("{name} is {nx} x {ny}: no value at x {x}, y {y}"));
+    }
+    let k = if p.axes.len() > 1 { p.cell(x, y) } else { x };
+    let (at, bytes) = a2l.encode_cell(c, &p, k, value)?;
+    if (0..bytes.len() as u32).any(|i| ecu.rig.m.peek(at + i).is_none()) {
+        return Err(format!("{at:08X} is not in the flash"));
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if !ecu.rig.m.poke_flash(at + i as u32, b) {
+            return Err(format!("{at:08X} is not flash"));
+        }
+    }
+    let c = c.clone();
+    let shown = crate::cal::object(a2l, &c, &flash_reader(&ecu.rig.m));
+    Ok(format!("{} bytes at {at:08X}\n{shown}", bytes.len()))
+}
+
 fn variables(ecu: &Ecu, a: &Value) -> ToolResult {
     let a2l = ecu.a2l.as_ref().ok_or("no A2L: open with --a2l FILE")?;
     let names: Vec<&str> = match a.get("names") {
@@ -688,7 +788,27 @@ fn tools() -> Value {
                 "volts": { "type": "number", "minimum": 0, "maximum": 5 }
             }, "required": ["kernel", "channel", "volts"] }
         },
-        { "name": "engine", "description": "The engine and vehicle model's quantities (rpm, temperatures, rail, boost, speed, gear...).", "inputSchema": none },
+        {
+            "name": "calibration",
+            "description": "Calibration objects by A2L name (or text the name contains, 20 at most each): address, axes and values in physical units, as the emulated flash holds them now.",
+            "inputSchema": { "type": "object", "properties": { "names": { "type": "array", "items": { "type": "string" } } }, "required": ["names"] }
+        },
+        {
+            "name": "set_calibration",
+            "description": "Changes one value of a calibration object in the emulated flash, in physical units; the firmware uses it from then on. The image file is not touched.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "x": { "type": "integer", "minimum": 0, "default": 0, "description": "column, from 0" },
+                "y": { "type": "integer", "minimum": 0, "default": 0, "description": "row, from 0" },
+                "value": { "type": "number" }
+            }, "required": ["name", "value"] }
+        },
+        {
+            "name": "set_engine",
+            "description": "Changes figures of the running models, as --at does: engine:KEY=VALUE (load, ambient, pambient...), vehicle:KEY=VALUE (gear, brake, grade...), physics:KEY=VALUE.",
+            "inputSchema": { "type": "object", "properties": { "changes": { "type": "array", "items": { "type": "string" } } }, "required": ["changes"] }
+        },
+        { "name": "engine", "description": "The engine and vehicle model's quantities (rpm, temperatures, rail, boost, speed, gear...); with --engine-physics also cylinder pressure, combustion, turbo, oil, efficiency and where the fuel's energy goes. Modelled, not measured; with --engine-ecu the ECU's own figure is beside.", "inputSchema": none },
         {
             "name": "elm",
             "description": "One ELM327 command line over the emulated CAN bus, in ECU time: AT commands (ATSH7E0), OBD (0100, 010C, 03) and UDS (22F190, 1003).",
@@ -785,6 +905,59 @@ mod tests {
         assert!(err && text.contains("not RAM"), "{text}");
         let (err, _) = tool(&mut s, "faults", json!({}));
         assert!(err);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A calibration object read and changed in the emulated flash, and a model that is
+    /// not there refused.
+    #[test]
+    fn calibration_reads_and_changes() {
+        let dir = std::env::temp_dir().join(format!("tc179x-mcp-cal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (img, a2l) = (dir.join("img.bin"), dir.join("one.a2l"));
+        std::fs::write(&img, vec![0u8; 0x1000]).unwrap();
+        std::fs::write(
+            &a2l,
+            "/begin MODULE M \"\"\n\
+             /begin RECORD_LAYOUT Val_Wu8 FNC_VALUES 1 UBYTE ROW_DIR DIRECT /end RECORD_LAYOUT\n\
+             /begin CHARACTERISTIC Some_C \"a constant\" VALUE 0x80000100 Val_Wu8 0 NO_COMPU_METHOD 0 255 /end CHARACTERISTIC\n\
+             /end MODULE\n",
+        )
+        .unwrap();
+        let mut s = Server::default();
+        let (err, text) = tool(
+            &mut s,
+            "open",
+            json!({ "args": ["--flash", img.to_string_lossy(), "--entry", "0x80000000", "--no-ssw", "--a2l", a2l.to_string_lossy()] }),
+        );
+        assert!(!err, "{text}");
+        let (err, text) = tool(
+            &mut s,
+            "set_calibration",
+            json!({ "name": "Some_C", "value": 42 }),
+        );
+        assert!(!err, "{text}");
+        let (_, text) = tool(&mut s, "calibration", json!({ "names": ["some"] }));
+        assert!(text.contains("80000100") && text.contains("42"), "{text}");
+        let (err, _) = tool(
+            &mut s,
+            "set_calibration",
+            json!({ "name": "Some_C", "x": 1, "value": 1 }),
+        );
+        assert!(err, "one value only");
+        let (err, _) = tool(
+            &mut s,
+            "set_calibration",
+            json!({ "name": "Some_C", "value": 300 }),
+        );
+        assert!(err, "does not fit");
+        let (err, text) = tool(
+            &mut s,
+            "set_engine",
+            json!({ "changes": ["engine:load=10"] }),
+        );
+        assert!(err && text.contains("no engine"), "{text}");
+        assert_eq!(std::fs::read(&img).unwrap(), vec![0u8; 0x1000]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

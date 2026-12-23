@@ -77,6 +77,31 @@ impl Rig {
     pub fn engine(&self) -> Option<&engine::Engine> {
         self.eng.as_ref().map(|(e, _)| e)
     }
+
+    /// Changes a figure of the running models: `engine:KEY=VALUE`, `vehicle:KEY=VALUE` or
+    /// `physics:KEY=VALUE`, as `--at` does.
+    pub fn change(&mut self, what: &str) -> Result<(), String> {
+        let e = &mut self.eng.as_mut().ok_or("no engine model")?.0;
+        let missing = match what.split(':').next() {
+            Some("vehicle") if e.vehicle.is_none() => "no vehicle (open with --vehicle)",
+            Some("physics") if e.physics().is_none() => {
+                "no engine physics (open with --engine-physics)"
+            }
+            Some("engine" | "vehicle" | "physics") => "",
+            _ => "expected engine:, vehicle: or physics: and KEY=VALUE",
+        };
+        if !missing.is_empty() {
+            return Err(format!("{what}: {missing}"));
+        }
+        let (_, change) = crate::parse_at(&format!("0:{what}"), &e.p)?;
+        change.apply(&mut self.m, Some(e));
+        Ok(())
+    }
+
+    /// `--engine-ecu`: the quantities the ECU holds a figure of its own for, and its variable.
+    pub fn ecu_figures(&self) -> &[(String, String)] {
+        &self.wiring.ecu
+    }
 }
 
 impl Ecu for Rig {

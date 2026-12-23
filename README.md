@@ -344,8 +344,12 @@ program can drive the ECU with tools instead of a command line: register
   - code and memory: `registers`, `disassemble` (TriCore through Capstone), `read_memory`,
     `write_memory` (RAM), `watch`/`watch_hits` (every write to a word, with the writer
     and its call chain);
-  - firmware state: `variables` and `faults` (by A2L name, with `--a2l`), `set_adc`,
-    `engine`;
+  - firmware state: `variables` and `faults` (by A2L name, with `--a2l`), `set_adc`;
+  - calibration: `calibration` (an object's axes and values by name) and `set_calibration`
+    (one value, in the emulated flash only);
+  - the models: `engine` (every quantity, the engine's inside included, with the ECU's own
+    figure beside where `--engine-ecu` names one) and `set_engine` (load, gear, ambient
+    pressure... while it runs);
   - diagnostics: `elm` (one ELM327 line on the bus), `read_dtcs`, `can_log`, `interrupts`.
 
 On the P1248, 5 s of ECU time take about 5 s, and `010C` answers the same speed as
@@ -403,6 +407,9 @@ With the A2L file that belongs to the image (its `CHARACTERISTIC`, `AXIS_PTS` an
 `RECORD_LAYOUT` blocks: standard, shared and fixed axes, row- and column-wise values):
 
 ```sh
+# One object (or all whose name contains the text): address, axes and values.
+tc179x a2l --a2l your.a2l --flash stock.bin --show SOME_MAP
+
 # Object by object, what differs between two images (values and axis points), named;
 # --show prints both tables. With --a2l-b, objects are matched by name across two A2Ls.
 tc179x caldiff --a2l your.a2l stock.bin tuned.bin [--show SOME_MAP]

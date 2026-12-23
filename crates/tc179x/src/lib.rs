@@ -99,7 +99,7 @@ pub fn cli() -> ExitCode {
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
   tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
   tc179x mcp                                                         (MCP server on stdio)
-  tc179x a2l  --a2l FILE --show TEXT
+  tc179x a2l  --a2l FILE --show TEXT [--flash IMAGE]
   tc179x maps <boot options> --a2l FILE --set NAME ... --rpm-list R,... --pedal K.CH[,K.CH]
               --pedal-list V[:V],... [--settle N] [--compare IMAGE2 [--a2l-b FILE]] [--jobs N]
                                        (setpoints over a speed x pedal grid, one image or two)
@@ -2256,7 +2256,8 @@ pub(crate) fn show_value(m: &Machine, a: Option<&a2l::A2l>, v: &a2l::Measurement
     format!("[{}]", items.join(", "))
 }
 
-/// `tc179x a2l --a2l FILE --find TEXT`: list measurements by name.
+/// `tc179x a2l --a2l FILE --show TEXT ... [--flash IMAGE]`: the measurements whose name
+/// contains the text and the calibration objects, these with the image's axes and values.
 fn a2l_find(args: &[String]) -> Result<(), String> {
     let o = opts(args)?;
     let a = load_a2l(&o)?.ok_or("--a2l FILE is required")?;
@@ -2266,6 +2267,18 @@ fn a2l_find(args: &[String]) -> Result<(), String> {
                 "{:#010x}  {:<8?} {:<44} {}",
                 m.address, m.dtype, m.name, m.desc
             );
+        }
+    }
+    let img = o.flash.as_deref().map(cal::Image::load).transpose()?;
+    for p in &o.show {
+        for c in cal::matching(&a, p) {
+            match &img {
+                Some(i) => print!("{}", cal::object(&a, c, &i.reader())),
+                None => println!(
+                    "{:#010x}  {:<8?} {:<44} {}",
+                    c.address, c.kind, c.name, c.desc
+                ),
+            }
         }
     }
     Ok(())

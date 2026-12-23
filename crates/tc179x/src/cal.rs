@@ -79,20 +79,26 @@ pub(crate) struct Decoded {
 }
 
 pub(crate) fn decode(a: &A2l, c: &Characteristic, p: &Placed, img: &Image) -> Option<Decoded> {
-    let r = img.reader();
+    decode_with(a, c, p, &img.reader())
+}
+
+/// Reads bytes at an address: an image's, or a machine's flash.
+type Reader<'a> = dyn Fn(u32, usize) -> Option<Vec<u8>> + 'a;
+
+fn decode_with(a: &A2l, c: &Characteristic, p: &Placed, r: &Reader) -> Option<Decoded> {
     let axes = p
         .axes
         .iter()
         .zip(&c.axes)
         .map(|(ap, ad)| {
             let raw = match ap {
-                AxisPoints::Stored(run) => read_run(run, &r)?,
+                AxisPoints::Stored(run) => read_run(run, r)?,
                 AxisPoints::Computed(v) => v.clone(),
             };
             Some(raw.into_iter().map(|x| a.phys(&ad.conversion, x)).collect())
         })
         .collect::<Option<Vec<Vec<f64>>>>()?;
-    let values = read_run(&p.values, &r)?
+    let values = read_run(&p.values, r)?
         .into_iter()
         .map(|x| a.phys(&c.conversion, x))
         .collect();
@@ -164,6 +170,34 @@ fn table(c: &Characteristic, p: &Placed, d: &Decoded, unit: &str) -> String {
         }
     }
     s
+}
+
+/// The calibration objects named `name`, or else those whose name contains it.
+pub(crate) fn matching<'a>(a: &'a A2l, name: &str) -> Vec<&'a Characteristic> {
+    if let Some(c) = a.characteristics.get(name) {
+        return vec![c];
+    }
+    let n = name.to_ascii_lowercase();
+    let mut v: Vec<_> = a
+        .characteristics
+        .iter()
+        .filter(|(k, _)| k.to_ascii_lowercase().contains(&n))
+        .map(|(_, c)| c)
+        .collect();
+    v.sort_by(|x, y| x.name.cmp(&y.name));
+    v
+}
+
+/// An object with its axes and values as text.
+pub(crate) fn object(a: &A2l, c: &Characteristic, read: &Reader) -> String {
+    let head = format!("{:08X}  {}  {}\n", c.address, c.name, c.desc);
+    match a
+        .place(c, read)
+        .and_then(|p| decode_with(a, c, &p, read).map(|d| (p, d)))
+    {
+        Some((p, d)) => head + &table(c, &p, &d, a.unit(&c.conversion)),
+        None => head + "    (not placed in this image)\n",
+    }
 }
 
 /// `tc179x caldiff`.
