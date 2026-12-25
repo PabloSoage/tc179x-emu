@@ -219,7 +219,10 @@ mod tests {
         assert_eq!(ack[0].id, 0x7E8, "acknowledge uses ACKID");
         assert_eq!(ack[0].dlc, 0);
         assert!(!bsl.done());
-        assert!(bsl.on_frame(&data_frame(0x7E0, [1, 2, 3, 4, 5, 6, 7, 8])).is_empty());
+        assert!(
+            bsl.on_frame(&data_frame(0x7E0, [1, 2, 3, 4, 5, 6, 7, 8]))
+                .is_empty()
+        );
         assert!(!bsl.done());
         bsl.on_frame(&data_frame(0x7E0, [9, 10, 11, 12, 13, 14, 15, 16]));
         assert!(bsl.done());
