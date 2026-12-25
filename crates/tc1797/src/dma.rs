@@ -250,7 +250,7 @@ impl Regs {
 fn channel_of(reg: u32) -> Option<usize> {
     let r = reg.checked_sub(DMA_BASE + 0x80)?;
     let (blk, off) = (r / 0x100, r % 0x100);
-    (blk < 2 && off % 0x20 == 0).then(|| (blk * 8 + off / 0x20) as usize)
+    (blk < 2 && off % 0x20 == 0).then_some((blk * 8 + off / 0x20) as usize)
 }
 
 /// The request line input `prsel` of channel `n` (within its sub-block) carries, as far

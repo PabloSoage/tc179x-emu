@@ -536,7 +536,7 @@ impl Regs {
         }
         m.high = 0;
         m.since = now;
-        (span > 0).then(|| high as f64 / span as f64)
+        (span > 0).then_some(high as f64 / span as f64)
     }
 
     /// An edge on `src` of unit `u`: everything listening reacts.

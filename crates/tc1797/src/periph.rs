@@ -969,7 +969,7 @@ impl Regs {
     fn msc_up_frame(&self, b: u32) -> Option<u64> {
         let urr = self.byte(b + msc::USR) >> 2 & 7;
         let step = u64::from(self.word_u32(b + msc::FDR) & 0x3ff);
-        (urr != 0).then(|| 12 * (2 << urr) * (1024 - step) * 2)
+        (urr != 0).then_some(12 * (2 << urr) * (1024 - step) * 2)
     }
 
     /// A compare match on comparator `i`: set CMPxIR and, if CMPxEN, raise the node chosen
