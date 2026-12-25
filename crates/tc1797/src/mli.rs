@@ -93,6 +93,16 @@ pub struct Mli {
     pub(crate) peer: Option<Box<dyn MliPeer>>,
 }
 
+impl Mli {
+    /// A chip reset: the device on the other end stays.
+    pub(crate) fn chip_reset(&mut self) {
+        *self = Self {
+            peer: self.peer.take(),
+            ..Self::default()
+        };
+    }
+}
+
 impl std::fmt::Debug for Mli {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mli")

@@ -286,6 +286,29 @@ pub trait MscDevice: Send {
     /// One command frame, at CPU cycle `now`. Returns the bytes the device answers with on
     /// its upstream line, one frame each; most commands have no answer.
     fn command(&mut self, word: u32, now: u64) -> Vec<u8>;
+
+    /// Whether a command frame sent with `ocr` in [`msc::OCR`] is for this device. One
+    /// alone on its link takes them all.
+    fn selected(&self, _ocr: u32) -> bool {
+        true
+    }
+}
+
+/// One MSC command frame, for the trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MscFrame {
+    /// MSC module (0 or 1).
+    pub module: u8,
+    /// `OCR` then: which chip select the frame drove.
+    pub ocr: u32,
+    /// The word written to `DC`.
+    pub word: u32,
+    /// A device took it.
+    pub taken: bool,
+    /// What came back upstream.
+    pub answer: Vec<u8>,
+    /// CPU cycle of the frame.
+    pub at: u64,
 }
 
 /// What hangs on each MSC's downstream channel.
@@ -433,6 +456,11 @@ pub mod msc {
     /// service request output ECIP (bits 5:4); RDIE (bits 15:14) and RDIP (bits 13:12)
     /// are the same for received data.
     pub const ICR: u32 = 0x40;
+    /// Output control. `[CIT]` UM p. 18-56. An MEVD17.2 writes it ahead of every command,
+    /// with another value for each chip on the link.
+    pub const OCR: u32 = 0x4C;
+    /// `OCR.CSC`: the chip enable line of a command frame. `[CIT]` UM p. 18-57.
+    pub const OCR_CSC: u32 = 0x6000;
     /// Service request control of output SR0 (SR1 is at `SRC0 - 4`; SR2/SR3 only go to
     /// the DMA controller). `[CIT]` §18.3.6 (PDF p. 1319).
     pub const SRC0: u32 = 0xFC;
@@ -663,6 +691,10 @@ pub struct Regs {
     pub ssc_frames: Vec<SscFrame>,
     /// First CPU cycle whose SSC frames are kept in [`Regs::ssc_frames`].
     pub ssc_trace_from: u64,
+    /// The first MSC command frames from a cycle on: how many to keep, and the cycle.
+    pub msc_trace: (usize, u64),
+    /// Those kept so far.
+    pub msc_frames: Vec<MscFrame>,
     /// Frames per SSC module.
     pub ssc_count: [u64; 2],
     /// Time now, in CPU clock cycles since reset (the machine advances it).
@@ -719,9 +751,68 @@ pub struct Regs {
     pub(crate) pll_findis: bool,
     /// Die temperature the sensor reports, in °C (see [`crate::scu`]).
     pub die_temp_c: f64,
+    /// The software asked for a reset (`SCU_SWRSTCON`, see [`crate::scu`]).
+    pub(crate) swrst_req: bool,
 }
 
 impl Regs {
+    /// A software reset at the present cycle, as far as the peripherals go: every register
+    /// and all state start again, but for what is outside the chip (the devices, the levels
+    /// the board drives), the data flash contents, the timing figures, and the traces and
+    /// counts for the report. The STM counts on with [`Regs::now`], as after an
+    /// application reset with `ARSTDIS.STMDIS` set (the MEVD17.2 sets it at start-up;
+    /// `[CIT]` UM p. 3-72). `[SUP]`: that bit is not looked at, nor is the kind of reset
+    /// the SCU is set to; the chips on the board do not see the reset.
+    pub(crate) fn chip_reset(&mut self) {
+        self.adc.chip_reset();
+        for line in &mut self.asc {
+            line.chip_reset();
+        }
+        self.can.chip_reset();
+        self.dflash.chip_reset();
+        for f in &mut self.pflash {
+            f.chip_reset();
+        }
+        self.gpta_chip_reset();
+        for mli in &mut self.mlis {
+            mli.chip_reset();
+        }
+        self.wdt.chip_reset(self.now);
+        let old = std::mem::take(self);
+        *self = Self {
+            now: old.now,
+            timing: old.timing,
+            chipid: old.chipid,
+            adc: old.adc,
+            asc: old.asc,
+            asc_ports: old.asc_ports,
+            can: old.can,
+            dflash: old.dflash,
+            pflash: old.pflash,
+            dma: crate::dma::Dma {
+                transfers: old.dma.transfers,
+                ..Default::default()
+            },
+            gpta: old.gpta,
+            mlis: old.mlis,
+            msc_ports: old.msc_ports,
+            msc_trace: old.msc_trace,
+            msc_frames: old.msc_frames,
+            pin_ext: old.pin_ext,
+            pin_devices: old.pin_devices,
+            ssc_ports: old.ssc_ports,
+            ssc_frames: old.ssc_frames,
+            ssc_trace_from: old.ssc_trace_from,
+            ssc_count: old.ssc_count,
+            wdt: old.wdt,
+            ..Self::default()
+        };
+        self.port_reset();
+        self.scu_reset();
+        self.die_temp_c = old.die_temp_c;
+        self.set_reset_cause(crate::scu::CAUSE_SOFTWARE);
+    }
+
     /// Set or clear SRR (bit 13) of the node at `src`.
     pub fn set_srr(&mut self, src: u32, on: bool) {
         self.arb_fresh = false;
@@ -1176,11 +1267,24 @@ impl Regs {
                 // word write over low byte first; the firmware writes words).
                 self.latch.insert(a, value);
                 let w = self.word_u32(b + msc::DC);
+                let ocr = self.word_u32(b + msc::OCR);
                 let now = self.now;
-                let answer: Vec<u8> = self.msc_ports.0[i]
-                    .iter_mut()
-                    .flat_map(|d| d.command(w, now))
-                    .collect();
+                let mut taken = false;
+                let mut answer = Vec::new();
+                for d in self.msc_ports.0[i].iter_mut().filter(|d| d.selected(ocr)) {
+                    taken = true;
+                    answer.extend(d.command(w, now));
+                }
+                if self.msc_frames.len() < self.msc_trace.0 && now >= self.msc_trace.1 {
+                    self.msc_frames.push(MscFrame {
+                        module: i as u8,
+                        ocr,
+                        word: w,
+                        taken,
+                        answer: answer.clone(),
+                        at: now,
+                    });
+                }
                 if let Some(frame) = self.msc_up_frame(b) {
                     let mut t = now + self.timing.msc_frame;
                     for v in answer {
@@ -1428,6 +1532,43 @@ mod tests {
         r.now += 576;
         r.tick();
         assert_eq!(ud(&r), 0x01_0001, "the second byte");
+    }
+
+    #[test]
+    fn a_command_frame_reaches_the_devices_its_chip_select_picks() {
+        struct Dev(u32);
+        impl MscDevice for Dev {
+            fn command(&mut self, _word: u32, _now: u64) -> Vec<u8> {
+                vec![(self.0 >> 8) as u8]
+            }
+            fn selected(&self, ocr: u32) -> bool {
+                (ocr ^ self.0) & msc::OCR_CSC == 0
+            }
+        }
+        let mut r = Regs::default();
+        r.msc_ports.0[0] = vec![Box::new(Dev(0x2904)), Box::new(Dev(0x0904))];
+        r.msc_trace = (3, 100);
+        let b = MSC_BASES[0];
+        // The first one is too early for the trace, the last one too many.
+        for (now, ocr) in [0x2904, 0x2904, 0x0100, 0x4904, 0x0904].iter().enumerate() {
+            r.now = 100 * now as u64;
+            for (a, v) in [(msc::OCR, *ocr), (msc::DC, 0x1E10)] {
+                for (k, x) in u32::to_le_bytes(v).into_iter().enumerate() {
+                    r.write(b + a + k as u32, x);
+                }
+            }
+        }
+        let seen: Vec<_> = (r.msc_frames.iter())
+            .map(|f| (f.at, f.ocr, f.word, f.taken, f.answer.as_slice()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (100, 0x2904, 0x1E10, true, &[0x29][..]),
+                (200, 0x0100, 0x1E10, true, &[0x09]),
+                (300, 0x4904, 0x1E10, false, &[])
+            ]
+        );
     }
 
     #[test]

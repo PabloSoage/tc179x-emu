@@ -23,6 +23,12 @@
 //!   for it is `0xE3ED`): [`CUT_REG_MASK`] / [`CUT_REG_ID`]. Which bit cuts which bank is
 //!   not known; either cuts both here.
 //!
+//! - **Two on one link.** An MEVD17.2 hangs both chips on MSC0 and tells them apart by the
+//!   chip select its command frames drive ([`MscStage::select`]): it writes `OCR` ahead of
+//!   each command (`0x800A_2CEA`), `0x2904` for one chip and `0x0904` for the other. It
+//!   sets up both and reads registers 1, 2, 4 and 0x0D back as above, so they are taken to
+//!   be the same kind of chip.
+//!
 //! An actuator with electronics of its own can answer on the line that drives it, by
 //! pulling it to ground for a time that is the message. The chip sees that as a short to
 //! ground: [`GroundKey`].
@@ -30,7 +36,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tc1797::periph::MscDevice;
+use tc1797::periph::{MscDevice, msc};
 
 /// The cut bits of the register.
 pub const CUT_BITS: u32 = 0x1800;
@@ -71,6 +77,9 @@ pub struct MscStage {
     pub frames: u64,
     /// Actuators that answer on their line.
     pub keys: Vec<GroundKey>,
+    /// The `OCR` value the firmware picks it with, on a link it shares; only the command
+    /// frame's chip select in it ([`msc::OCR_CSC`]) counts. `None`: it takes every frame.
+    pub select: Option<u32>,
     /// The registers, by address.
     regs: [u8; 32],
 }
@@ -83,6 +92,7 @@ impl MscStage {
             cut: Arc::new(AtomicBool::new(true)),
             frames: 0,
             keys: Vec::new(),
+            select: None,
             regs: [0; 32],
         }
     }
@@ -132,6 +142,11 @@ impl MscDevice for MscStage {
         }
         Vec::new()
     }
+
+    fn selected(&self, ocr: u32) -> bool {
+        self.select
+            .is_none_or(|own| (own ^ ocr) & msc::OCR_CSC == 0)
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +172,15 @@ mod tests {
             assert!(c.command(w, 0).is_empty(), "a write has no answer");
         }
         assert_eq!(c.command(0x1E10, 0), [0xFA, 0xFF, 0xFF, 0xF3]);
+    }
+
+    #[test]
+    fn a_chip_on_a_shared_link_takes_only_its_own_frames() {
+        let mut c = MscStage::new();
+        assert!(c.selected(0x2904) && c.selected(0x0904), "alone: all");
+        c.select = Some(0x2904);
+        assert!(c.selected(0x2904) && !c.selected(0x0904) && !c.selected(0x4904));
+        assert!(c.selected(0x2000), "nothing but the chip select counts");
     }
 
     #[test]
