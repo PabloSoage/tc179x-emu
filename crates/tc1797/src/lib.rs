@@ -13,6 +13,7 @@
 pub mod adc;
 pub mod asc;
 pub mod boot;
+pub mod bsl;
 pub mod can;
 pub mod census;
 pub mod dma;
