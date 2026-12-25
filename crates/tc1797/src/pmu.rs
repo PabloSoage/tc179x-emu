@@ -127,6 +127,14 @@ pub fn locate_cmd(addr: u32) -> Option<(usize, usize)> {
 }
 
 impl DataFlash {
+    /// A chip reset: the contents (and the report counters) stay, the command state goes.
+    pub(crate) fn chip_reset(&mut self) {
+        self.seq.clear();
+        self.page = None;
+        self.flags = 0;
+        self.busy_until = [0; 2];
+    }
+
     /// Read byte `addr`.
     #[must_use]
     pub fn read(&self, bank: usize, off: usize) -> u8 {
@@ -458,6 +466,18 @@ pub struct ProgFlash {
 }
 
 impl ProgFlash {
+    /// A chip reset: the installed passwords (and the report counters) stay, the command
+    /// state goes and the read protection is armed again. `[SUP]`: reads are open after
+    /// it, as after a start from the flash.
+    pub(crate) fn chip_reset(&mut self) {
+        *self = Self {
+            protection: Protection::new(self.protection.key),
+            ops: self.ops,
+            cmd_log: std::mem::take(&mut self.cmd_log),
+            ..Self::default()
+        };
+    }
+
     /// Is `addr` in the non-cached Program Flash command/array space (`A000_0000`, 4 MB)?
     /// Command sequences must use non-cached base addresses (UM §5.6.3.3), so a write to
     /// the cached mirror at `8000_0000` is not a command cycle.

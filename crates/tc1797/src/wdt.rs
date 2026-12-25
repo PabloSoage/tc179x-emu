@@ -86,6 +86,24 @@ impl Default for Wdt {
 }
 
 impl Wdt {
+    /// A chip reset at cycle `now`; the counts for the report go on.
+    pub(crate) fn chip_reset(&mut self, now: u64) {
+        self.settle(now);
+        *self = Self {
+            since: now,
+            last_service: now,
+            services: self.services,
+            openings: self.openings,
+            access_errors: self.access_errors,
+            overflows: self.overflows,
+            timeout_overflows: self.timeout_overflows,
+            longest_open: self.longest_open,
+            longest: self.longest,
+            overflow_span: self.overflow_span,
+            ..Self::default()
+        };
+    }
+
     /// CPU cycles per counter tick (f_FPI = f_CPU/2).
     fn div(&self) -> u64 {
         2 * if self.is { 256 } else { 16_384 }

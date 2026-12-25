@@ -78,6 +78,13 @@ impl Default for MultiCan {
     }
 }
 
+impl MultiCan {
+    /// A chip reset: the frames already sent stay for the host to take.
+    pub(crate) fn chip_reset(&mut self) {
+        self.stat = [0; MO_COUNT];
+    }
+}
+
 const MO_BASE: u32 = CAN_BASE + 0x1000;
 
 fn mo_reg(n: usize, off: u32) -> u32 {

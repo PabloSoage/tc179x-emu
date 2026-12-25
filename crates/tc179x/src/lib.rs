@@ -88,13 +88,13 @@ pub fn cli() -> ExitCode {
   tc179x boot --flash <image> [--entry ADDR] [--steps N] [--run-traps] [--profile] [--pc-list FILE]
               [--erase START..END] [--dump START..END FILE ...] [--watch ADDR]
               [--break ADDR[@SKIP]] [--probe ADDR] [--duty-scan] [--stop-leaving-flash] [--history N] [--no-ssw]
-              [--chipid VALUE]
+              [--chipid VALUE] [--sw-reset ENTRY[@LIMIT]]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--access-trace FROM:FILE] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
               [--timing shadow|arb|msc|program|erase|pprogram|perase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle] [--crank-at CYCLE]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--flash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--msc-stages M:OCR,...] [--msc-trace N[@CYCLE]] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-ssc M[/SSOC]] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--flash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] [--bsl] [--flash-password FILE] [--flash-out FILE] [--dflash-out FILE]
@@ -228,12 +228,19 @@ pub(crate) struct Opts {
     ltc_trace_only: Vec<(u8, u8)>,
     /// Interrupt priorities (false) and PCP channels (true) to log with their cycle.
     irq_trace: Vec<(bool, u8)>,
+    /// MSC command frames to list in the report, and from which cycle on.
+    msc_trace: (usize, u64),
     /// Attach the injector power-stage IC model to SSC0.
     psic: bool,
+    /// `--msc-stages`: the output-stage chips, each with its MSC module and the `OCR` value
+    /// that selects it.
+    msc_stages: Vec<(usize, u32)>,
     /// LIN slaves: ASC module and the `--lin` description.
     lin: Vec<(usize, String)>,
-    /// Attach the monitoring module model to SSC1.
+    /// Attach the monitoring module model.
     mm: bool,
+    /// Where it hangs: (SSC module, slave select).
+    mm_ssc: (usize, u16),
     /// Attach a CJ125 lambda-sensor interface: (SSC module, slave select).
     cj125: Option<(usize, u16)>,
     /// An LM74 thermometer on general-purpose pins: port, (clock, data, CS), °C.
@@ -251,6 +258,8 @@ pub(crate) struct Opts {
     /// Data flash image to start from (a real ECU's read, or a previous run's).
     dflash_in: Option<String>,
     chipid: Option<u32>,
+    /// Perform software resets: where the core starts again, and how many at most.
+    sw_reset: Option<(u32, usize)>,
     /// Where to write the data flash at the end of the run.
     dflash_out: Option<String>,
     /// Where to write the program flash at the end of the run (after a reflash). Never
@@ -284,7 +293,8 @@ pub(crate) struct Opts {
     echoes: Vec<tc1797::gpta_io::Echo>,
     /// `--pulse-train`: unit, input line, (high, low) µs per step.
     pulse_trains: Vec<PulseTrainOpt>,
-    /// `--stage-key`: MSC module, and the actuator that answers on its output there.
+    /// `--stage-key`: MSC module (with `--msc-stages`, which chip of the list), and the
+    /// actuator that answers on its output there.
     stage_keys: Vec<(usize, board::mscstage::GroundKey)>,
     /// Injector outputs (unit, LTC; active low) driving the closed-loop engine model.
     engine: Vec<(usize, u8)>,
@@ -359,9 +369,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         ltc_trace: 0,
         ltc_trace_only: Vec::new(),
         irq_trace: Vec::new(),
+        msc_trace: (0, 0),
         psic: false,
+        msc_stages: Vec::new(),
         lin: Vec::new(),
         mm: false,
+        mm_ssc: (1, MM_SELECT),
         cj125: None,
         lm74: None,
         mm_reply: Vec::new(),
@@ -371,6 +384,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         t15_off_at: None,
         dflash_in: None,
         chipid: None,
+        sw_reset: None,
         dflash_out: None,
         flash_out: None,
         bsl: false,
@@ -506,6 +520,10 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                 }
             }
             "--psic" => o.psic = true,
+            "--msc-stages" => {
+                let v = it.next().ok_or("--msc-stages needs M:OCR,...")?;
+                o.msc_stages = parse_msc_stages(v)?;
+            }
             "--lin" => {
                 let v = it.next().ok_or("--lin needs M:ID=HEX,...")?;
                 let (m, rest) = v.split_once(':').ok_or("--lin takes M:ID=HEX[/c|/e],...")?;
@@ -526,6 +544,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                 o.mm = true;
             }
             "--chipid" => o.chipid = Some(parse_u32(it.next().ok_or("--chipid needs a value")?)?),
+            "--sw-reset" => {
+                let v = it.next().ok_or("--sw-reset needs ENTRY[@LIMIT]")?;
+                let (e, n) = v.split_once('@').unwrap_or((v, "8"));
+                let n = n.parse().map_err(|e| format!("--sw-reset {v:?}: {e}"))?;
+                o.sw_reset = Some((parse_u32(e)?, n));
+            }
             "--dflash" => o.dflash_in = Some(it.next().ok_or("--dflash needs FILE")?.clone()),
             "--dflash-out" => {
                 o.dflash_out = Some(it.next().ok_or("--dflash-out needs FILE")?.clone());
@@ -579,6 +603,21 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                 o.mm = true;
             }
             "--mm" => o.mm = true,
+            "--mm-ssc" => {
+                let v = it.next().ok_or("--mm-ssc needs M[/SSOC], e.g. 0/0x4000")?;
+                let (m, ss) = match v.split_once('/') {
+                    Some((m, ss)) => (m, parse_u32(ss)?),
+                    None => (v.as_str(), u32::from(MM_SELECT)),
+                };
+                let m: usize = m
+                    .parse()
+                    .ok()
+                    .filter(|&m| m < 2)
+                    .ok_or("--mm-ssc: module 0 or 1")?;
+                let ss = u16::try_from(ss).map_err(|e| format!("--mm-ssc {v:?}: {e}"))?;
+                o.mm_ssc = (m, ss);
+                o.mm = true;
+            }
             "--mm-answers" => {
                 let f = it.next().ok_or("--mm-answers needs FILE or 16 words")?;
                 o.mm_answers = Some(read_answers(f)?);
@@ -633,6 +672,12 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                 o.ssc_trace_from = from
                     .parse()
                     .map_err(|e| format!("--ssc-trace {v:?}: {e}"))?;
+            }
+            "--msc-trace" => {
+                let v = it.next().ok_or("--msc-trace needs N[@CYCLE]")?;
+                let (n, from) = v.split_once('@').unwrap_or((v, "0"));
+                let bad = |e| format!("--msc-trace {v:?}: {e}");
+                o.msc_trace = (n.parse().map_err(bad)?, from.parse().map_err(bad)?);
             }
             "--periph" => {
                 let v = it.next().ok_or("--periph needs START..END")?;
@@ -1049,7 +1094,7 @@ fn read_answers(path: &str) -> Result<[u32; 16], String> {
 
 /// Slave select of the power-stage IC on SSC0 (`SSOC` as the firmware sets it for it).
 const PSIC_SELECT: u16 = 0x0100;
-/// Slave select of the monitoring module on SSC1.
+/// Slave select of the monitoring module, on SSC1 unless `--mm-ssc` says otherwise.
 const MM_SELECT: u16 = 0x4000;
 
 /// The passwords of the flash's read protection: two little-endian words for both 2 MB
@@ -1145,33 +1190,42 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     }
     // The monitoring module's shut-off line (WDA) cuts the power stages of the PSIC.
     let wda = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The output-stage chips: those `--msc-stages` lists, or with `--psic` one alone on each
+    // MSC. A register of the first one is the function computer's own shut-off path
+    // (`[SUP]` for a list: which chip has it there is not known).
+    let stages: Vec<(usize, Option<u32>)> = if !o.msc_stages.is_empty() {
+        o.msc_stages.iter().map(|&(m, s)| (m, Some(s))).collect()
+    } else if o.psic {
+        vec![(0, None), (1, None)]
+    } else {
+        Vec::new()
+    };
+    let mut stage_cut = None;
+    for (n, &(module, select)) in stages.iter().enumerate() {
+        let mut stage = board::mscstage::MscStage::new();
+        stage.select = select;
+        stage.keys = o
+            .stage_keys
+            .iter()
+            .filter(|k| k.0 == n)
+            .map(|k| k.1)
+            .collect();
+        stage_cut.get_or_insert_with(|| stage.cut.clone());
+        m.attach_msc(module, Box::new(stage));
+    }
     if o.psic {
         let mut ic = board::psic::PowerStageIc::new(PSIC_SELECT);
         if o.mm {
             ic.wda = Some(wda.clone());
         }
-        // The two output-stage chips; a register of the one on MSC0 is the function
-        // computer's own shut-off path.
-        for module in 0..2 {
-            let mut stage = board::mscstage::MscStage::new();
-            stage.keys = o
-                .stage_keys
-                .iter()
-                .filter(|k| k.0 == module)
-                .map(|k| k.1)
-                .collect();
-            if module == 0 {
-                ic.stage_cut = Some(stage.cut.clone());
-            }
-            m.attach_msc(module, Box::new(stage));
-        }
+        ic.stage_cut = stage_cut;
         m.attach_ssc(0, Box::new(ic));
     }
     for (asc, v) in &o.lin {
         m.attach_asc(*asc, Box::new(board::lin::LinSlave::parse(v)?));
     }
     if o.mm {
-        let mut mm = board::mm::MonitoringModule::new(MM_SELECT);
+        let mut mm = board::mm::MonitoringModule::new(o.mm_ssc.1);
         wda.store(mm.wda(), std::sync::atomic::Ordering::Relaxed);
         mm.wda_line = wda;
         mm.t15 = o.t15;
@@ -1183,7 +1237,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         if let Some(t) = o.mm_answers {
             mm.set_answers(t);
         }
-        m.attach_ssc(1, Box::new(mm));
+        m.attach_ssc(o.mm_ssc.0, Box::new(mm));
     }
     for &(p, n, l) in &o.pins {
         m.set_pin(p, n, Some(l));
@@ -1201,9 +1255,13 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         m.attach_ssc(k, Box::new(tc1797::periph::ConstReply { ssoc, word }));
     }
     m.ssc_trace_from(o.ssc_trace_from);
+    m.set_msc_trace(o.msc_trace.0, o.msc_trace.1);
     m.use_jit = !o.no_jit && o.probe.is_none();
     m.set_chipid(o.chipid);
     m.protect_flash(o.flash_password);
+    if let Some((entry, limit)) = o.sw_reset {
+        m.set_sw_reset(entry, limit);
+    }
     if let Some(i) = &o.images {
         m.load_dflash(&i.1);
     } else if let Some(f) = &o.dflash_in {
@@ -1946,6 +2004,26 @@ fn boot(args: &[String]) -> Result<(), String> {
             );
         }
     }
+    if let Some(r) = &m.sw_reset {
+        println!(
+            "  software resets: {}{}",
+            r.log.len(),
+            if r.log.len() == r.limit {
+                " (the limit: later requests are ignored)"
+            } else {
+                ""
+            }
+        );
+        for h in &r.log {
+            println!(
+                "    {:.3} ms (cycle {}): pc {:#010x}, return address {:#010x}",
+                h.cycle as f64 / F_CPU * 1e3,
+                h.cycle,
+                h.pc,
+                h.ra
+            );
+        }
+    }
     for h in &m.watch_hits {
         let (pc, a, v) = (h.pc, h.addr, h.value);
         if pc & 0xFF00_0000 == tc1797::PCP_PC_TAG {
@@ -2081,6 +2159,26 @@ fn boot(args: &[String]) -> Result<(), String> {
             println!(
                 "    ssc{} @{:>10} ssoc {:04x} tx {:04x} rx {:04x}",
                 f.module, f.at, f.ssoc, f.tx, f.rx
+            );
+        }
+    }
+    if o.msc_trace.0 > 0 {
+        println!(
+            "  msc: first command frames (from cycle {}) and their answers:",
+            o.msc_trace.1
+        );
+        for f in m.msc_frames() {
+            println!(
+                "    msc{} @{:>10} ocr {:04x} dc {:04x} {}",
+                f.module,
+                f.at,
+                f.ocr,
+                f.word,
+                if f.taken {
+                    format!("{:02x?}", f.answer)
+                } else {
+                    "no chip selected".to_string()
+                }
             );
         }
     }
@@ -3101,6 +3199,29 @@ fn parse_adc_crank(v: &str) -> Result<tc1797::adc::CrankInput, String> {
 
 /// A `--pulse-train`: GPTA unit, input line, (high, low) µs per step.
 type PulseTrainOpt = (usize, u8, Vec<(f64, f64)>);
+
+/// `M:OCR,...`: an output-stage chip on MSC module `M` for each item, picked by the command
+/// frame's chip select in `OCR`; two on one module must differ in it.
+fn parse_msc_stages(v: &str) -> Result<Vec<(usize, u32)>, String> {
+    let bad = || {
+        format!(
+            "--msc-stages {v:?}: expected M:OCR,... (M 0 or 1, another command chip select for each on it), e.g. 0:0x2904,0:0x0904"
+        )
+    };
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    for s in v.split(',') {
+        let (m, ocr) = s.split_once(':').ok_or_else(bad)?;
+        let m: usize = m.parse().ok().filter(|&m| m < 2).ok_or_else(bad)?;
+        let ocr = parse_u32(ocr)?;
+        let clash =
+            |&(n, x): &(usize, u32)| n == m && (x ^ ocr) & tc1797::periph::msc::OCR_CSC == 0;
+        if out.iter().any(clash) {
+            return Err(bad());
+        }
+        out.push((m, ocr));
+    }
+    Ok(out)
+}
 
 /// `M.OUT@LOW_MS:HIGH_MS`: on output `OUT` of the output-stage chip on MSC module `M`, an
 /// actuator that keys its line to ground, over and over.
