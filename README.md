@@ -305,6 +305,9 @@ tc179x serve --flash your.hex [--port N] [--flat-out]
 
 # A Scanmatik SM3 as opendash talks to it (port 777 on all interfaces):
 tc179x sm3 --flash your.hex [--bind ADDR] [--port N] [--sm3-lose N]
+
+# The same, with the ECU waiting in its CAN bootstrap loader for a flashing tool:
+tc179x sm3 --flash original.bin --bsl --flash-out flashed.bin
 ```
 
 All three take the `boot` options (bench inputs, engine model, `--hold`, `--can-rx`), boot
@@ -316,7 +319,7 @@ segmented answers that never complete (what Wi-Fi does to them in the car). Real
 a stderr line every ten seconds says how close the run keeps to it (about 0.9 with the
 JIT on a Ryzen 9 9950X3D).
 
-Windows tools that speak J2534 (PIWIS-style testers, GDS2, PCMflash…) reach the same
+Windows tools that speak J2534 (PIWIS-style testers, GDS2…) reach the same
 emulated SM3 through `tc179x_j2534.dll` (`crates/j2534`), a pass-thru DLL of its own.
 Build it for the application's bitness and register it, as administrator, where the
 application runs:
@@ -329,6 +332,23 @@ cargo build --release -p j2534 --target i686-pc-windows-msvc   # 32-bit tools
 It carries CAN and ISO 15765 (flow control, pass/block filters, padding, loopback,
 periodic messages); `cargo run -p j2534 --example uds -- HOST:PORT 22F189 1003` talks
 UDS through it to a running `tc179x sm3`.
+
+### Flashing the emulated ECU
+
+With `--bsl` the ECU starts in the TC1797's own CAN bootstrap loader, as on a bench with
+the boot pins held, instead of in its firmware. A tool downloads its flasher, the emulated
+core runs it, and it erases and programs the flash with the chip's command sequences.
+`--flash-out` and `--dflash-out` keep the result in new files a second after the last
+write; a file that already exists is refused and the input is never touched.
+`--flash-password FILE` installs the flash's read protection (two 32-bit words, or two for
+each 2 MB bank): until the tool gives them, reads return nothing and erase and program end
+in a protection error. The J2534 library drives the adapter's pins; pin 15 switches the
+ECU's supply (to ground, on; let go, off), which is an assumption about the bench cable.
+
+`crates/tc179x/tests/flasher.rs` does it from end to end with a flasher of its own. **No
+commercial flashing tool has been tried yet.** Not modelled: the ASC (K-line) loader behind
+the adapter, the sector write locks and the user configuration blocks, the bus error of a
+blocked read (it reads 0), and which adapter outputs drive the boot pins (hence `--bsl`).
 
 ### MCP server
 

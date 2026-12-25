@@ -97,7 +97,7 @@ pub fn cli() -> ExitCode {
               [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--flash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
-  tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] [--bsl] [--flash-out FILE] [--dflash-out FILE]
+  tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] [--bsl] [--flash-password FILE] [--flash-out FILE] [--dflash-out FILE]
               (Scanmatik SM3 for opendash; --bsl starts the ECU in its CAN bootstrap loader, for a flashing tool)
   tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
   tc179x mcp                                                         (MCP server on stdio)
@@ -258,6 +258,8 @@ pub(crate) struct Opts {
     flash_out: Option<String>,
     /// `sm3`: every power-on ends in the bootstrap loader, not in the firmware.
     bsl: bool,
+    /// Passwords of the flash's read protection, for each 2 MB bank that has it.
+    flash_password: [Option<[u32; 2]>; 2],
     /// Program and data flash to use instead of the files' (a chip switched on again).
     images: Option<std::sync::Arc<(Vec<u8>, Vec<u8>)>>,
     /// Constant-reply slaves: (module, slave select or any, word).
@@ -372,6 +374,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         dflash_out: None,
         flash_out: None,
         bsl: false,
+        flash_password: [None; 2],
         images: None,
         ssc_reply: Vec::new(),
         watch: None,
@@ -915,6 +918,10 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
             }
             "--flat-out" => o.flat_out = true,
             "--bsl" => o.bsl = true,
+            "--flash-password" => {
+                o.flash_password =
+                    read_flash_password(it.next().ok_or("--flash-password needs FILE")?)?;
+            }
             other if !other.starts_with("--") => o.args.push(other.to_string()),
             other => return Err(format!("unexpected argument {other:?}")),
         }
@@ -1044,6 +1051,22 @@ fn read_answers(path: &str) -> Result<[u32; 16], String> {
 const PSIC_SELECT: u16 = 0x0100;
 /// Slave select of the monitoring module on SSC1.
 const MM_SELECT: u16 = 0x4000;
+
+/// The passwords of the flash's read protection: two little-endian words for both 2 MB
+/// banks (8 bytes), or two for each (16 bytes). `[SUP]`: the order in the file. The
+/// messages never show its contents.
+fn read_flash_password(path: &str) -> Result<[Option<[u32; 2]>; 2], String> {
+    let b = std::fs::read(path).map_err(|e| format!("--flash-password {path}: {e}"))?;
+    let w: Vec<u32> = b
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    match (b.len(), &w[..]) {
+        (8, &[a, b]) => Ok([Some([a, b]); 2]),
+        (16, &[a, b, c, d]) => Ok([Some([a, b]), Some([c, d])]),
+        (n, _) => Err(format!("--flash-password {path}: {n} bytes, want 8 or 16")),
+    }
+}
 
 /// The image in the file at `path` with the changes `--erase` and `--poke` make to it.
 pub(crate) fn flash_image(o: &Opts, path: &str) -> Result<Vec<u8>, String> {
@@ -1180,6 +1203,7 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     m.ssc_trace_from(o.ssc_trace_from);
     m.use_jit = !o.no_jit && o.probe.is_none();
     m.set_chipid(o.chipid);
+    m.protect_flash(o.flash_password);
     if let Some(i) = &o.images {
         m.load_dflash(&i.1);
     } else if let Some(f) = &o.dflash_in {

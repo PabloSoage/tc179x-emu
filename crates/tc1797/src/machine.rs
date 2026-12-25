@@ -216,6 +216,8 @@ pub struct Machine {
     /// Program flash changed since code was last translated: drop the translations
     /// before the next translated run.
     flash_changed: bool,
+    /// Bytes read from a flash whose read protection blocks it.
+    pub blocked_reads: u64,
 }
 
 /// Result of running the AOT engine for a slice of quiet TriCore steps.
@@ -379,6 +381,7 @@ impl Machine {
             aot: None,
             aot_active: false,
             flash_changed: false,
+            blocked_reads: 0,
         };
         m.regs.port_reset();
         m.regs.scu_reset();
@@ -546,6 +549,12 @@ impl Machine {
             j.clear_cache();
         }
         self.regs.latch.insert(crate::scu::STSTAT, 0x40);
+        // Not an internal start: a protected flash cannot be read either. `[CIT]` UM
+        // §5.6.5.1.
+        for f in &mut self.regs.pflash {
+            f.protection.blocked = f.protection.key.is_some();
+        }
+        self.map_flash();
         *self.cpu = Cpu::reset(crate::bsl::BSL_START);
     }
 
@@ -557,6 +566,18 @@ impl Machine {
             && let Some(j) = self.jit.as_mut()
         {
             j.clear_cache();
+            let len = crate::pmu::BANK2M;
+            for (k, f) in self.regs.pflash.iter().enumerate() {
+                for view in [map::FLASH_LINK_BASE, map::PFLASH.start] {
+                    let start = view + (k * len) as u32;
+                    if f.protection.blocked {
+                        j.pages.unmap_region(start, len as u32);
+                    } else {
+                        let bytes = self.flash[k * len..].as_ptr();
+                        j.pages.map_region(start, len as u32, bytes, false);
+                    }
+                }
+            }
         }
         if self.pflash_ops().0 + self.pflash_ops().1 > 0 {
             self.aot = None;
@@ -574,7 +595,8 @@ impl Machine {
         };
         let now = self.regs.now;
         let t = self.regs.timing;
-        if let Some(eff) = self.regs.pflash.command(off, value, now, &t) {
+        let bank = &mut self.regs.pflash[off / crate::pmu::BANK2M];
+        if let Some(eff) = bank.command(off, value, now, &t) {
             self.apply_pflash(&eff);
         }
     }
@@ -607,13 +629,57 @@ impl Machine {
     /// Page programs and sector erases the Program Flash has done (for reports).
     #[must_use]
     pub fn pflash_ops(&self) -> (u64, u64) {
-        self.regs.pflash.ops
+        let [a, b] = &self.regs.pflash;
+        (a.ops.0 + b.ops.0, a.ops.1 + b.ops.1)
     }
 
     /// The first command cycles seen by the Program Flash: (cycle, byte offset, value).
     #[must_use]
-    pub fn pflash_cmd_log(&self) -> &[(u64, u32, u32)] {
-        &self.regs.pflash.cmd_log
+    pub fn pflash_cmd_log(&self) -> Vec<(u64, u32, u32)> {
+        let mut log: Vec<_> = self
+            .regs
+            .pflash
+            .iter()
+            .flat_map(|f| f.cmd_log.iter().copied())
+            .collect();
+        log.sort_by_key(|c| c.0);
+        log
+    }
+
+    /// Install read protection with these passwords in each 2 MB bank that has one, as a
+    /// chip comes out of its boot ROM started from its flash: reads allowed, erase and
+    /// program refused until a tool gives the passwords ([`crate::pmu::Protection`]).
+    pub fn protect_flash(&mut self, keys: [Option<[u32; 2]>; 2]) {
+        for (f, key) in self.regs.pflash.iter_mut().zip(keys) {
+            f.protection = crate::pmu::Protection::new(key);
+        }
+        self.map_flash();
+    }
+
+    /// Let the fast accesses see the flash banks that can be read, and only those. The
+    /// JIT's own tables follow before its next run.
+    fn map_flash(&mut self) {
+        for (k, f) in self.regs.pflash.iter().enumerate() {
+            let kind = if f.protection.blocked {
+                PAGE_SLOW
+            } else {
+                PAGE_FLASH
+            };
+            let len = crate::pmu::BANK2M as u32;
+            let first = (map::PFLASH.start + k as u32 * len) >> 16;
+            for p in first..first + (len >> 16) {
+                self.pages[p as usize] = kind;
+                self.fast_pages[p as usize] = kind;
+            }
+        }
+        self.flash_changed = true;
+    }
+
+    /// Whether the read protection keeps the flash byte at `off` from being read.
+    fn flash_blocked(&self, off: usize) -> bool {
+        self.regs.pflash[off / crate::pmu::BANK2M]
+            .protection
+            .blocked
     }
 
     /// The ADC kernels (set channel inputs with [`crate::adc::Adc::set_input`]).
@@ -1521,6 +1587,11 @@ impl Machine {
             return self.regs.dflash.read(bank, off);
         }
         if let Some(off) = Self::flash_offset(addr) {
+            if self.flash_blocked(off) {
+                // `[SUP]`: the chip answers with a bus error trap, not modelled.
+                self.blocked_reads += 1;
+                return 0;
+            }
             return self.flash[off];
         }
         if let Some((i, off)) = self.ram_slot(addr) {
@@ -1687,6 +1758,14 @@ impl Machine {
                 c.write(a, value, self.cur_pc);
             }
             self.regs.write(a, value);
+            if let Some(k) = crate::pmu::FCON.iter().position(|&r| r + 2 == a) {
+                let p = &mut self.regs.pflash[k].protection;
+                let was = p.blocked;
+                p.write_fcon(u32::from(value) << 16);
+                if p.blocked != was {
+                    self.map_flash();
+                }
+            }
             if !self.regs.dma.queue.is_empty() {
                 self.dma_service();
             }
@@ -1969,6 +2048,59 @@ mod tests {
         assert!(m.is_fetchable(0xD400_0000));
         assert!(!m.is_fetchable(0xD400_A000), "40 KB");
         assert_eq!(m.read32(0xD000_0010), 0, "the data scratchpad is another");
+    }
+
+    /// After a bootstrap start a protected flash reads nothing and takes no erase until
+    /// the passwords are given; started from its flash it reads as always.
+    #[test]
+    fn a_protected_flash_opens_with_its_passwords() {
+        const F: u32 = 0xA000_0000;
+        let mut m = Machine::new(&[0x5A; 0x100], 0x8000_0000);
+        m.protect_flash([Some([1, 2]), None]);
+        assert_eq!(m.read32(F), 0x5A5A_5A5A, "internal start");
+        m.start_bootstrapped(&[]);
+        assert_eq!(m.read32(F), 0);
+        assert_eq!(m.read32(0x8000_0000), 0, "cached view");
+        assert_eq!(m.blocked_reads, 8);
+        assert_eq!(m.read32(crate::pmu::FCON[0]) >> 16 & 7, 7);
+        assert_eq!(
+            m.read32(crate::pmu::FSR1) >> 16,
+            0,
+            "the other bank is open"
+        );
+        for (o, v) in [
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+            (0x553C, 0),
+            (0xAAA8, 1),
+            (0xAAA8, 2),
+            (0x5558, 8),
+        ] {
+            m.write32(F + o, v);
+        }
+        assert_eq!(m.read32(F), 0, "until FCON.DDF is cleared");
+        m.write32(crate::pmu::FCON[0], 0x606);
+        assert_eq!(m.read32(F), 0x5A5A_5A5A);
+        assert_eq!(m.flash()[0], 0x5A);
+    }
+
+    /// Each 2 MB bank has its own status register.
+    #[test]
+    fn the_second_bank_answers_in_its_own_status() {
+        let mut m = Machine::new(&[0x5A; 0x40_0000], 0x8000_0000);
+        for (o, v) in [
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+            (0x5554, 0x80),
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+            (0, 0x30),
+        ] {
+            m.write32(0xA020_0000 + o, v);
+        }
+        assert_eq!(m.read32(crate::pmu::FSR1) & 1, 1, "busy");
+        assert_eq!(m.read32(crate::pmu::FSR) & 1, 0);
+        assert_eq!((m.flash()[0], m.flash()[0x20_0000]), (0x5A, 0));
     }
 
     /// Code in flash that has been translated runs as reprogrammed after a reflash, with

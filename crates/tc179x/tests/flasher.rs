@@ -130,6 +130,9 @@ fn a_tool_reflashes_the_ecu_through_the_bootstrap_loader() {
     let path = |n: &str| dir.join(n).display().to_string();
     let original = vec![0x5Au8; 0x4_0000];
     std::fs::write(path("in.bin"), &original).unwrap();
+    const PASSWORD: [u32; 2] = [0x1357_9BDF, 0x0246_8ACE];
+    let words: Vec<u8> = PASSWORD.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(path("password.bin"), words).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -140,6 +143,7 @@ fn a_tool_reflashes_the_ecu_through_the_bootstrap_loader() {
         let mut c = Command::new(env!("CARGO_BIN_EXE_tc179x"));
         c.args(["sm3", "--flash", &input, "--bsl", "--flash-out", &out])
             .args(["--bind", "127.0.0.1", "--port", &port])
+            .args(["--flash-password", &path("password.bin")])
             .args(["--timing", "perase=20000", "--timing", "pprogram=2000"])
             .stderr(Stdio::piped());
         c
@@ -167,9 +171,28 @@ fn a_tool_reflashes_the_ecu_through_the_bootstrap_loader() {
     for (i, b) in data.iter_mut().enumerate() {
         *b = (i as u8) ^ 0xA5;
     }
-    let image = flasher(&reflash(0x8000, 0x8100, &data));
-    assert!(download(&dev, ch, &image), "the loader acknowledges");
+    // Without the passwords the flash refuses; the next power-on starts clean.
+    let locked = flasher(&reflash(0x2_0000, 0x2_0000, &data));
+    assert!(download(&dev, ch, &locked), "the loader acknowledges");
+    std::thread::sleep(Duration::from_millis(1500));
     let out = path("out.bin");
+    assert!(!std::path::Path::new(&out).exists(), "nothing was written");
+    dev.pin(15, 0xFFFF_FFFE).unwrap();
+    let unlocked = |sector, page| {
+        const F: u32 = 0xA000_0000;
+        let mut t = vec![
+            (F + 0x5554, 0xAA),
+            (F + 0xAAA8, 0x55),
+            (F + 0x553C, 0),
+            (F + 0xAAA8, PASSWORD[0]),
+            (F + 0xAAA8, PASSWORD[1]),
+            (F + 0x5558, 0x08),
+        ];
+        t.extend(reflash(sector, page, &data));
+        flasher(&t)
+    };
+    let image = unlocked(0x8000, 0x8100);
+    assert!(download(&dev, ch, &image), "the loader acknowledges");
     wait_for("the flash is saved", || std::path::Path::new(&out).exists());
     let flashed = std::fs::read(&out).unwrap();
     assert_eq!(flashed.len(), 4 << 20);
@@ -177,13 +200,17 @@ fn a_tool_reflashes_the_ecu_through_the_bootstrap_loader() {
     assert!(flashed[0x8000..0x8100].iter().all(|&b| b == 0), "erased");
     assert_eq!(flashed[0x8100..0x8200], data, "programmed");
     assert!(flashed[0x8200..0xC000].iter().all(|&b| b == 0), "erased");
-    assert_eq!(flashed[0xC000..0x4_0000], original[0xC000..], "after");
+    assert_eq!(
+        flashed[0xC000..0x4_0000],
+        original[0xC000..],
+        "after, and the sector refused without passwords"
+    );
 
     // Off, nobody answers; on again, the loader does and the flash kept what it had.
     dev.pin(15, 0xFFFF_FFFF).unwrap();
     assert!(!download(&dev, ch, &image), "switched off");
     dev.pin(15, 0xFFFF_FFFE).unwrap();
-    let second = flasher(&reflash(0x1_0000, 0x1_0000, &data));
+    let second = unlocked(0x1_0000, 0x1_0000);
     assert!(download(&dev, ch, &second), "on again");
     let now = || std::fs::read(&out).unwrap_or_default();
     wait_for("the second write is saved", || {

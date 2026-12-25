@@ -648,7 +648,7 @@ pub struct Regs {
     /// Data flash (EEPROM emulation) and its command state.
     pub dflash: crate::pmu::DataFlash,
     /// Program flash command state (the array lives in the [`crate::Machine`]).
-    pub pflash: crate::pmu::ProgFlash,
+    pub pflash: [crate::pmu::ProgFlash; 2],
     /// SSC frames finished whose receive request is still to be raised, per module.
     ssc_rx_pending: [u32; 2],
     /// Devices on the SSC modules.
@@ -1080,8 +1080,18 @@ impl Regs {
             return b;
         }
         if a & !3 == crate::pmu::FSR {
-            let fsr = self.dflash.fsr(self.now) | self.pflash.fsr(self.now);
+            let fsr = self.dflash.fsr(self.now) | self.pflash[0].fsr(self.now);
             return (fsr >> (8 * (a & 3))) as u8;
+        }
+        if a & !3 == crate::pmu::FSR1 {
+            return (self.pflash[1].fsr(self.now) >> (8 * (a & 3))) as u8;
+        }
+        if let Some(k) = crate::pmu::FCON.iter().position(|&r| r + 2 == a) {
+            let p = &self.pflash[k].protection;
+            if p.key.is_some() {
+                let latch = self.latch.get(a);
+                return latch & !7 | (p.fcon() >> 16) as u8;
+            }
         }
         if let Some(b) = self.timed_byte(a) {
             return b;

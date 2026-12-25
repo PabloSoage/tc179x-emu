@@ -317,8 +317,8 @@ impl RealTimeEcu {
                     return Some(e);
                 }
             };
-            let start = Instant::now();
-            let c0 = ecu.cycles();
+            let mut start = Instant::now();
+            let mut c0 = ecu.cycles();
             ecu.take_sent();
             let mut inbound: VecDeque<(u64, Frame)> = VecDeque::new();
             while !stop2.load(Ordering::Relaxed) {
@@ -326,6 +326,9 @@ impl RealTimeEcu {
                     ecu.pin(pin, level);
                     // What was on its way belongs to the ECU before the switch.
                     inbound.clear();
+                    // Starting the ECU takes time of its own: count from here.
+                    start = Instant::now();
+                    c0 = ecu.cycles();
                 }
                 while let Ok(f) = ecu_rx.try_recv() {
                     let now = ecu.cycles();

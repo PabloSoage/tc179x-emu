@@ -187,6 +187,7 @@ impl FlashBench {
         let mut m = Machine::new(&self.flash, 0);
         *m.timing_mut() = self.o.timing;
         m.load_dflash(&self.dflash);
+        m.protect_flash(self.o.flash_password);
         m.start_bootstrapped(image);
         self.ops = [0; 4];
         self.state = State::Downloaded(Box::new(MachineEcu::new(m, BSL_NODE)));
@@ -203,6 +204,8 @@ fn save(what: &str, option: &str, to: Option<&Path>, bytes: &[u8], last: &mut Ve
         return;
     }
     match to {
+        // The firmware writes its data flash all the time: nothing to tell.
+        None if what == "dflash" => {}
         None => eprintln!("{what} written, not kept: no {option}"),
         Some(p) => match write_whole(p, bytes) {
             Ok(()) => eprintln!("{what} written, kept in {}", p.display()),

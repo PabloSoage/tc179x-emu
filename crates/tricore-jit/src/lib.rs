@@ -204,6 +204,14 @@ impl PageTables {
         }
     }
 
+    /// Send every access to `[va_start, va_start + len)` through the slow helpers.
+    pub fn unmap_region(&mut self, va_start: u32, len: u32) {
+        let first = (va_start >> 13) as usize;
+        let pages = first..first + (len >> 13) as usize;
+        self.read[pages.clone()].fill(0);
+        self.write[pages].fill(0);
+    }
+
     /// Mark an 8 KB page as slow-write (e.g., because it contains compiled code).
     #[inline]
     pub fn protect_write_page(&mut self, addr: u32) {

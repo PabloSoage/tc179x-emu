@@ -27,6 +27,21 @@ pub const BANKS: [u32; 2] = [0xAFE0_0000, 0xAFE1_0000];
 pub const PAGE: usize = 128;
 /// FSR address (`FLASH0_FSR`). `[CIT]` UM p. 469 (offset 1010H from the flash module).
 pub const FSR: u32 = 0xF800_2010;
+/// `FLASH1_FSR`: the second 2 MB of program flash belong to PMU1, with registers of its
+/// own. `[CIT]` UM Table 5-12.
+pub const FSR1: u32 = 0xF800_4010;
+/// `FLASH0_FCON` and `FLASH1_FCON`. `[CIT]` UM Tables 5-11 and 5-12.
+pub const FCON: [u32; 2] = [0xF800_2014, 0xF800_4014];
+/// `FCON` bits: read protection active, code fetch and data read disabled. `[CIT]` UM
+/// §5.6.3.8.
+pub mod fcon {
+    /// Read protection active.
+    pub const RPA: u32 = 1 << 16;
+    /// Code fetches from the flash disabled.
+    pub const DCF: u32 = 1 << 17;
+    /// Data reads from the flash disabled.
+    pub const DDF: u32 = 1 << 18;
+}
 /// How long a page program keeps the bank busy, in CPU cycles: t_PR max 5 ms per page at
 /// f_CPU = 180 MHz. `[CIT]` TC1797 Data Sheet V1.1, Table 34 flash parameters (PDF
 /// p. 188); only a maximum is given, so the model uses it.
@@ -303,10 +318,16 @@ pub mod pfsr {
     pub const SQER: u32 = 1 << 10;
     /// Protection error.
     pub const PROER: u32 = 1 << 11;
+    /// Protection installed.
+    pub const PROIN: u32 = 1 << 16;
+    /// Read protection installed.
+    pub const RPROIN: u32 = 1 << 18;
+    /// Read protection disabled for now, by password.
+    pub const RPRODIS: u32 = 1 << 19;
 }
 
 /// The size of the two 2 MB banks the TC1797's 4 MB PFlash is split into (PMU0 and PMU1).
-const BANK2M: usize = 0x20_0000;
+pub const BANK2M: usize = 0x20_0000;
 
 /// What a completed PFlash command does to the program-flash array, for the Machine to
 /// apply to its `flash` vector (with the usual JIT/AOT invalidation).
@@ -349,12 +370,81 @@ fn pflash_phys_sector(o: usize) -> (usize, usize) {
     (o & !(64 * 1024 - 1), 64 * 1024)
 }
 
+/// The read protection of one 2 MB bank: user 0's two passwords, installed and confirmed
+/// in its configuration block. While it is active, erase and program end in a protection
+/// error, and after a bootstrap start reads are blocked too. `[CIT]` UM §5.6.5.1. The
+/// sector locks of the three users (UCB0–2) are not modelled.
+#[derive(Clone, Debug, Default)]
+pub struct Protection {
+    /// The passwords; `None` when no protection is installed.
+    pub key: Option<[u32; 2]>,
+    /// Disabled by the right passwords, until Resume Protection or the next reset.
+    pub open: bool,
+    /// A wrong password was given: no other is accepted until the next reset.
+    refused: bool,
+    /// Reads and fetches are disabled (`FCON.DDF` and `DCF`).
+    pub blocked: bool,
+}
+
+impl Protection {
+    /// The state after a start from the flash itself.
+    #[must_use]
+    pub fn new(key: Option<[u32; 2]>) -> Self {
+        Self {
+            key,
+            ..Self::default()
+        }
+    }
+
+    /// Whether erase and program are refused.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.key.is_some() && !self.open
+    }
+
+    /// One of the two password commands; `read` for Disable Read Protection. False on a
+    /// protection error. Without a protection installed any password is taken `[SUP]`.
+    fn unlock(&mut self, given: [u32; 2], read: bool) -> bool {
+        let Some(key) = self.key else { return true };
+        if self.refused || key != given {
+            self.refused = true;
+            return false;
+        }
+        self.open |= read;
+        true
+    }
+
+    /// `FCON`'s protection bits.
+    #[must_use]
+    pub fn fcon(&self) -> u32 {
+        let mut v = 0;
+        if self.active() {
+            v |= fcon::RPA;
+        }
+        if self.blocked {
+            v |= fcon::DCF | fcon::DDF;
+        }
+        v
+    }
+
+    /// A write of `FCON`: the read block can be lifted once the protection is not active.
+    pub fn write_fcon(&mut self, v: u32) {
+        if self.key.is_some() && (v & fcon::DDF != 0 || !self.active()) {
+            self.blocked = v & fcon::DDF != 0;
+        }
+    }
+}
+
 /// Program Flash command state. Mirrors [`DataFlash`] but for the 256-byte-page PFlash;
 /// the array it programs lives in the Machine (see module comment).
 #[derive(Clone, Debug, Default)]
 pub struct ProgFlash {
     /// Command cycles of the sequence in progress: (offset & 0xFFFF, data byte).
     seq: Vec<(u32, u8)>,
+    /// The passwords in the sequence in progress.
+    given: [u32; 2],
+    /// Read protection of this bank.
+    pub protection: Protection,
     /// Page assembly buffer and whether page mode is active.
     page: Option<Vec<u8>>,
     /// Status flags held in FSR (PROG, ERASE, errors).
@@ -386,6 +476,12 @@ impl ProgFlash {
         if self.page.is_some() {
             v |= pfsr::PFPAGE;
         }
+        if self.protection.key.is_some() {
+            v |= pfsr::PROIN | pfsr::RPROIN;
+            if self.protection.open {
+                v |= pfsr::RPRODIS;
+            }
+        }
         v
     }
 
@@ -403,6 +499,10 @@ impl ProgFlash {
         let d = value as u8;
         if self.cmd_log.len() < CMD_LOG {
             self.cmd_log.push((now, off as u32, value));
+        }
+        // Reset to Read is taken at any point of a sequence.
+        if a == 0x5554 && d == 0xF0 {
+            self.seq.clear();
         }
         // Load Page: data words go into the assembly buffer (A2 picks 55F0/55F4).
         if a & !4 == 0x55F0 {
@@ -432,7 +532,11 @@ impl ProgFlash {
                         !(pfsr::SQER | pfsr::PFOPER | pfsr::PROER | pfsr::PROG | pfsr::ERASE);
                     return None;
                 }
-                0x5E => return None, // Resume Protection
+                0x5E => {
+                    // Resume Protection
+                    self.protection.open = false;
+                    return None;
+                }
                 0x50 => {
                     // Enter Page Mode, y = 0 selects Program Flash.
                     self.page = Some(Vec::with_capacity(PFLASH_PAGE));
@@ -442,6 +546,9 @@ impl ProgFlash {
             }
         }
         self.seq.push((a, d));
+        if let (4 | 5, Some((0x553C, _))) = (self.seq.len(), self.seq.get(2)) {
+            self.given[self.seq.len() - 4] = value;
+        }
         let s = &self.seq;
         let ok_prefix = |n: usize| {
             const P: [(u32, u8); 5] = [
@@ -472,6 +579,11 @@ impl ProgFlash {
                     // Write Page at PA (offset of this cycle), 256-byte aligned.
                     let page_off = off & !(PFLASH_PAGE - 1);
                     let buf = self.page.take().unwrap_or_default();
+                    if self.protection.active() {
+                        self.flags |= pfsr::PROER;
+                        self.seq.clear();
+                        return None;
+                    }
                     self.flags |= pfsr::PROG;
                     self.busy_until = now + t.pflash_program;
                     self.ops.0 += 1;
@@ -486,9 +598,16 @@ impl ProgFlash {
                 let erase = ok_prefix(5)
                     .then_some(s[5].1)
                     .filter(|d| matches!(d, 0x30 | 0x40));
-                let passwords = s[2].0 == 0x553C;
+                // Disable Write (05) or Read (08) Protection, two passwords before it.
+                let read = match s[..] {
+                    [_, _, (0x553C, _), (0xAAA8, _), (0xAAA8, _), (0x5558, 0x05)] => Some(false),
+                    [_, _, (0x553C, _), (0xAAA8, _), (0xAAA8, _), (0x5558, 0x08)] => Some(true),
+                    _ => None,
+                };
                 self.seq.clear();
-                if let Some(data) = erase {
+                if erase.is_some() && self.protection.active() {
+                    self.flags |= pfsr::PROER;
+                } else if let Some(data) = erase {
                     let bank = off & !(BANK2M - 1);
                     let o = off & (BANK2M - 1);
                     let (rel, len) = if data == 0x30 {
@@ -503,7 +622,11 @@ impl ProgFlash {
                         off: bank + rel,
                         len,
                     });
-                } else if !passwords {
+                } else if let Some(read) = read {
+                    if !self.protection.unlock(self.given, read) {
+                        self.flags |= pfsr::PROER;
+                    }
+                } else {
                     self.flags |= pfsr::SQER;
                 }
             }
@@ -583,6 +706,77 @@ mod tests {
 
     fn pcmd(f: &mut ProgFlash, off: u32, v: u32, now: u64) -> Option<PFlashEffect> {
         f.command(off as usize, v, now, &crate::periph::Timing::default())
+    }
+
+    /// Erase sector 0, and whether it was done.
+    fn erase0(f: &mut ProgFlash) -> bool {
+        let seq = [(0x5554, 0xAA), (0xAAA8, 0x55), (0x5554, 0x80)];
+        for (o, v) in seq.into_iter().chain([(0x5554, 0xAA), (0xAAA8, 0x55)]) {
+            assert!(pcmd(f, o, v, 0).is_none());
+        }
+        pcmd(f, 0, 0x30, 0).is_some()
+    }
+
+    fn password(f: &mut ProgFlash, pw: [u32; 2], last: u32) {
+        let seq = [(0x5554, 0xAA), (0xAAA8, 0x55), (0x553C, 0)];
+        for (o, v) in seq
+            .into_iter()
+            .chain([(0xAAA8, pw[0]), (0xAAA8, pw[1]), (0x5558, last)])
+        {
+            assert!(pcmd(f, o, v, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn read_protection_needs_its_passwords() {
+        const PW: [u32; 2] = [0x1122_3344, 0xAABB_CCDD];
+        let locked = || {
+            let mut f = ProgFlash::default();
+            f.protection.key = Some(PW);
+            f.protection.blocked = true;
+            f
+        };
+        let mut f = locked();
+        assert_eq!(f.fsr(0), pfsr::PROIN | pfsr::RPROIN);
+        assert!(!erase0(&mut f));
+        assert_ne!(f.fsr(0) & pfsr::PROER, 0, "protection error");
+        f.protection.write_fcon(0);
+        assert!(f.protection.blocked, "stays while the protection is active");
+        pcmd(&mut f, 0x5554, 0xF5, 0);
+        password(&mut f, PW, 0x08);
+        assert_eq!(f.fsr(0), pfsr::PROIN | pfsr::RPROIN | pfsr::RPRODIS);
+        assert_eq!(f.protection.fcon(), fcon::DCF | fcon::DDF);
+        f.protection.write_fcon(0);
+        assert_eq!(f.protection.fcon(), 0);
+        assert!(erase0(&mut f));
+        // Resumed, it is locked again; the passwords still open it.
+        pcmd(&mut f, 0x5554, 0x5E, 0);
+        assert!(!erase0(&mut f));
+        password(&mut f, PW, 0x08);
+        assert!(erase0(&mut f));
+        // One bit wrong: refused, and then the right ones too, until the next reset.
+        let mut f = locked();
+        password(&mut f, [PW[0], PW[1] ^ 1], 0x08);
+        assert_ne!(f.fsr(0) & pfsr::PROER, 0);
+        pcmd(&mut f, 0x5554, 0xF5, 0);
+        password(&mut f, PW, 0x08);
+        assert_ne!(f.fsr(0) & pfsr::PROER, 0);
+        assert!(!erase0(&mut f));
+        // The write protection's command does not lift the read protection.
+        let mut f = locked();
+        password(&mut f, PW, 0x05);
+        assert_eq!(f.fsr(0) & pfsr::PROER, 0, "right passwords");
+        assert!(!erase0(&mut f));
+    }
+
+    #[test]
+    fn reset_to_read_drops_a_sequence_half_way() {
+        let mut f = ProgFlash::default();
+        pcmd(&mut f, 0x5554, 0xAA, 0);
+        pcmd(&mut f, 0xAAA8, 0x55, 0);
+        pcmd(&mut f, 0x5554, 0xF0, 0);
+        assert!(erase0(&mut f), "a new sequence starts clean");
+        assert_eq!(f.fsr(0) & pfsr::SQER, 0);
     }
 
     #[test]
