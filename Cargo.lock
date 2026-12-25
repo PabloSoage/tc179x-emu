@@ -2593,6 +2593,7 @@ dependencies = [
  "egui_kittest",
  "engine",
  "image",
+ "j2534",
  "plugins",
  "rfd",
  "serde_json",

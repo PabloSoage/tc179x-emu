@@ -23,6 +23,7 @@ use tricore::{Cpu, FlatMem, csfr};
 mod cal;
 mod canrx;
 pub mod files;
+mod flashbench;
 mod grid;
 pub mod gui;
 mod insideview;
@@ -90,13 +91,14 @@ pub fn cli() -> ExitCode {
               [--chipid VALUE]
               [--no-jit] [--aot LIBRARY] [--census FROM] [--access-trace FROM:FILE] [--pin P.N=0|1]
               [--mli-adc M:base=ADDR;values=V,..|V*N;counter=ADDR;ready=CODE;delay_us=N;period_us=N]
-              [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
+              [--timing shadow|arb|msc|program|erase|pprogram|perase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle] [--crank-at CYCLE]]
               [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--flash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
-  tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
+  tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] [--bsl] [--flash-out FILE] [--dflash-out FILE]
+              (Scanmatik SM3 for opendash; --bsl starts the ECU in its CAN bootstrap loader, for a flashing tool)
   tc179x gui   <boot options> [--a2l FILE --show NAME ...]           (a window on the ECU)
   tc179x mcp                                                         (MCP server on stdio)
   tc179x a2l  --a2l FILE --show TEXT [--flash IMAGE]
@@ -254,6 +256,10 @@ pub(crate) struct Opts {
     /// Where to write the program flash at the end of the run (after a reflash). Never
     /// the input image; a separate file, so the original is kept.
     flash_out: Option<String>,
+    /// `sm3`: every power-on ends in the bootstrap loader, not in the firmware.
+    bsl: bool,
+    /// Program and data flash to use instead of the files' (a chip switched on again).
+    images: Option<std::sync::Arc<(Vec<u8>, Vec<u8>)>>,
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
@@ -365,6 +371,8 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         chipid: None,
         dflash_out: None,
         flash_out: None,
+        bsl: false,
+        images: None,
         ssc_reply: Vec::new(),
         watch: None,
         probe: None,
@@ -906,6 +914,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
                     .ok_or("--sm3-lose needs a number")?
             }
             "--flat-out" => o.flat_out = true,
+            "--bsl" => o.bsl = true,
             other if !other.starts_with("--") => o.args.push(other.to_string()),
             other => return Err(format!("unexpected argument {other:?}")),
         }
@@ -1036,13 +1045,9 @@ const PSIC_SELECT: u16 = 0x0100;
 /// Slave select of the monitoring module on SSC1.
 const MM_SELECT: u16 = 0x4000;
 
-/// Build the machine the options describe; returns it with the image path and length.
-pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
-    let path = o
-        .flash
-        .clone()
-        .ok_or("--flash <image> is required (you supply your own dump)")?;
-    let mut img = load_image(&path)?;
+/// The image in the file at `path` with the changes `--erase` and `--poke` make to it.
+pub(crate) fn flash_image(o: &Opts, path: &str) -> Result<Vec<u8>, String> {
+    let mut img = load_image(path)?;
     for &(a, b) in &o.erase {
         erase(&mut img, a, b)?;
     }
@@ -1057,6 +1062,19 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
         say!("poke: {a:#010x}: {cell:#04x} -> {b:#04x}");
         *cell = b;
     }
+    Ok(img)
+}
+
+/// Build the machine the options describe; returns it with the image path and length.
+pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String> {
+    let path = o
+        .flash
+        .clone()
+        .ok_or("--flash <image> is required (you supply your own dump)")?;
+    let img = match &o.images {
+        Some(i) => i.0.clone(),
+        None => flash_image(o, &path)?,
+    };
     let entry = match o.entry {
         Some(e) => e,
         None => tc1797::boot::bosch_entry(&img)
@@ -1162,7 +1180,9 @@ pub(crate) fn machine(o: &Opts) -> Result<(Machine, String, usize, u32), String>
     m.ssc_trace_from(o.ssc_trace_from);
     m.use_jit = !o.no_jit && o.probe.is_none();
     m.set_chipid(o.chipid);
-    if let Some(f) = &o.dflash_in {
+    if let Some(i) = &o.images {
+        m.load_dflash(&i.1);
+    } else if let Some(f) = &o.dflash_in {
         let bytes = std::fs::read(f).map_err(|e| format!("--dflash {f}: {e}"))?;
         m.load_dflash(&bytes);
         say!(
@@ -1948,6 +1968,10 @@ fn boot(args: &[String]) -> Result<(), String> {
         println!("  pflash: first command cycles: {}", cycles.join(" "));
     }
     if let Some(f) = &o.flash_out {
+        let same = |p: &String| std::fs::canonicalize(p).ok();
+        if same(f).is_some() && same(f) == o.flash.as_ref().and_then(same) {
+            return Err(format!("--flash-out {f}: that is the input image"));
+        }
         std::fs::write(f, m.flash()).map_err(|e| format!("--flash-out {f}: {e}"))?;
         println!("  pflash -> {f} ({} bytes)", m.flash().len());
     }
@@ -2920,7 +2944,11 @@ fn sm3(args: &[String]) -> Result<(), String> {
         "emulated SM3 on {}:{port}; point opendash's adapter address here",
         o.bind
     );
-    let mut ecu = spawn_rig(&o, !o.flat_out);
+    flashbench::FlashBench::outputs(&o)?;
+    let o2 = o.clone();
+    let mut ecu =
+        bridge::link::RealTimeEcu::spawn(move || flashbench::FlashBench::new(&o2), !o.flat_out);
+    report_speed(&ecu);
     let template = bridge::sm3::Sm3 {
         lose_every: o.sm3_lose,
         ..Default::default()

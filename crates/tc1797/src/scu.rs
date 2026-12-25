@@ -35,6 +35,10 @@ pub const PLLCON0: u32 = 0xF000_0518;
 /// `SCU_PLLCON1`.
 pub const PLLCON1: u32 = 0xF000_051C;
 
+/// `SCU_STSTAT`: `HWCFG` (bits 7:0) tells how the chip was started. Only a bootstrapped
+/// start sets it ([`crate::Machine::start_bootstrapped`]).
+pub const STSTAT: u32 = 0xF000_05C0;
+
 /// `SCU_DTSSTAT`.
 pub const DTSSTAT: u32 = 0xF000_05E0;
 /// `SCU_DTSCON`.

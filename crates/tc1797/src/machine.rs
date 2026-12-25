@@ -213,6 +213,9 @@ pub struct Machine {
     pub aot: Option<Box<dyn AotEngine>>,
     /// True while `self.aot` is temporarily taken out for execution.
     aot_active: bool,
+    /// Program flash changed since code was last translated: drop the translations
+    /// before the next translated run.
+    flash_changed: bool,
 }
 
 /// Result of running the AOT engine for a slice of quiet TriCore steps.
@@ -375,6 +378,7 @@ impl Machine {
             jit_dirty_ranges: Vec::new(),
             aot: None,
             aot_active: false,
+            flash_changed: false,
         };
         m.regs.port_reset();
         m.regs.scu_reset();
@@ -506,21 +510,57 @@ impl Machine {
 
     /// Change byte `addr` of program flash to `value`, returning whether it is flash: a
     /// tool changing calibration data in the emulator, as a calibration editor does to a
-    /// file. Translated code over that byte (JIT, native library) is dropped, so code
-    /// changed this way runs as changed too.
+    /// file. The JIT's translated code is dropped, so code changed this way runs as
+    /// changed too. A native library is kept, as it reads calibration data from the array:
+    /// with one attached, changed *code* still runs as it was built.
     pub fn poke_flash(&mut self, addr: u32, value: u8) -> bool {
         let Some(off) = Self::flash_offset(addr) else {
             return false;
         };
-        self.flash[off] = value;
-        let a = map::canonical(addr);
-        if let Some(j) = self.jit.as_mut() {
-            j.invalidate_range(a, 1);
-        }
-        if let Some(x) = self.aot.as_mut() {
-            x.invalidate_range(a, 1);
+        if self.flash[off] != value {
+            self.flash[off] = value;
+            self.flash_changed = true;
         }
         true
+    }
+
+    /// Replace the program flash with `image`, as a chip that was already programmed.
+    pub fn load_flash(&mut self, image: &[u8]) {
+        let n = image.len().min(self.flash.len());
+        self.flash[..n].copy_from_slice(&image[..n]);
+        self.flash[n..].fill(ERASED);
+        self.aot = None;
+        self.flash_changed = true;
+    }
+
+    /// Start the core as the boot ROM does after a bootstrap download: `image` in the
+    /// program scratchpad, the core at [`crate::bsl::BSL_START`] with interrupts off and
+    /// no context list, and `SCU_STSTAT.HWCFG` telling the generic bootloader at the CAN
+    /// pins (`0100_0000B`). `[CIT]` UM §7.1, §7.4, §7.7. An image longer than the
+    /// scratchpad is cut `[SUP]`.
+    pub fn start_bootstrapped(&mut self, image: &[u8]) {
+        for (k, &b) in image.iter().take(map::PSPR.len as usize).enumerate() {
+            self.poke_ram(map::PSPR.start + k as u32, b);
+        }
+        if let Some(j) = self.jit.as_mut() {
+            j.clear_cache();
+        }
+        self.regs.latch.insert(crate::scu::STSTAT, 0x40);
+        *self.cpu = Cpu::reset(crate::bsl::BSL_START);
+    }
+
+    /// Drop code translated from a program flash that has changed since. The native
+    /// library belongs to one image, so a reflash (not a calibration edit) detaches it
+    /// in [`Machine::apply_pflash`].
+    fn drop_stale_code(&mut self) {
+        if std::mem::take(&mut self.flash_changed)
+            && let Some(j) = self.jit.as_mut()
+        {
+            j.clear_cache();
+        }
+        if self.pflash_ops().0 + self.pflash_ops().1 > 0 {
+            self.aot = None;
+        }
     }
 
     /// A write into the Program Flash command/array space (non-cached `A000_0000`): run
@@ -539,11 +579,12 @@ impl Machine {
         }
     }
 
-    /// Apply a completed PFlash command to the flash array, dropping translated code over
-    /// the changed range as [`Machine::poke_flash`] does.
+    /// Apply a completed PFlash command to the flash array. Translated code is dropped
+    /// before the next translated run ([`Machine::run_n`]): a store into the flash space
+    /// always leaves translated code, so none of it runs in between.
     fn apply_pflash(&mut self, eff: &crate::pmu::PFlashEffect) {
         use crate::pmu::{PFLASH_PAGE, PFlashEffect};
-        let (start, len) = match eff {
+        match eff {
             PFlashEffect::Program { off, data } => {
                 let n = data
                     .len()
@@ -554,24 +595,13 @@ impl Machine {
                     // into a freshly erased sector lands exactly. See the pmu module.
                     self.flash[off + i] |= data[i];
                 }
-                (*off, n)
             }
             PFlashEffect::Erase { off, len } => {
                 let n = (*len).min(self.flash.len().saturating_sub(*off));
                 self.flash[*off..*off + n].fill(ERASED);
-                (*off, n)
             }
-        };
-        if len == 0 {
-            return;
         }
-        let a = map::PFLASH.start + start as u32;
-        if let Some(j) = self.jit.as_mut() {
-            j.invalidate_range(a, len as u32);
-        }
-        if let Some(x) = self.aot.as_mut() {
-            x.invalidate_range(a, len as u32);
-        }
+        self.flash_changed = true;
     }
 
     /// Page programs and sector erases the Program Flash has done (for reports).
@@ -1069,6 +1099,9 @@ impl Machine {
             if steps >= max {
                 break QuietEnd::Budget;
             }
+            if self.flash_changed {
+                self.drop_stale_code();
+            }
             // Quiet lane: while no peripheral is due, no request is up and the PCP has
             // nothing to do but wait, a step is just the instruction (and the clock).
             // Leave it as soon as an instruction touches the slow bus. Same result as
@@ -1400,8 +1433,10 @@ impl Machine {
         }
         match self.slot(addr) {
             Some((k, off)) if k >= 2 => {
+                // Code is only translated at a RAM's own address, never at an alias.
+                let addr = map::canonical(addr);
                 if self.aot.is_some() || self.aot_active {
-                    let a = map::canonical(addr);
+                    let a = addr;
                     if map::PSPR.contains(a) || map::PCP_CMEM.contains(a) {
                         if let Some(aot) = &mut self.aot {
                             aot.invalidate_range(addr, N as u32);
@@ -1624,8 +1659,9 @@ impl Machine {
             });
         }
         if let Some((i, off)) = self.ram_slot(addr) {
+            let addr = map::canonical(addr);
             if self.aot.is_some() || self.aot_active {
-                let a = map::canonical(addr);
+                let a = addr;
                 if map::PSPR.contains(a) || map::PCP_CMEM.contains(a) {
                     if let Some(aot) = &mut self.aot {
                         aot.invalidate_range(addr, 1);
@@ -1854,7 +1890,9 @@ impl tricore_jit::JitBus for Machine {
             return Some((&self.flash, off, false));
         }
         let (k, off) = self.slot(pc)?;
-        if k >= 2 {
+        // Code running at an alias of the scratchpad is interpreted: a write at the other
+        // address would not find its translation.
+        if k >= 2 && map::canonical(pc) == pc {
             return Some((&self.rams[usize::from(k - 2)].bytes, off, true));
         }
         None
@@ -1918,6 +1956,52 @@ mod tests {
         assert_eq!(m.read32(0xA000_1000), 0xDEAD_BEEF, "page programmed");
         assert_eq!(m.flash()[0x1000..0x1004], [0xEF, 0xBE, 0xAD, 0xDE]);
         assert_eq!(m.pflash_ops(), (1, 1), "one program, one erase");
+    }
+
+    #[test]
+    fn the_scratchpad_answers_at_its_aliases() {
+        let mut m = Machine::new(&[], 0xA000_0000);
+        m.write32(0xD400_0010, 0x1234_5678);
+        assert_eq!(m.read32(0xC000_0010), 0x1234_5678);
+        assert_eq!(m.read32(0xE850_0010), 0x1234_5678);
+        m.write8(0xE800_9FFF, 0x5A);
+        assert_eq!(m.read8(0xD400_9FFF), 0x5A);
+        assert!(m.is_fetchable(0xD400_0000));
+        assert!(!m.is_fetchable(0xD400_A000), "40 KB");
+        assert_eq!(m.read32(0xD000_0010), 0, "the data scratchpad is another");
+    }
+
+    /// Code in flash that has been translated runs as reprogrammed after a reflash, with
+    /// the JIT and without.
+    #[test]
+    fn a_reflash_replaces_translated_code() {
+        for jit in [true, false] {
+            // MOV D1, 1; J back to it. Translated and interpreted steps alternate, so the
+            // old code writes a register of its own.
+            let mut m = Machine::new(&[0x82, 0x11, 0x3C, 0xFF], 0x8000_0000);
+            m.use_jit = jit;
+            let (mut ring, mut head) = (vec![0u32; 64], 0);
+            m.run_n(5_000, &mut ring, &mut head);
+            assert_eq!(m.cpu.d[1], 1);
+            m.cpu.d[1] = 0;
+            let seq = |m: &mut Machine, c: &[(u32, u32)]| {
+                for &(o, v) in c {
+                    m.write32(0xA000_0000 + o, v);
+                }
+            };
+            let head2 = [(0x5554, 0xAA), (0xAAA8, 0x55)];
+            seq(&mut m, &head2);
+            seq(&mut m, &[(0x5554, 0x80)]);
+            seq(&mut m, &head2);
+            seq(&mut m, &[(0, 0x30), (0x5554, 0x50)]);
+            seq(&mut m, &[(0x55F0, 0xFF3C_7082)]); // MOV D0, 7
+            seq(&mut m, &[(0x55F4, 0); 63]);
+            seq(&mut m, &head2);
+            seq(&mut m, &[(0x5554, 0xA0), (0, 0xAA)]);
+            assert_eq!(m.flash()[..4], [0x82, 0x70, 0x3C, 0xFF]);
+            m.run_n(5_000, &mut ring, &mut head);
+            assert_eq!(m.cpu.d[..2], [7, 0], "jit {jit}: only the new code runs");
+        }
     }
 
     /// The access trace counts each data access once, at its width and under the current

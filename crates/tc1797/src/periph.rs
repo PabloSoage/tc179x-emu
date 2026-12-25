@@ -542,6 +542,8 @@ impl Timing {
             "msc" => self.msc_frame = n,
             "program" => self.dflash_program = n,
             "erase" => self.dflash_erase = n,
+            "pprogram" => self.pflash_program = n,
+            "perase" => self.pflash_erase = n,
             other => return Err(format!("unknown timing key {other:?}")),
         }
         Ok(())

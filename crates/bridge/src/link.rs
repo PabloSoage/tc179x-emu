@@ -105,7 +105,18 @@ pub trait Ecu {
     fn deliver(&mut self, f: &Frame);
     /// Frames the ECU put on the bus since the last call, oldest first.
     fn take_sent(&mut self) -> Vec<Frame>;
+    /// The tool drives a pin of its connector: see [`CanLink::pin`].
+    fn pin(&mut self, _pin: u32, _level: u32) {}
 }
+
+/// Pin level: shorted to ground.
+pub const PIN_GROUND: u32 = 0xFFFF_FFFE;
+/// Pin level: let go.
+pub const PIN_OFF: u32 = 0xFFFF_FFFF;
+/// The pin that switches a bench's supply: L line, OBD pin 15, as in the sibling
+/// emulator (sh705x-emu). One seller of the TunerWire TW1 bench cable says it switches the
+/// ECU "via the L-line". `[SUP]`: that ground means on.
+pub const POWER_PIN: u32 = 15;
 
 /// The machine alone on MultiCAN node `node`, traps taken by the firmware.
 pub struct MachineEcu {
@@ -181,6 +192,10 @@ pub trait CanLink {
     fn recv(&mut self, timeout_us: u64) -> Option<Frame>;
     /// Bus time now, in microseconds from an arbitrary start.
     fn now_us(&self) -> u64;
+    /// The tool drives a pin of its connector: millivolts, [`PIN_GROUND`] or
+    /// [`PIN_OFF`], as `PassThruSetProgrammingVoltage` takes them. Nothing listens
+    /// unless the link says so.
+    fn pin(&mut self, _pin: u32, _level: u32) {}
 }
 
 /// Instructions run between looks at the bus: about 25 µs, short next to any
@@ -264,6 +279,7 @@ pub struct Stats {
 /// with the bus to it over channels.
 pub struct RealTimeEcu {
     to_ecu: Sender<Frame>,
+    pins: Sender<(u32, u32)>,
     from_ecu: Receiver<Frame>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Option<String>>>,
@@ -287,6 +303,7 @@ impl RealTimeEcu {
         F: FnOnce() -> Result<E, String> + Send + 'static,
     {
         let (to_ecu, ecu_rx) = mpsc::channel::<Frame>();
+        let (pins, pin_rx) = mpsc::channel::<(u32, u32)>();
         let (ecu_tx, from_ecu) = mpsc::sync_channel::<Frame>(BACKLOG);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::default());
@@ -305,6 +322,11 @@ impl RealTimeEcu {
             ecu.take_sent();
             let mut inbound: VecDeque<(u64, Frame)> = VecDeque::new();
             while !stop2.load(Ordering::Relaxed) {
+                while let Ok((pin, level)) = pin_rx.try_recv() {
+                    ecu.pin(pin, level);
+                    // What was on its way belongs to the ECU before the switch.
+                    inbound.clear();
+                }
                 while let Ok(f) = ecu_rx.try_recv() {
                     let now = ecu.cycles();
                     let from = inbound.back().map_or(now, |&(t, _)| t).max(now);
@@ -346,6 +368,7 @@ impl RealTimeEcu {
         });
         Self {
             to_ecu,
+            pins,
             from_ecu,
             stop,
             thread: Some(thread),
@@ -385,6 +408,10 @@ impl CanLink for RealTimeEcu {
 
     fn send(&mut self, frame: Frame) {
         let _ = self.to_ecu.send(frame);
+    }
+
+    fn pin(&mut self, pin: u32, level: u32) {
+        let _ = self.pins.send((pin, level));
     }
 
     fn recv(&mut self, timeout_us: u64) -> Option<Frame> {

@@ -9,7 +9,7 @@ fn main() {
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:777".into());
     let dev = Device::open(&addr, None).expect("an SM3 at that address");
     println!("battery {} mV", dev.battery_mv().unwrap());
-    let ch = dev.connect(ISO15765, 500_000).unwrap();
+    let ch = dev.connect(ISO15765, 0, 500_000).unwrap();
     dev.start_filter(
         ch,
         Filter {

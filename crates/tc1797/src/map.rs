@@ -125,11 +125,24 @@ pub fn segment(addr: u32) -> u8 {
     (addr >> 28) as u8
 }
 
-/// Fold the cached view (segment 0x8) onto the non-cached one (segment 0xA).
+/// The other addresses the program scratchpad answers at, by their upper half: the LMB
+/// view a bootstrap loader's download starts in (`D400_0000`) and the two images the
+/// peripheral bus reaches it through (`E800_0000`, `E850_0000`). `[CIT]` UM V1.1, DMA
+/// access ranges (range 31) and the PMI address ranges.
 #[must_use]
+pub fn is_pspr_alias(addr: u32) -> bool {
+    matches!(addr >> 16, 0xD400 | 0xE800 | 0xE850)
+}
+
+/// Fold the cached view (segment 0x8) onto the non-cached one (segment 0xA), and the
+/// program scratchpad's aliases onto [`PSPR`].
+#[must_use]
+#[inline]
 pub fn canonical(addr: u32) -> u32 {
     if segment(addr) == 0x8 {
         addr | 0x2000_0000
+    } else if is_pspr_alias(addr) {
+        PSPR.start | (addr & 0xffff)
     } else {
         addr
     }
