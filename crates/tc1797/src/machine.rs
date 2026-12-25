@@ -523,6 +523,69 @@ impl Machine {
         true
     }
 
+    /// A write into the Program Flash command/array space (non-cached `A000_0000`): run
+    /// the PMU command state machine ([`crate::pmu::ProgFlash`]) and apply any resulting
+    /// erase or page program to the flash array. This is how a reflash tool or the
+    /// firmware's own routines change code and calibration, as on the chip every write
+    /// into the flash space is a command cycle (UM §5.6.3.2).
+    fn pflash_write(&mut self, addr: u32, value: u32) {
+        let Some(off) = Self::flash_offset(addr) else {
+            return;
+        };
+        let now = self.regs.now;
+        let t = self.regs.timing;
+        if let Some(eff) = self.regs.pflash.command(off, value, now, &t) {
+            self.apply_pflash(&eff);
+        }
+    }
+
+    /// Apply a completed PFlash command to the flash array, dropping translated code over
+    /// the changed range as [`Machine::poke_flash`] does.
+    fn apply_pflash(&mut self, eff: &crate::pmu::PFlashEffect) {
+        use crate::pmu::{PFLASH_PAGE, PFlashEffect};
+        let (start, len) = match eff {
+            PFlashEffect::Program { off, data } => {
+                let n = data
+                    .len()
+                    .min(PFLASH_PAGE)
+                    .min(self.flash.len().saturating_sub(*off));
+                for i in 0..n {
+                    // Program sets bits (0 → 1): an erased byte reads 0, so a page written
+                    // into a freshly erased sector lands exactly. See the pmu module.
+                    self.flash[off + i] |= data[i];
+                }
+                (*off, n)
+            }
+            PFlashEffect::Erase { off, len } => {
+                let n = (*len).min(self.flash.len().saturating_sub(*off));
+                self.flash[*off..*off + n].fill(ERASED);
+                (*off, n)
+            }
+        };
+        if len == 0 {
+            return;
+        }
+        let a = map::PFLASH.start + start as u32;
+        if let Some(j) = self.jit.as_mut() {
+            j.invalidate_range(a, len as u32);
+        }
+        if let Some(x) = self.aot.as_mut() {
+            x.invalidate_range(a, len as u32);
+        }
+    }
+
+    /// Page programs and sector erases the Program Flash has done (for reports).
+    #[must_use]
+    pub fn pflash_ops(&self) -> (u64, u64) {
+        self.regs.pflash.ops
+    }
+
+    /// The first command cycles seen by the Program Flash: (cycle, byte offset, value).
+    #[must_use]
+    pub fn pflash_cmd_log(&self) -> &[(u64, u32, u32)] {
+        &self.regs.pflash.cmd_log
+    }
+
     /// The ADC kernels (set channel inputs with [`crate::adc::Adc::set_input`]).
     pub fn adc_mut(&mut self) -> &mut crate::adc::Adc {
         &mut self.regs.adc
@@ -1539,6 +1602,14 @@ impl Machine {
             }
             return;
         }
+        if crate::pmu::ProgFlash::in_space(addr) {
+            // Every write into the flash space is a command cycle; byte writes carry the
+            // data only on a word-aligned address (as the DFLASH path above).
+            if addr % 4 == 0 {
+                self.pflash_write(addr, u32::from(value));
+            }
+            return;
+        }
         if self.watch == Some(map::canonical(addr) & !3) {
             if self.watch_hits.len() == 1024 {
                 self.watch_hits.remove(0);
@@ -1611,6 +1682,13 @@ impl Machine {
             let now = self.regs.now;
             let t = self.regs.timing;
             self.regs.dflash.command(bank, off, value, now, &t);
+            return;
+        }
+        if crate::pmu::ProgFlash::in_space(addr) {
+            if self.access_trace.is_some() && self.trace_depth == 0 {
+                self.trace_access(addr, 4, true);
+            }
+            self.pflash_write(addr, value);
             return;
         }
         if self.access_trace.is_some() && self.trace_depth == 0 {
@@ -1798,10 +1876,48 @@ mod tests {
         assert_eq!(m.read32(0xF000_0010), 0x1234_5678, "peripheral latch");
         assert_eq!(m.peripherals[&0xF000_0010].writes, 1);
         m.write32(0x8000_0000, 0);
-        assert_eq!(m.refused_writes, 4, "flash is read-only");
+        assert_eq!(
+            m.refused_writes, 4,
+            "cached flash view is not a command space"
+        );
         // DMU SRAM is mirrored too.
         m.write32(0xAFE8_0000, 7);
         assert_eq!(m.read32(0x8FE8_0000), 7);
+    }
+
+    /// A reflash through the non-cached PFlash command space: erase a sector, then
+    /// program a page, and see it in the array (and read back through the bus).
+    #[test]
+    fn pflash_reflash_through_the_bus_persists() {
+        let mut img = vec![0u8; 0x4000];
+        img[0x1000] = 0xAB; // something to erase away
+        let mut m = Machine::new(&img, 0xA000_0000);
+        assert_eq!(m.read8(0xA000_1000), 0xAB);
+        // Erase Sector S0 (16 KB from 0): AA/55/80/AA/55 then SA=30.
+        for (o, v) in [
+            (0x5554u32, 0xAAu32),
+            (0xAAA8, 0x55),
+            (0x5554, 0x80),
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+            (0x0000, 0x30),
+        ] {
+            m.write32(0xA000_0000 + o, v);
+        }
+        assert_eq!(m.read8(0xA000_1000), 0x00, "sector erased");
+        // Enter page mode, load 256 bytes (first word 0xDEAD_BEEF), Write Page at 0x1000.
+        m.write32(0xA000_5554, 0x50);
+        for i in 0..64u32 {
+            let w = if i == 0 { 0xDEAD_BEEF } else { 0 };
+            m.write32(0xA000_0000 + 0x55F0 + 4 * (i & 1), w);
+        }
+        for (o, v) in [(0x5554u32, 0xAAu32), (0xAAA8, 0x55), (0x5554, 0xA0)] {
+            m.write32(0xA000_0000 + o, v);
+        }
+        m.write32(0xA000_1000, 0xAA); // PA cycle
+        assert_eq!(m.read32(0xA000_1000), 0xDEAD_BEEF, "page programmed");
+        assert_eq!(m.flash()[0x1000..0x1004], [0xEF, 0xBE, 0xAD, 0xDE]);
+        assert_eq!(m.pflash_ops(), (1, 1), "one program, one erase");
     }
 
     /// The access trace counts each data access once, at its width and under the current

@@ -476,6 +476,12 @@ pub struct Timing {
     pub dflash_program: u64,
     /// Cycles a DFLASH sector erase keeps the bank busy ([`crate::pmu::ERASE_CYCLES`]).
     pub dflash_erase: u64,
+    /// Cycles a PFLASH page program keeps the array busy
+    /// ([`crate::pmu::PFLASH_PROGRAM_CYCLES`]).
+    pub pflash_program: u64,
+    /// Cycles a PFLASH sector erase keeps the array busy
+    /// ([`crate::pmu::PFLASH_ERASE_CYCLES`]).
+    pub pflash_erase: u64,
     /// CPU clock cycles per instruction, in thousandths (1000: one instruction per
     /// cycle; 1500: two instructions every three cycles). The PCP runs one instruction
     /// per cycle whatever this is. `[SUP]` one figure for every instruction.
@@ -490,6 +496,8 @@ impl Default for Timing {
             msc_frame: MSC_FRAME_CYCLES,
             dflash_program: crate::pmu::PROGRAM_CYCLES,
             dflash_erase: crate::pmu::ERASE_CYCLES,
+            pflash_program: crate::pmu::PFLASH_PROGRAM_CYCLES,
+            pflash_erase: crate::pmu::PFLASH_ERASE_CYCLES,
             cpi_milli: 1000,
         }
     }
@@ -637,6 +645,8 @@ pub struct Regs {
     pub(crate) can: crate::can::MultiCan,
     /// Data flash (EEPROM emulation) and its command state.
     pub dflash: crate::pmu::DataFlash,
+    /// Program flash command state (the array lives in the [`crate::Machine`]).
+    pub pflash: crate::pmu::ProgFlash,
     /// SSC frames finished whose receive request is still to be raised, per module.
     ssc_rx_pending: [u32; 2],
     /// Devices on the SSC modules.
@@ -1068,7 +1078,8 @@ impl Regs {
             return b;
         }
         if a & !3 == crate::pmu::FSR {
-            return (self.dflash.fsr(self.now) >> (8 * (a & 3))) as u8;
+            let fsr = self.dflash.fsr(self.now) | self.pflash.fsr(self.now);
+            return (fsr >> (8 * (a & 3))) as u8;
         }
         if let Some(b) = self.timed_byte(a) {
             return b;

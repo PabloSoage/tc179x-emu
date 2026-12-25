@@ -1,5 +1,5 @@
-//! Data Flash (DFLASH) and its command interface — where the EDC17 keeps its emulated
-//! EEPROM.
+//! The flash command interfaces: Data Flash (DFLASH) — where the EDC17 keeps its
+//! emulated EEPROM — and Program Flash (PFLASH).
 //!
 //! `[CIT]` TC1797 User's Manual V1.1, chapter 5 (PMU): DFLASH bank 0 at `8FE0_0000` and
 //! bank 1 at `8FE1_0000`, 32 KB each (memory map, PDF p. 557); 128-byte pages (p. 61);
@@ -9,11 +9,15 @@
 //! the model runs the command state machine of Table 5-4 for Reset to Read, Enter Page
 //! Mode, Load Page, Write Page, Erase Sector / Erase Physical Sector, Clear Status and
 //! Resume Protection, and accepts (and ignores) the protection-password sequences.
+//! [`ProgFlash`] runs the same sequences for the Program Flash (256-byte pages, the
+//! Table 5-5/5-6 sector map), so a reflash tool or the firmware itself can erase and
+//! program code/calibration; it hands the array changes to the [`crate::Machine`].
 //!
 //! `[SUP]`: a DFLASH sector is a whole 32 KB bank; programming ORs the page buffer into
-//! the page (flash bits go 0 → 1, erased reads 0, as the manual states for delivery);
-//! program flash commands are not modelled. Program and erase keep the bank busy for the
-//! data sheet's maximum times ([`PROGRAM_CYCLES`], [`ERASE_CYCLES`]).
+//! the page (flash bits go 0 → 1, erased reads 0, as the manual states for delivery).
+//! Program and erase keep the bank busy for the data sheet's maximum times
+//! ([`PROGRAM_CYCLES`], [`ERASE_CYCLES`], and [`PFLASH_PROGRAM_CYCLES`] /
+//! [`PFLASH_ERASE_CYCLES`] for the PFlash).
 
 /// DFLASH bank size.
 pub const BANK_LEN: usize = 32 * 1024;
@@ -251,6 +255,265 @@ impl DataFlash {
     }
 }
 
+// --- Program Flash (PFLASH) command interface -------------------------------------
+//
+// The same Table 5-4 command sequences also drive the Program Flash. Writes into the
+// non-cached PFlash space are command cycles (UM §5.6.3.2: "Every write access cycle
+// into the memory address space of Program Flash or Data Flash is automatically
+// interpreted as a command cycle"). PFlash differs from DFLASH in the page size
+// (256 bytes, `[CIT]` Table 5-7) and in the sector map (Table 5-5: logical 16 KB
+// sectors S0–S3/S4–S7, then 128 KB and 256 KB sectors; Erase Phys Sector works on the
+// 64 KB physical sectors PS0 and PS4, `[CIT]` Table 5-6).
+//
+// The array itself is the [`crate::Machine`]'s `flash` vector, so this type holds only
+// the command state and hands the Machine a [`PFlashEffect`] to apply. This keeps the
+// JIT/AOT page invalidation in one place (the Machine already owns it for `poke_flash`).
+//
+// `[SUP]`: the model treats the 4 MB as one flat array and selects the 2 MB bank from
+// address bit A21; it does not enforce that every cycle of a sequence shares one base
+// (the manual requires it). Program ORs the assembly buffer into the array (bits go
+// 0 → 1; an erased PFlash byte reads 0 as the TC1797 is delivered), so a page written
+// into a freshly erased sector lands exactly, which is the reflash order a tool uses.
+
+/// PFlash page size. `[CIT]` UM Table 5-7 (PDF p. 5-46): 256-byte Program Flash pages.
+pub const PFLASH_PAGE: usize = 256;
+
+/// How long a PFlash page program keeps the array busy, in CPU cycles: t_PR max 5 ms at
+/// f_CPU = 180 MHz. `[CIT]` TC1797 Data Sheet V1.1, Table 34.
+pub const PFLASH_PROGRAM_CYCLES: u64 = 5 * 180_000;
+/// How long a PFlash sector erase keeps the array busy: t_ERP max 5 s at f_CPU = 180 MHz.
+/// `[CIT]` same table. One figure is used whatever the sector size (the data sheet gives
+/// only a maximum).
+pub const PFLASH_ERASE_CYCLES: u64 = 5_000 * 180_000;
+
+/// FSR bits set by Program Flash operations (the shared FSR also carries the DFLASH bits
+/// in [`fsr`]). `[CIT]` UM §5.6.3.7 (PDF pp. 5-51 ff.).
+pub mod pfsr {
+    /// Program Flash busy.
+    pub const PBUSY: u32 = 1 << 0;
+    /// Programming state.
+    pub const PROG: u32 = 1 << 4;
+    /// Erase state.
+    pub const ERASE: u32 = 1 << 5;
+    /// Program Flash in page mode.
+    pub const PFPAGE: u32 = 1 << 6;
+    /// Program Flash operation error.
+    pub const PFOPER: u32 = 1 << 8;
+    /// Command sequence error.
+    pub const SQER: u32 = 1 << 10;
+    /// Protection error.
+    pub const PROER: u32 = 1 << 11;
+}
+
+/// The size of the two 2 MB banks the TC1797's 4 MB PFlash is split into (PMU0 and PMU1).
+const BANK2M: usize = 0x20_0000;
+
+/// What a completed PFlash command does to the program-flash array, for the Machine to
+/// apply to its `flash` vector (with the usual JIT/AOT invalidation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PFlashEffect {
+    /// OR the 256-byte page in `data` into the array at byte offset `off`.
+    Program {
+        /// Byte offset into the 4 MB program flash.
+        off: usize,
+        /// The page assembly buffer (up to [`PFLASH_PAGE`] bytes).
+        data: Vec<u8>,
+    },
+    /// Fill `len` bytes of the array from byte offset `off` with the erased value (0).
+    Erase {
+        /// Byte offset into the 4 MB program flash.
+        off: usize,
+        /// Length in bytes.
+        len: usize,
+    },
+}
+
+/// The byte range (offset, length) of the logical PFlash sector that contains the
+/// within-bank offset `o`. `[CIT]` UM Table 5-5: S0–S3 and S4–S7 are 16 KB, S8 is
+/// 128 KB, S9–S15 are 256 KB.
+fn pflash_sector(o: usize) -> (usize, usize) {
+    const K: usize = 1024;
+    if o < 0x2_0000 {
+        (o & !(16 * K - 1), 16 * K) // S0..S7: 16 KB
+    } else if o < 0x4_0000 {
+        (0x2_0000, 128 * K) // S8: 128 KB
+    } else {
+        (o & !(256 * K - 1), 256 * K) // S9..S15: 256 KB
+    }
+}
+
+/// The 64 KB physical sector (PS0 or PS4) that contains the within-bank offset `o`.
+/// `[CIT]` UM Table 5-6. Only defined for the 16 KB-sector region (below 0x2_0000);
+/// above it the model `[SUP]` still clears the 64 KB-aligned block.
+fn pflash_phys_sector(o: usize) -> (usize, usize) {
+    (o & !(64 * 1024 - 1), 64 * 1024)
+}
+
+/// Program Flash command state. Mirrors [`DataFlash`] but for the 256-byte-page PFlash;
+/// the array it programs lives in the Machine (see module comment).
+#[derive(Clone, Debug, Default)]
+pub struct ProgFlash {
+    /// Command cycles of the sequence in progress: (offset & 0xFFFF, data byte).
+    seq: Vec<(u32, u8)>,
+    /// Page assembly buffer and whether page mode is active.
+    page: Option<Vec<u8>>,
+    /// Status flags held in FSR (PROG, ERASE, errors).
+    flags: u32,
+    /// Cycle until which the array is busy.
+    busy_until: u64,
+    /// Page programs and sector erases done (for reports).
+    pub ops: (u64, u64),
+    /// The first [`CMD_LOG`] command cycles: (cycle, byte offset, value).
+    pub cmd_log: Vec<(u64, u32, u32)>,
+}
+
+impl ProgFlash {
+    /// Is `addr` in the non-cached Program Flash command/array space (`A000_0000`, 4 MB)?
+    /// Command sequences must use non-cached base addresses (UM §5.6.3.3), so a write to
+    /// the cached mirror at `8000_0000` is not a command cycle.
+    #[must_use]
+    pub fn in_space(addr: u32) -> bool {
+        (0xA000_0000..0xA040_0000).contains(&addr)
+    }
+
+    /// FSR value this unit contributes at cycle `now`.
+    #[must_use]
+    pub fn fsr(&self, now: u64) -> u32 {
+        let mut v = self.flags;
+        if now < self.busy_until {
+            v |= pfsr::PBUSY;
+        }
+        if self.page.is_some() {
+            v |= pfsr::PFPAGE;
+        }
+        v
+    }
+
+    /// A write of `value` to byte offset `off` of the program flash: one command cycle.
+    /// Returns an effect to apply to the array when the sequence completes.
+    #[must_use]
+    pub fn command(
+        &mut self,
+        off: usize,
+        value: u32,
+        now: u64,
+        t: &crate::periph::Timing,
+    ) -> Option<PFlashEffect> {
+        let a = (off as u32) & 0xffff;
+        let d = value as u8;
+        if self.cmd_log.len() < CMD_LOG {
+            self.cmd_log.push((now, off as u32, value));
+        }
+        // Load Page: data words go into the assembly buffer (A2 picks 55F0/55F4).
+        if a & !4 == 0x55F0 {
+            if let Some(buf) = &mut self.page {
+                if buf.len() < PFLASH_PAGE {
+                    buf.extend_from_slice(&value.to_le_bytes());
+                } else {
+                    self.flags |= pfsr::SQER; // overrun
+                }
+            } else {
+                self.flags |= pfsr::SQER;
+            }
+            return None;
+        }
+        // Single-cycle commands.
+        if a == 0x5554 && self.seq.is_empty() {
+            match d {
+                0xF0 => {
+                    // Reset to Read: clear errors, abort page mode.
+                    self.flags &= !(pfsr::SQER | pfsr::PFOPER | pfsr::PROER);
+                    self.page = None;
+                    return None;
+                }
+                0xF5 => {
+                    // Clear Status: clear errors and the write status bits if not busy.
+                    self.flags &=
+                        !(pfsr::SQER | pfsr::PFOPER | pfsr::PROER | pfsr::PROG | pfsr::ERASE);
+                    return None;
+                }
+                0x5E => return None, // Resume Protection
+                0x50 => {
+                    // Enter Page Mode, y = 0 selects Program Flash.
+                    self.page = Some(Vec::with_capacity(PFLASH_PAGE));
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        self.seq.push((a, d));
+        let s = &self.seq;
+        let ok_prefix = |n: usize| {
+            const P: [(u32, u8); 5] = [
+                (0x5554, 0xAA),
+                (0xAAA8, 0x55),
+                (0x5554, 0x80),
+                (0x5554, 0xAA),
+                (0xAAA8, 0x55),
+            ];
+            s.iter().zip(P.iter()).take(n).all(|(x, p)| x == p)
+        };
+        match s.len() {
+            1 | 2 => {
+                if !ok_prefix(s.len()) {
+                    self.seq.clear();
+                    self.flags |= pfsr::SQER;
+                }
+            }
+            3 => {
+                // 5554:A0 → Write Page; 5554:80 → erase family; 553C → passwords.
+                if !(s[2] == (0x5554, 0xA0) || s[2] == (0x5554, 0x80) || s[2].0 == 0x553C) {
+                    self.seq.clear();
+                    self.flags |= pfsr::SQER;
+                }
+            }
+            4 => {
+                if s[2] == (0x5554, 0xA0) {
+                    // Write Page at PA (offset of this cycle), 256-byte aligned.
+                    let page_off = off & !(PFLASH_PAGE - 1);
+                    let buf = self.page.take().unwrap_or_default();
+                    self.flags |= pfsr::PROG;
+                    self.busy_until = now + t.pflash_program;
+                    self.ops.0 += 1;
+                    self.seq.clear();
+                    return Some(PFlashEffect::Program {
+                        off: page_off,
+                        data: buf,
+                    });
+                }
+            }
+            6 => {
+                let erase = ok_prefix(5)
+                    .then_some(s[5].1)
+                    .filter(|d| matches!(d, 0x30 | 0x40));
+                let passwords = s[2].0 == 0x553C;
+                self.seq.clear();
+                if let Some(data) = erase {
+                    let bank = off & !(BANK2M - 1);
+                    let o = off & (BANK2M - 1);
+                    let (rel, len) = if data == 0x30 {
+                        pflash_sector(o)
+                    } else {
+                        pflash_phys_sector(o)
+                    };
+                    self.flags |= pfsr::ERASE;
+                    self.busy_until = now + t.pflash_erase;
+                    self.ops.1 += 1;
+                    return Some(PFlashEffect::Erase {
+                        off: bank + rel,
+                        len,
+                    });
+                } else if !passwords {
+                    self.flags |= pfsr::SQER;
+                }
+            }
+            n if n >= 6 => self.seq.clear(),
+            _ => {}
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +579,105 @@ mod tests {
         assert_eq!(locate(0x8FE1_0004), Some((1, 4)));
         assert_eq!(locate(0xAFE0_7FFF), Some((0, 0x7FFF)));
         assert_eq!(locate(0xAFE0_8000), None);
+    }
+
+    fn pcmd(f: &mut ProgFlash, off: u32, v: u32, now: u64) -> Option<PFlashEffect> {
+        f.command(off as usize, v, now, &crate::periph::Timing::default())
+    }
+
+    #[test]
+    fn pflash_writes_a_page_then_erases_a_sector() {
+        let mut f = ProgFlash::default();
+        // Enter page mode (y = 0 for Program Flash), then load a 256-byte page.
+        assert!(pcmd(&mut f, 0x5554, 0x50, 0).is_none());
+        assert_ne!(f.fsr(0) & pfsr::PFPAGE, 0, "in page mode");
+        for i in 0..64u32 {
+            // 32-bit words alternate between 55F0 and 55F4.
+            assert!(pcmd(&mut f, 0x55F0 + 4 * (i & 1), 0x0100_0000 | i, 0).is_none());
+        }
+        // Write Page at PA = 0x2_1000 (bank 0).
+        pcmd(&mut f, 0x5554, 0xAA, 10);
+        pcmd(&mut f, 0xAAA8, 0x55, 10);
+        pcmd(&mut f, 0x5554, 0xA0, 10);
+        let eff = pcmd(&mut f, 0x2_1000, 0xAA, 10).expect("write page");
+        match eff {
+            PFlashEffect::Program { off, data } => {
+                assert_eq!(off, 0x2_1000);
+                assert_eq!(data.len(), PFLASH_PAGE);
+                assert_eq!(data[0], 0, "word 0 low byte");
+                assert_eq!(data[4], 1, "word 1 low byte");
+            }
+            other => panic!("expected a page program, got {other:?}"),
+        }
+        assert_eq!(f.fsr(10) & pfsr::PFPAGE, 0, "page mode ended");
+        assert_ne!(f.fsr(10) & pfsr::PBUSY, 0, "busy while programming");
+        assert_eq!(f.fsr(10 + PFLASH_PROGRAM_CYCLES) & pfsr::PBUSY, 0);
+        assert_ne!(f.fsr(10 + PFLASH_PROGRAM_CYCLES) & pfsr::PROG, 0);
+
+        // Erase sector containing 0x2_1000: S8, 128 KB from 0x2_0000.
+        for (o, v) in [
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+            (0x5554, 0x80),
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+        ] {
+            assert!(pcmd(&mut f, o, v, 20).is_none());
+        }
+        let eff = pcmd(&mut f, 0x2_1000, 0x30, 20).expect("erase sector");
+        assert_eq!(
+            eff,
+            PFlashEffect::Erase {
+                off: 0x2_0000,
+                len: 128 * 1024
+            }
+        );
+        assert_ne!(f.fsr(20) & pfsr::ERASE, 0);
+        pcmd(&mut f, 0x5554, 0xF5, 30); // Clear Status
+        assert_eq!(
+            f.fsr(30 + PFLASH_ERASE_CYCLES) & (pfsr::PROG | pfsr::ERASE),
+            0
+        );
+        assert_eq!(f.ops, (1, 1));
+    }
+
+    #[test]
+    fn pflash_erase_phys_sector_is_64k() {
+        let mut f = ProgFlash::default();
+        for (o, v) in [
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+            (0x5554, 0x80),
+            (0x5554, 0xAA),
+            (0xAAA8, 0x55),
+        ] {
+            pcmd(&mut f, o, v, 0);
+        }
+        // Erase Phys Sector (data 0x40) at PS4 (0x1_0000).
+        let eff = pcmd(&mut f, 0x1_0000, 0x40, 0).expect("erase phys");
+        assert_eq!(
+            eff,
+            PFlashEffect::Erase {
+                off: 0x1_0000,
+                len: 64 * 1024
+            }
+        );
+    }
+
+    #[test]
+    fn pflash_sector_map() {
+        assert_eq!(pflash_sector(0), (0, 16 * 1024)); // S0
+        assert_eq!(pflash_sector(0x1_C000), (0x1_C000, 16 * 1024)); // S7
+        assert_eq!(pflash_sector(0x2_8000), (0x2_0000, 128 * 1024)); // S8
+        assert_eq!(pflash_sector(0x5_0000), (0x4_0000, 256 * 1024)); // S9
+        assert_eq!(pflash_sector(0x1F_0000), (0x1C_0000, 256 * 1024)); // S15
+    }
+
+    #[test]
+    fn pflash_bad_sequence_sets_sqer() {
+        let mut f = ProgFlash::default();
+        pcmd(&mut f, 0x5554, 0xAA, 0);
+        pcmd(&mut f, 0x1234, 0x55, 0); // wrong second cycle
+        assert_ne!(f.fsr(0) & pfsr::SQER, 0);
     }
 }

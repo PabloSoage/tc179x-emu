@@ -93,7 +93,7 @@ pub fn cli() -> ExitCode {
               [--timing shadow|arb|msc|program|erase|cpi=N] [--periph START..END]
               [--adc K.CH=VOLTS] [--adc-crank K.CH@DEG:VOLTS,...] [--a2l FILE --show NAME [--sample N]]
               [--poke ADDR=BYTE] [--hold ADDR=BYTE] [--pcp-profile] [--count ADDR] [--wheel U.IN[,U.IN]@RPM[/PULSE_US]] [--cam-edges DEG,... [--cam-low DEG] [--cam-invert] [--cam-toggle] [--crank-at CYCLE]]
-              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
+              [--psic] [--lin M:ID=HEX[/c|/e],...] [--cj125 M/SSOC] [--lm74 PORT:SC,SIO,CS@C] [--mm] [--mm-supply RAIL=on|off] [--mm-reply CMD=LOW] [--mm-answers FILE|W0,...,W15] [--t15 on|off] [--t15-off-at N] [--dflash FILE] [--dflash-out FILE] [--flash-out FILE] [--ltc-trace N[:U.K,...]] [--irq-trace P[,pcpC,...]] [--echo U.K>[~]U.IN@RISE_US,FALL_US] [--echo-pulse U.K>[~]U.IN@DELAY_US,WIDTH_US] [--pulse-train U.IN@HIGH_US:LOW_US,...] [--stage-key M.OUT@LOW_MS:HIGH_MS] [--engine U.K[,U.K...] [--engine-param key=value] [--vehicle KEY=VALUE] [--at N:adc:K.CH=VOLTS|N:engine:KEY=VALUE|N:vehicle:KEY=VALUE] [--engine-sensor Q=K.CH@P:V,...] [--engine-freq Q=U.IN@P:HZ,...] [--engine-egr U.IN,U.IN] [--engine-valve egr|throttle|vsw|vgt=LEG,LEG] [--engine-actuator meun|pcv|oil_low=ADDR:TYPE*SCALE] [--engine-physics [KEY=VALUE,...] [--engine-injector FILE] [--engine-switch Q=P.N@THRESHOLD[/HYST]:LEVEL] [--engine-cylinder K.CH@TDC:V0,V_PER_BAR]] [--engine-show Q,...] [--engine-ecu Q=NAME]] [--can-rx N:ID=HEX@MS[,cnt=B.S[:BITS][%MOD]][,xor|sum=B[^HEX][/BYTES]][,crc|crc2f=B:DATAID[/BYTES]][,sig=QUANTITY@BIT:BITS*SCALE[+OFFSET]]] [--ssc-reply M[/SSOC]=WORD] [--ssc-trace N[@CYCLE]] [--req HEX ... [--req-reads FILE]]
   tc179x obd   <boot options> [--node N] ELM327-LINE ... (also @wait=MS, @peek=ADDR)
   tc179x serve <boot options> [--node N] [--port 35000] [--flat-out]   (ELM327 over TCP)
   tc179x sm3   <boot options> [--node N] [--bind 0.0.0.0] [--port 777] [--sm3-lose N] (Scanmatik SM3 for opendash)
@@ -251,6 +251,9 @@ pub(crate) struct Opts {
     chipid: Option<u32>,
     /// Where to write the data flash at the end of the run.
     dflash_out: Option<String>,
+    /// Where to write the program flash at the end of the run (after a reflash). Never
+    /// the input image; a separate file, so the original is kept.
+    flash_out: Option<String>,
     /// Constant-reply slaves: (module, slave select or any, word).
     ssc_reply: Vec<(usize, Option<u16>, u16)>,
     watch: Option<u32>,
@@ -361,6 +364,7 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
         dflash_in: None,
         chipid: None,
         dflash_out: None,
+        flash_out: None,
         ssc_reply: Vec::new(),
         watch: None,
         probe: None,
@@ -514,6 +518,9 @@ pub(crate) fn opts(args: &[String]) -> Result<Opts, String> {
             "--dflash" => o.dflash_in = Some(it.next().ok_or("--dflash needs FILE")?.clone()),
             "--dflash-out" => {
                 o.dflash_out = Some(it.next().ok_or("--dflash-out needs FILE")?.clone());
+            }
+            "--flash-out" => {
+                o.flash_out = Some(it.next().ok_or("--flash-out needs FILE")?.clone());
             }
             "--lm74" => {
                 let v = it
@@ -1927,6 +1934,22 @@ fn boot(args: &[String]) -> Result<(), String> {
     if let Some(f) = &o.dflash_out {
         std::fs::write(f, m.dflash()).map_err(|e| format!("--dflash-out {f}: {e}"))?;
         println!("  dflash -> {f}");
+    }
+    let (pprogs, perases) = m.pflash_ops();
+    if pprogs + perases > 0 {
+        println!("  pflash: {pprogs} page program(s), {perases} sector erase(s)");
+    }
+    let plog = m.pflash_cmd_log();
+    if !plog.is_empty() {
+        let cycles: Vec<String> = plog
+            .iter()
+            .map(|(t, off, v)| format!("{t}:{off:06x}={v:x}"))
+            .collect();
+        println!("  pflash: first command cycles: {}", cycles.join(" "));
+    }
+    if let Some(f) = &o.flash_out {
+        std::fs::write(f, m.flash()).map_err(|e| format!("--flash-out {f}: {e}"))?;
+        println!("  pflash -> {f} ({} bytes)", m.flash().len());
     }
     let out = m.can_outbox();
     if !out.is_empty() {
