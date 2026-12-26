@@ -503,6 +503,11 @@ how the ECU behaves — not for defeating emissions controls, and not for anythi
 to a keyed, immobilizer-paired car, which stays out of this public repository by the same
 decisions that govern `sh705x-emu`.
 
+## Support
+
+This is made in spare time and given away. If it is useful to you, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/pablosoage). Nothing is locked behind it.
+
 ## Licence
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
